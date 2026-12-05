@@ -29,13 +29,17 @@ jobs:
           SPREADSHEET_ID: ${{ vars.SPREADSHEET_ID }}
         run: |
           python3 - <<'PY'
-          import os
           import json
+          import os
+          import re
+          import urllib.error
           import urllib.request
-          from datetime import datetime, timezone, timedelta
+          from datetime import datetime, timedelta, timezone
 
           token = os.environ["ACCESS_TOKEN"]
-          sheet_id = os.environ["SPREADSHEET_ID"]
+          sheet_id = os.environ["SPREADSHEET_ID"].strip()
+          if not re.fullmatch(r"[A-Za-z0-9_-]+", sheet_id):
+              raise ValueError("SPREADSHEET_ID must be the ID, not a URL")
 
           url = (
               "https://sheets.googleapis.com/v4/spreadsheets/"
@@ -45,35 +49,36 @@ jobs:
           now = datetime.now(
               timezone(timedelta(hours=9))
           ).strftime("%Y-%m-%d %H:%M:%S")
-
           values = [
               ["接続状態", "実行日時（JST）"],
-              ["接続成功", now]
+              ["接続成功", now],
           ]
-
           headers = {
               "Authorization": "Bearer " + token,
-              "Content-Type": "application/json"
+              "Content-Type": "application/json",
           }
+
+          def request_json(request):
+              try:
+                  with urllib.request.urlopen(request) as response:
+                      return json.load(response)
+              except urllib.error.HTTPError as error:
+                  detail = error.read().decode("utf-8", errors="replace")
+                  raise RuntimeError(
+                      f"Sheets API returned HTTP {error.code}: {detail}"
+                  ) from error
 
           request = urllib.request.Request(
               url + "?valueInputOption=RAW",
               data=json.dumps({"values": values}).encode("utf-8"),
               headers=headers,
-              method="PUT"
+              method="PUT",
           )
+          result = request_json(request)
+          print("Updated cells:", result["updatedCells"])
 
-          with urllib.request.urlopen(request) as response:
-              result = json.load(response)
-              print("Updated cells:", result["updatedCells"])
-
-          request = urllib.request.Request(
-              url, headers=headers, method="GET"
-          )
-
-          with urllib.request.urlopen(request) as response:
-              result = json.load(response)
-
+          request = urllib.request.Request(url, headers=headers, method="GET")
+          result = request_json(request)
           if result.get("values") != values:
               raise RuntimeError("Readback verification failed")
 
