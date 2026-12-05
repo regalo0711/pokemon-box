@@ -1,0 +1,2 @@
+# Foundation uses the Python standard library only (Python 3.11+).
+
