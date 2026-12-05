@@ -10,6 +10,9 @@
 - `src/pokemon_box/safety.py`: 空データ、過大件数、重複の停止条件
 - `src/pokemon_box/sheets.py`: Sheets APIへの明示的な書き込み
 - `collectors/`: 店舗別収集器の追加場所
+- `collectors/homura.py`: ホムラのポケカBOX原価格取得（計算処理なし）
+- `docs/gas_audit.md`: 稼働中GASと旧版の確認結果
+- `docs/sheet_design.md`: 3シートの列・設定・計算仕様案
 - `config/settings.example.json`: 設定例。実際の設定は `settings.json` に置き、Gitへ登録しません
 - `tests/`: 標準ライブラリによる基本テスト
 - `.github/workflows/sheets-test.yml`: 既存の手動接続テスト（維持）
@@ -58,6 +61,35 @@ record = make_record(
 ```
 
 Sheetsへの書き込みは `SheetsClient.update_values()` を明示的に呼び出した時だけ発生します。新しい比較用スプレッドシートのIDを設定し、認証トークンを安全な実行環境から渡してください。既存の本番シートのIDを使わないでください。
+
+## ホムラの原価格取得
+
+公開商品APIのポケカBOXカテゴリ128（シュリンクあり）と129（シュリンクなし）を読みます。表示価格を値引き・ROI・端数処理せずに `PriceRecord.price` に格納します。両カテゴリを最後まで取得できなければ結果を破棄してエラーにします。未掲載・0円表示は `price=None, status=unavailable` とし、0円の買取価格にはしません。1秒以上の間隔、最大3回の再試行、最大20ページです。サイトの利用規約・応答は実行前に再確認してください。
+
+```sh
+PYTHONPATH=src:. python3 -m collectors.homura --format json --output work/homura.json
+PYTHONPATH=src:. python3 -m collectors.homura --format csv --output work/homura.csv
+```
+
+これは読み取り専用の手動実行です。macOSのPythonでCA証明書が見つからない場合は、システムの証明書を指定して実行します（TLS検証を無効化しません）。
+
+```sh
+SSL_CERT_FILE=/etc/ssl/cert.pem PYTHONPATH=src:. python3 -m collectors.homura --format json --output work/homura.json
+```
+
+最新の実測件数・旧GASとの処理分担は [GAS確認結果](docs/gas_audit.md)、比較・設定・商品マスタの構造は [シート設計案](docs/sheet_design.md) を参照してください。
+
+## 変更内容別のメンテナンス
+
+| 変更したい内容 | 管理場所 |
+| --- | --- |
+| ROI、値引き額・率、基準価格、丸め、手数料・経費 | 将来の「設定・ログ」シート。Python修正・Push・クラウド再実行は不要な設計 |
+| 商品ごとの手動価格・買取除外 | 将来の「BOX価格比較」シートの手動列 |
+| 商品名の別名・商品種別・対応する商品ID | 将来の「商品マスタ」シート |
+| ホムラのAPI形式・カテゴリ変更 | `collectors/homura.py` とテスト |
+| 共通データ形式・比較の安全条件 | `src/pokemon_box/models.py`、`pricing.py`、`safety.py` とテスト |
+
+現在はシート関数・設定読み込み・Pythonからの差分更新を未接続です。原価格の確認結果を本番シートへ書き込まないでください。
 
 ## スプレッドシート設計
 
