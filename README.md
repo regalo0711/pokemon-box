@@ -6,7 +6,7 @@
 
 - `src/pokemon_box/models.py`: 価格レコードと比較結果
 - `src/pokemon_box/normalize.py`: 商品名のUnicode・空白・大小文字の正規化
-- `src/pokemon_box/pricing.py`: 同一名称の最低・最高価格比較
+- `src/pokemon_box/pricing.py`: 状態別の最高値・中央値とシート出力用データ
 - `src/pokemon_box/safety.py`: 空データ、過大件数、重複の停止条件
 - `src/pokemon_box/sheets.py`: Sheets APIへの明示的な書き込み
 - `collectors/`: 店舗別収集器の追加場所
@@ -25,14 +25,23 @@ PYTHONPATH=src python3 -m unittest discover -s tests -v
 `PriceRecord` は `shop_id`, `raw_name`, `product_name`, `game_type`, `product_type`, `raw_condition`, `condition`, `price_group`, `price`, `fetched_at`, `source_url`, `status` を保持します。店舗別の `collect()` は `list[PriceRecord]` を返します。1店舗・1商品・1状態につき1レコードです。2価格が掲載される場合は状態ごとに別レコードにします。
 
 - `condition`: `sealed`（シュリンクあり）、`unsealed`（シュリンクなし）、`unopened`（未開封）、`tape_cut`（テープカット）、`opened`（開封済み）、`unknown`（不明）。不明な表記は推測せず `unknown` にします。
-- `price_group`: `sealed` / `unopened` は `first`、`unsealed` / `tape_cut` / `opened` は `second`、`unknown` は空欄です。
+- `price_group`: 商品種別と状態の組み合わせで決まります。出力対象外は `None` です。対象外の状態や状態不明も、内部レコードとして保持できます。
 - `status`: `success` / `suspended` / `unavailable` / `error`。成功時だけ正の整数価格を保持し、それ以外は `None` にします。0円の代入は禁止です。
 - `fetched_at`: UTCオフセット付き日時。`raw_name` と `raw_condition` は店舗掲載表記を保持します。
-- `game_type`: `pokemon` と将来用の `one_piece`。`product_type`: `box` と `special_set`。許容状態は `models.ALLOWED_CONDITIONS` に定義し、現在 `special_set` の `tape_cut` を禁止しています。新しい種別・状態は掲載例を確認してから追加します。
+- `game_type`: `pokemon` / `one_piece`。`product_type`: `box` / `special_set`。出力対象となる組み合わせは `models.OUTPUT_CONDITIONS` に定義します。
+
+| 商品種別 | 第1価格 | 第2価格 |
+| --- | --- | --- |
+| ポケカBOX | `sealed`（シュリンクあり） | `unsealed`（シュリンクなし） |
+| ポケカスペシャルセット | `unopened`（未開封） | 原則空欄 |
+| ワンピースBOX | `unopened`（テープ未カットが明記されている場合） | `tape_cut`（テープカット） |
+| ワンピーススペシャルセット | `unopened`（未開封） | 原則空欄 |
+
+ワンピースBOXの第1価格では、単なる「未開封」はテープの状態を断定できないため出力対象外にします。店舗表記の「未開封(テープ未カット)」「テープ未カット」などを保持し、明示された場合だけ採用します。上記以外の状態は価格があっても比較・出力せず、内部データに残します。
 
 商品名はUnicode・空白・大小文字を正規化します。別表記を同一商品に結び付ける場合は、`make_record(product_name=...)` に商品マスタで確定した名称を渡します。状態を商品名から推測・削除する処理はありません。
 
-複数店舗の結果を `validate_batch()` で検証してから `compare_prices()` に渡してください。重複は `(shop_id, game_type, product_type, product_name, condition)` で検出します。比較は同じ商品・同じ状態に限り、`unknown` と取得失敗は除外します。
+複数店舗の結果を `validate_batch()` で検証してから `compare_prices()` に渡してください。重複は `(shop_id, game_type, product_type, product_name, condition)` で検出します。比較は出力対象の同じ商品・同じ状態に限り、`unknown` と取得失敗は除外します。シート出力向けの `prepare_comparison()` は局所的な重複を該当店舗・価格区分から除外し、`ComparisonOutput.issues` に記録します。
 
 ```python
 from datetime import datetime, timezone
@@ -52,6 +61,8 @@ Sheetsへの書き込みは `SheetsClient.update_values()` を明示的に呼び
 
 ## スプレッドシート設計
 
-新規ブックは `BOX価格比較`、`商品マスタ`、`設定・ログ` の3シートです。`box_comparison_rows()` はポケモンカードBOXだけを1商品1行へ整形し、`box_comparison_headers()` は各店舗に `first_price` / `second_price` の2列を割り当てます。さらに各区分の状態・最高値・中央値を持ちます。未掲載価格は空欄です。区分内に異なる状態が混ざる場合は状態欄を `mixed` として集計値を空欄にし、1店舗の同一区分に複数状態がある場合は出力を停止します。状態別の正確な比較は `compare_prices()` を使用します。
+新規ブックは `BOX価格比較`、`商品マスタ`、`設定・ログ` の3シートです。`prepare_comparison()` は商品種別を含む1商品1行の出力候補を返し、各店舗に `first_price` / `second_price` の2列、各区分に状態・最高値・中央値を用意します。未掲載・取得失敗・出力対象外の価格は空欄で、0円を補いません。`box_comparison_rows()` はポケカBOX用の互換関数です。
+
+同一店舗・同一区分に複数レコードがある場合は、そのセルのみ空欄にし `multiple_records` を記録します。同一区分で店舗間の状態が異なる場合は、その区分の価格セルと集計値を空欄にし `condition_mismatch` を記録します。ほかの商品・区分の出力は続けます。取得失敗と対象外状態も `ComparisonOutput.issues` に記録します。この返り値を将来 `設定・ログ` シートへ書き込む処理に渡す設計です。今回、実シートへの書き込みは行いません。
 
 現在のGoogle Sheetsは基礎見出しのみです。今回の実装は出力データの設計までで、シートへの書き込み処理や店舗収集器、定期実行はまだ接続していません。
