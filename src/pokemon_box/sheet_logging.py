@@ -1,7 +1,7 @@
 """Homura collection settings and run log in the existing third sheet."""
 from datetime import datetime, timezone
 
-from .sheet_schema import LOG_HEADERS, LOG_SHEET, SETTINGS_HEADERS, column_letter
+from .sheet_schema import LOG_HEADERS, LOG_SHEET, SETTINGS_HEADERS, column_letter, display_time
 
 
 def _column_map(header: list[str], required: list[str]) -> dict[str, int]:
@@ -52,7 +52,7 @@ def update_homura_status(client, settings: dict, counts: dict[str, int],
                          fetched_at: datetime, status: str) -> None:
     values = {"シュリンクあり件数": counts["シュリンクあり"],
               "シュリンクなし件数": counts["シュリンクなし"],
-              "最終更新日時": fetched_at.astimezone(timezone.utc).isoformat(),
+              "最終更新日時": display_time(fetched_at),
               "取得状態": status}
     row = settings["row_number"]
     data = []
@@ -69,7 +69,7 @@ def append_run_log(client, kind: str, status: str, count: int,
         raise ValueError("run log headings changed")
     if len(rows) >= 996:
         raise ValueError("run log is full")
-    timestamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
+    timestamp = display_time(now or datetime.now(timezone.utc))
     next_row = 5 + len(rows)
     client.update_values(f"'{LOG_SHEET}'!A{next_row}:F{next_row}",
                          [[timestamp, "ホムラ", kind, status, count, detail[:500]]])

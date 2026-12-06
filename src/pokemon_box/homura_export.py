@@ -1,5 +1,6 @@
 """Update Homura's raw prices without moving product rows or manual columns."""
 from collections import defaultdict
+from datetime import datetime
 from hashlib import sha256
 from statistics import median
 
@@ -10,7 +11,7 @@ from .safety import validate_batch
 from .sheet_schema import (COMPARISON_COLUMNS, COMPARISON_HEADERS,
                            COMPARISON_SHEET, MASTER_COLUMNS, MASTER_HEADERS,
                            MASTER_SHEET, column_letter, header_index,
-                           product_label, published_display_name)
+                           display_time, product_label, published_display_name)
 
 
 LEGACY_HEADER = [
@@ -108,7 +109,7 @@ def snapshot_rows(records: list[PriceRecord]) -> dict[str, dict[str, object]]:
             "first_highest": first_high, "first_median": first_med,
             "second_highest": second_high, "second_median": second_med,
             "homura_first_price": first_price, "homura_second_price": second_price,
-            "updated_at": max(r.fetched_at for r in groups.values()).isoformat(),
+            "updated_at": display_time(max(r.fetched_at for r in groups.values())),
             "product_id": pid, "normalized_name": name,
             "game_type": game, "product_type": kind,
             "homura_first_fetched_at": date(first),
@@ -155,7 +156,8 @@ def migrate_legacy_rows(rows: list[list[object]]) -> list[list[object]]:
             "first_highest": first, "first_median": first,
             "second_highest": second, "second_median": second,
             "homura_first_price": first, "homura_second_price": second,
-            "updated_at": max(str(val(29)), str(val(30))),
+            "updated_at": display_time(datetime.fromisoformat(
+                max(str(val(29)), str(val(30))))),
             "product_id": old[0], "normalized_name": old[3],
             "game_type": old[1], "product_type": old[2],
             "homura_first_fetched_at": val(29),

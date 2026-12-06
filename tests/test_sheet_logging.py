@@ -45,6 +45,7 @@ class SheetLoggingTests(unittest.TestCase):
         self.assertEqual(len(client.batch), 4)
         append_run_log(client, "全件取得", "success", 89, "63商品", now=now)
         self.assertEqual(client.last[0], "'設定・ログ'!A6:F6")
+        self.assertEqual(client.last[1][0][0], "2026-12-06 09:00")
         self.assertEqual(client.last[1][0][4], 89)
 
 

@@ -1,5 +1,7 @@
 """Single source of truth for sheet labels and internal field mappings."""
 import re
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 
 COMPARISON_SHEET = "BOX価格比較"
@@ -44,6 +46,13 @@ MASTER_HEADERS = list(MASTER_COLUMNS.values())
 SETTINGS_HEADERS = ["店舗", "取得ON/OFF", "シュリンクあり件数", "シュリンクなし件数",
                     "最終更新日時", "取得状態", "件数急減閾値", "備考"]
 LOG_HEADERS = ["実行日時", "店舗", "種別", "状態", "件数", "詳細"]
+
+
+def display_time(value: datetime) -> str:
+    """Short Japanese business-time display; raw timestamps stay untouched."""
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError("display time needs a timezone")
+    return value.astimezone(ZoneInfo("Asia/Tokyo")).strftime("%Y-%m-%d %H:%M")
 
 
 def header_index(header: list[str], required: dict[str, str]) -> dict[str, int]:

@@ -111,7 +111,7 @@ class HomuraExportTests(unittest.TestCase):
         old = [""] * len(LEGACY_HEADER)
         snap = next(iter(snapshot_rows([record("新ＢＯＸ", "シュリンクあり", 8000)]).values()))
         old[0:4] = [snap["product_id"], "pokemon", "box", snap["normalized_name"]]
-        old[27:39] = [8000, "", snap["updated_at"], "", "success", "unavailable",
+        old[27:39] = [8000, "", "2026-12-06T00:00:00+00:00", "", "success", "unavailable",
                       "https://example.com", "", "【BOX】新ＢＯＸ", "", "シュリンクあり", ""]
         migrated = migrate_legacy_rows([LEGACY_HEADER, old])
         row = dict(zip(COMPARISON_COLUMNS, migrated[1]))
