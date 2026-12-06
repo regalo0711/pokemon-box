@@ -60,7 +60,7 @@ record = make_record(
 # condition=sealed, price_group=first, status=success
 ```
 
-Sheetsへの書き込みは `SheetsClient.update_values()` を明示的に呼び出した時だけ発生します。正式な運用先は [Github自動データ取得](https://docs.google.com/spreadsheets/d/11ctNs_ylylXJIkwLJsj_rXFtebwcXHwgdPty6GH7-nE/edit) です。GitHub Actionsでは `vars.SPREADSHEET_ID` からIDを渡し、PythonコードにIDを固定しません。別ファイル「Pokemon BOX 価格比較」は移行完了までバックアップとして保持します。既存の本番BOX自動化GASには書き込みません。
+Sheetsへの書き込みは手動ワークフローで `publish_homura` を選んだ時、または `SheetsClient` の更新メソッドを明示的に呼び出した時だけ発生します。正式な運用先は [Github自動データ取得](https://docs.google.com/spreadsheets/d/11ctNs_ylylXJIkwLJsj_rXFtebwcXHwgdPty6GH7-nE/edit) です。GitHub Actionsでは `vars.SPREADSHEET_ID` からIDを渡し、PythonコードにIDを固定しません。別ファイル「Pokemon BOX 価格比較」はバックアップとして保持します。既存の本番BOX自動化GASには書き込みません。
 
 ## ホムラの原価格取得
 
@@ -93,10 +93,12 @@ SSL_CERT_FILE=/etc/ssl/cert.pem PYTHONPATH=src:. python3 -m collectors.homura --
 
 ## スプレッドシート設計
 
-正式な運用先では `BOX価格比較`、`商品マスタ`、`設定・ログ` の3シートを使用します。`シート1` は接続試験用として残し、ワークフローは `'シート1'!A1:B2` を明示して読み書きします。任意の原価格試験は `'シート1'!D1:I2` に1件を書き、読み戻して検証します。`シート1` を削除・改名すると試験が失敗するため、依存関係を変更するまで維持してください。
+正式な運用先では `BOX価格比較`、`商品マスタ`、`設定・ログ` の3シートを使用します。GitHub Actions の手動ワークフローは通常、3シートの存在と比較シートの見出しを読み取るだけで、結果をログに表示します。`publish_homura` を明示的に選んだ場合だけ、ホムラのポケカBOX全件を取得して `BOX価格比較` に原価格を出力し、読み戻して検証します。定期実行はありません。
+
+初回出力では見出しだけの旧形式を新しい列構成へ移行します。A～D列は安定した商品識別子と商品情報、AB～AM列はホムラの第1・第2価格、取得日時、取得状態、取得元、掲載名、掲載状態です。E～AA列は手動入力・将来の数式用として出力処理から変更しません。未掲載は空欄と `unavailable` で表し、0円にはしません。商品が今回の全件取得から消えた場合、その行の価格を空欄にして `unavailable` にします。商品マスタへの自動結合や店頭買取価格の計算は行いません。取得0件・重複・既存の異なるスキーマは書き込み前に停止します。
 
 `prepare_comparison()` は商品種別を含む1商品1行の出力候補を返し、各店舗に `first_price` / `second_price` の2列、各区分に状態・最高値・中央値を用意します。未掲載・取得失敗・出力対象外の価格は空欄で、0円を補いません。`box_comparison_rows()` はポケカBOX用の互換関数です。
 
-同一店舗・同一区分に複数レコードがある場合は、そのセルのみ空欄にし `multiple_records` を記録します。同一区分で店舗間の状態が異なる場合は、その区分の価格セルと集計値を空欄にし `condition_mismatch` を記録します。ほかの商品・区分の出力は続けます。取得失敗と対象外状態も `ComparisonOutput.issues` に記録します。この返り値を将来 `設定・ログ` シートへ書き込む処理に渡す設計です。今回、実シートへの書き込みは行いません。
+同一店舗・同一区分に複数レコードがある場合は、そのセルのみ空欄にし `multiple_records` を記録します。同一区分で店舗間の状態が異なる場合は、その区分の価格セルと集計値を空欄にし `condition_mismatch` を記録します。ほかの商品・区分の出力は続けます。取得失敗と対象外状態も `ComparisonOutput.issues` に記録します。今回のホムラ出力はポケカBOXの原価格専用で、店頭買取価格の計算は行いません。
 
-現在のGoogle Sheetsは基礎見出しのみです。今回の実装は出力データの設計までで、シートへの書き込み処理や店舗収集器、定期実行はまだ接続していません。
+シートの原価格更新は `.github/workflows/sheets-test.yml` の手動入力 `publish_homura` で実行します。接続だけを確かめる場合は入力をOFFのまま実行し、GitHub Actionsのログを確認します。

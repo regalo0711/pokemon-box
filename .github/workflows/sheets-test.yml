@@ -3,8 +3,8 @@ name: Google Sheets Connection Test
 on:
   workflow_dispatch:
     inputs:
-      run_raw_price_test:
-        description: 'Also write one published Homura price to シート1 (D1:I2)'
+      publish_homura:
+        description: 'Publish the complete Homura raw-price snapshot to BOX価格比較'
         type: boolean
         default: false
 
@@ -15,8 +15,7 @@ permissions:
 jobs:
   sheets-test:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
-
+    timeout-minutes: 10
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -31,110 +30,48 @@ jobs:
           access_token_scopes: https://www.googleapis.com/auth/spreadsheets
           create_credentials_file: false
 
-      - name: Google Sheets Write and Read Test
-        env:
-          ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
-          SPREADSHEET_ID: ${{ vars.SPREADSHEET_ID }}
-        run: |
-          python3 - <<'PY'
-          import json
-          import os
-          import re
-          import urllib.error
-          import urllib.parse
-          import urllib.request
-          from datetime import datetime, timedelta, timezone
-
-          token = os.environ["ACCESS_TOKEN"]
-          sheet_id = os.environ["SPREADSHEET_ID"].strip()
-          if not re.fullmatch(r"[A-Za-z0-9_-]+", sheet_id):
-              raise ValueError("SPREADSHEET_ID must be the ID, not a URL")
-
-          test_range = "'シート1'!A1:B2"
-          url = (
-              "https://sheets.googleapis.com/v4/spreadsheets/"
-              + sheet_id + "/values/"
-              + urllib.parse.quote(test_range, safe="")
-          )
-
-          now = datetime.now(
-              timezone(timedelta(hours=9))
-          ).strftime("%Y-%m-%d %H:%M:%S")
-          values = [
-              ["接続状態", "実行日時（JST）"],
-              ["接続成功", now],
-          ]
-          headers = {
-              "Authorization": "Bearer " + token,
-              "Content-Type": "application/json",
-          }
-
-          def request_json(request):
-              try:
-                  with urllib.request.urlopen(request) as response:
-                      return json.load(response)
-              except urllib.error.HTTPError as error:
-                  detail = error.read().decode("utf-8", errors="replace")
-                  raise RuntimeError(
-                      f"Sheets API returned HTTP {error.code}: {detail}"
-                  ) from error
-
-          request = urllib.request.Request(
-              url + "?valueInputOption=RAW",
-              data=json.dumps({"values": values}).encode("utf-8"),
-              headers=headers,
-              method="PUT",
-          )
-          result = request_json(request)
-          print("Updated cells:", result["updatedCells"])
-
-          request = urllib.request.Request(url, headers=headers, method="GET")
-          result = request_json(request)
-          if result.get("values") != values:
-              raise RuntimeError("Readback verification failed")
-
-          print("Google Sheets connection successful!")
-          PY
-
-      - name: Write and verify one published raw price
-        if: ${{ inputs.run_raw_price_test }}
+      - name: Read-only Google Sheets connection test
         env:
           ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
           SPREADSHEET_ID: ${{ vars.SPREADSHEET_ID }}
           PYTHONPATH: src:.
         run: |
           python3 - <<'PY'
-          import json
           import os
-          import urllib.parse
-          import urllib.request
-
-          from collectors.homura import HomuraCollector
           from pokemon_box.sheets import SheetsClient
 
-          sheet_id = os.environ["SPREADSHEET_ID"].strip()
-          token = os.environ["ACCESS_TOKEN"]
-          result = HomuraCollector().collect_with_report()
-          record = next(
-              r for r in result.records
-              if r.status == "success" and r.condition == "sealed"
-          )
-          test_range = "'シート1'!D1:I2"
-          values = [
-              ["店舗", "商品名（掲載）", "状態", "原価格（円）", "取得日時", "取得元URL"],
-              [record.shop_id, record.raw_name, record.condition.value,
-               record.price, record.fetched_at.isoformat(), record.source_url],
-          ]
-          SheetsClient(sheet_id, token).update_values(test_range, values)
-          url = ("https://sheets.googleapis.com/v4/spreadsheets/" + sheet_id
-                 + "/values/" + urllib.parse.quote(test_range, safe="")
-                 + "?valueRenderOption=UNFORMATTED_VALUE")
-          request = urllib.request.Request(
-              url, headers={"Authorization": "Bearer " + token})
-          with urllib.request.urlopen(request, timeout=30) as response:
-              actual = json.load(response)["values"]
-          if actual != values:
-              raise RuntimeError("Raw price readback verification failed")
-          print("Published raw price readback successful:", record.raw_name,
-                record.price, "JPY")
+          client = SheetsClient(os.environ['SPREADSHEET_ID'].strip(),
+                                os.environ['ACCESS_TOKEN'])
+          metadata = client.metadata()
+          tabs = {sheet['properties']['title'] for sheet in metadata['sheets']}
+          required = {'BOX価格比較', '商品マスタ', '設定・ログ'}
+          if not required.issubset(tabs):
+              raise RuntimeError(f'Missing required tabs: {sorted(required - tabs)}')
+          headers = client.get_values("'BOX価格比較'!A1:AM1")
+          if not headers or not headers[0]:
+              raise RuntimeError('BOX価格比較 header is empty')
+          print('Read-only connection successful:', metadata['properties']['title'])
+          print('Required tabs:', ', '.join(sorted(required)))
+          print('Comparison header columns:', len(headers[0]))
+          PY
+
+      - name: Publish and verify complete Homura raw prices
+        if: ${{ inputs.publish_homura }}
+        env:
+          ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+          SPREADSHEET_ID: ${{ vars.SPREADSHEET_ID }}
+          PYTHONPATH: src:.
+        run: |
+          python3 - <<'PY'
+          import os
+          from collectors.homura import HomuraCollector
+          from pokemon_box.homura_export import publish_homura
+          from pokemon_box.sheets import SheetsClient
+
+          collection = HomuraCollector().collect_with_report()
+          client = SheetsClient(os.environ['SPREADSHEET_ID'].strip(),
+                                os.environ['ACCESS_TOKEN'])
+          summary = publish_homura(client, collection.records)
+          print('Homura category counts:', collection.counts)
+          print('BOX価格比較 readback successful:', summary)
           PY
