@@ -60,7 +60,7 @@ record = make_record(
 # condition=sealed, price_group=first, status=success
 ```
 
-Sheetsへの書き込みは `SheetsClient.update_values()` を明示的に呼び出した時だけ発生します。新しい比較用スプレッドシートのIDを設定し、認証トークンを安全な実行環境から渡してください。既存の本番シートのIDを使わないでください。
+Sheetsへの書き込みは `SheetsClient.update_values()` を明示的に呼び出した時だけ発生します。正式な運用先は [Github自動データ取得](https://docs.google.com/spreadsheets/d/11ctNs_ylylXJIkwLJsj_rXFtebwcXHwgdPty6GH7-nE/edit) です。GitHub Actionsでは `vars.SPREADSHEET_ID` からIDを渡し、PythonコードにIDを固定しません。別ファイル「Pokemon BOX 価格比較」は移行完了までバックアップとして保持します。既存の本番BOX自動化GASには書き込みません。
 
 ## ホムラの原価格取得
 
@@ -89,11 +89,13 @@ SSL_CERT_FILE=/etc/ssl/cert.pem PYTHONPATH=src:. python3 -m collectors.homura --
 | ホムラのAPI形式・カテゴリ変更 | `collectors/homura.py` とテスト |
 | 共通データ形式・比較の安全条件 | `src/pokemon_box/models.py`、`pricing.py`、`safety.py` とテスト |
 
-現在はシート関数・設定読み込み・Pythonからの差分更新を未接続です。原価格の確認結果を本番シートへ書き込まないでください。
+現在はシート関数・設定読み込み・Pythonからの差分更新を未接続です。原価格の確認結果を既存の本番BOX自動化シートへ書き込まないでください。
 
 ## スプレッドシート設計
 
-新規ブックは `BOX価格比較`、`商品マスタ`、`設定・ログ` の3シートです。`prepare_comparison()` は商品種別を含む1商品1行の出力候補を返し、各店舗に `first_price` / `second_price` の2列、各区分に状態・最高値・中央値を用意します。未掲載・取得失敗・出力対象外の価格は空欄で、0円を補いません。`box_comparison_rows()` はポケカBOX用の互換関数です。
+正式な運用先では `BOX価格比較`、`商品マスタ`、`設定・ログ` の3シートを使用します。`シート1` は接続試験用として残し、ワークフローは `'シート1'!A1:B2` を明示して読み書きします。任意の原価格試験は `'シート1'!D1:I2` に1件を書き、読み戻して検証します。`シート1` を削除・改名すると試験が失敗するため、依存関係を変更するまで維持してください。
+
+`prepare_comparison()` は商品種別を含む1商品1行の出力候補を返し、各店舗に `first_price` / `second_price` の2列、各区分に状態・最高値・中央値を用意します。未掲載・取得失敗・出力対象外の価格は空欄で、0円を補いません。`box_comparison_rows()` はポケカBOX用の互換関数です。
 
 同一店舗・同一区分に複数レコードがある場合は、そのセルのみ空欄にし `multiple_records` を記録します。同一区分で店舗間の状態が異なる場合は、その区分の価格セルと集計値を空欄にし `condition_mismatch` を記録します。ほかの商品・区分の出力は続けます。取得失敗と対象外状態も `ComparisonOutput.issues` に記録します。この返り値を将来 `設定・ログ` シートへ書き込む処理に渡す設計です。今回、実シートへの書き込みは行いません。
 

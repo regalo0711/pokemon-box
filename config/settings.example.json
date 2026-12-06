@@ -1,5 +1,5 @@
 {
-  "spreadsheet_id": "NEW_SPREADSHEET_ID",
+  "spreadsheet_id": "SET_FROM_SPREADSHEET_ID_VARIABLE",
   "min_records": 1,
   "max_records": 10000,
   "stores": []
