@@ -39,6 +39,9 @@ jobs:
           python3 - <<'PY'
           import os
           from pokemon_box.sheets import SheetsClient
+          from pokemon_box.sheet_schema import (COMPARISON_COLUMNS, MASTER_COLUMNS,
+                                                SETTINGS_HEADERS, LOG_HEADERS,
+                                                column_letter, header_index)
 
           client = SheetsClient(os.environ['SPREADSHEET_ID'].strip(),
                                 os.environ['ACCESS_TOKEN'])
@@ -47,12 +50,21 @@ jobs:
           required = {'BOX価格比較', '商品マスタ', '設定・ログ'}
           if not required.issubset(tabs):
               raise RuntimeError(f'Missing required tabs: {sorted(required - tabs)}')
-          headers = client.get_values("'BOX価格比較'!A1:AM1")
-          if not headers or not headers[0]:
-              raise RuntimeError('BOX価格比較 header is empty')
+          widths = {sheet['properties']['title']: sheet['properties']['gridProperties']['columnCount']
+                    for sheet in metadata['sheets']}
+          comparison = client.get_values(
+              f"'BOX価格比較'!A1:{column_letter(widths['BOX価格比較']-1)}1")
+          master = client.get_values("'商品マスタ'!A1:I1")
+          settings = client.get_values("'設定・ログ'!A1:N1")
+          if not comparison or not master or not settings:
+              raise RuntimeError('Required header is empty')
+          header_index(comparison[0], COMPARISON_COLUMNS)
+          header_index(master[0], MASTER_COLUMNS)
+          if settings[0][:8] != SETTINGS_HEADERS or settings[0][8:14] != LOG_HEADERS:
+              raise RuntimeError('Settings/log headings changed')
           print('Read-only connection successful:', metadata['properties']['title'])
           print('Required tabs:', ', '.join(sorted(required)))
-          print('Comparison header columns:', len(headers[0]))
+          print('Comparison header columns:', len(comparison[0]))
           PY
 
       - name: Publish and verify complete Homura raw prices
@@ -66,12 +78,34 @@ jobs:
           import os
           from collectors.homura import HomuraCollector
           from pokemon_box.homura_export import publish_homura
+          from pokemon_box.sheet_logging import (append_run_log, check_count_drop,
+                                                 homura_settings, update_homura_status)
           from pokemon_box.sheets import SheetsClient
 
-          collection = HomuraCollector().collect_with_report()
           client = SheetsClient(os.environ['SPREADSHEET_ID'].strip(),
                                 os.environ['ACCESS_TOKEN'])
-          summary = publish_homura(client, collection.records)
-          print('Homura category counts:', collection.counts)
-          print('BOX価格比較 readback successful:', summary)
+          settings = homura_settings(client)
+          if not settings['enabled']:
+              print('Homura collection is OFF in 設定・ログ; no prices changed')
+          else:
+              try:
+                  collection = HomuraCollector().collect_with_report()
+                  check_count_drop(settings['counts'], collection.counts,
+                                   settings['threshold'])
+                  summary = publish_homura(client, collection.records)
+                  update_homura_status(client, settings, collection.counts,
+                                       collection.fetched_at, 'success')
+                  append_run_log(client, '全件取得', 'success',
+                                 summary['records'], f"{summary['products']}商品を更新")
+              except Exception as exc:
+                  kind = ('件数急減' if '件数急減' in str(exc) else
+                          '商品照合エラー' if 'identity' in str(exc) or 'master' in str(exc)
+                          else '取得失敗')
+                  try:
+                      append_run_log(client, kind, 'error', 0, str(exc))
+                  except Exception as log_error:
+                      print('Could not record failure in 設定・ログ:', log_error)
+                  raise
+              print('Homura category counts:', collection.counts)
+              print('BOX価格比較 readback successful:', summary)
           PY

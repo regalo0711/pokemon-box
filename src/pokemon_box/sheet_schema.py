@@ -1,0 +1,80 @@
+"""Single source of truth for sheet labels and internal field mappings."""
+import re
+
+
+COMPARISON_SHEET = "BOX価格比較"
+MASTER_SHEET = "商品マスタ"
+LOG_SHEET = "設定・ログ"
+
+# The first nine fields are visible. Everything from product_id onward is
+# retained for matching and provenance and hidden in the sheet UI.
+COMPARISON_COLUMNS = {
+    "display_name": "商品名",
+    "product_label": "商品種別",
+    "first_highest": "第1価格・最高値",
+    "first_median": "第1価格・中央値",
+    "second_highest": "第2価格・最高値",
+    "second_median": "第2価格・中央値",
+    "homura_first_price": "ホムラ・第1価格",
+    "homura_second_price": "ホムラ・第2価格",
+    "updated_at": "更新日時",
+    "product_id": "商品ID",
+    "normalized_name": "正規化名",
+    "game_type": "ゲーム種別（内部）",
+    "product_type": "商品区分（内部）",
+    "homura_first_fetched_at": "ホムラ・第1取得日時",
+    "homura_second_fetched_at": "ホムラ・第2取得日時",
+    "homura_first_status": "ホムラ・第1取得状態",
+    "homura_second_status": "ホムラ・第2取得状態",
+    "homura_first_source_url": "ホムラ・第1取得元URL",
+    "homura_second_source_url": "ホムラ・第2取得元URL",
+    "homura_first_raw_name": "ホムラ・第1掲載名",
+    "homura_second_raw_name": "ホムラ・第2掲載名",
+    "homura_first_raw_condition": "ホムラ・第1掲載状態",
+    "homura_second_raw_condition": "ホムラ・第2掲載状態",
+}
+COMPARISON_HEADERS = list(COMPARISON_COLUMNS.values())
+MASTER_COLUMNS = {
+    "display_name": "商品名", "product_label": "商品種別",
+    "aliases": "別名・表記揺れ", "registration_status": "登録状態",
+    "notes": "備考", "product_id": "商品ID", "normalized_name": "正規化名",
+    "game_type": "ゲーム種別（内部）", "product_type": "商品区分（内部）",
+}
+MASTER_HEADERS = list(MASTER_COLUMNS.values())
+SETTINGS_HEADERS = ["店舗", "取得ON/OFF", "シュリンクあり件数", "シュリンクなし件数",
+                    "最終更新日時", "取得状態", "件数急減閾値", "備考"]
+LOG_HEADERS = ["実行日時", "店舗", "種別", "状態", "件数", "詳細"]
+
+
+def header_index(header: list[str], required: dict[str, str]) -> dict[str, int]:
+    if len(header) != len(set(header)):
+        raise ValueError("duplicate sheet heading")
+    missing = set(required.values()) - set(header)
+    if missing:
+        raise ValueError(f"missing sheet headings: {sorted(missing)}")
+    return {key: header.index(label) for key, label in required.items()}
+
+
+def column_letter(index: int) -> str:
+    if index < 0:
+        raise ValueError("negative column")
+    result = ""
+    index += 1
+    while index:
+        index, digit = divmod(index - 1, 26)
+        result = chr(65 + digit) + result
+    return result
+
+
+def published_display_name(raw_name: str) -> str:
+    """Strip only Homura's category label; keep the listed title's casing."""
+    return re.sub(r"^【(?:シュリンク(?:無し|なし))?BOX】\s*", "", raw_name,
+                  flags=re.IGNORECASE).strip()
+
+
+def product_label(game: str, kind: str) -> str:
+    labels = {("pokemon", "box"): "ポケカBOX",
+              ("pokemon", "special_set"): "ポケカスペシャルセット",
+              ("one_piece", "box"): "ワンピースBOX",
+              ("one_piece", "special_set"): "ワンピーススペシャルセット"}
+    return labels[(game, kind)]

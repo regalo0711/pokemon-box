@@ -1,6 +1,6 @@
 # Pokemon BOX 価格比較
 
-店舗別の買取価格を収集し、商品名を正規化して価格差を比較するための基盤です。現在は収集先の実装と自動定期実行を含みません。
+店舗別の原価格を収集し、商品名と状態を照合して比較する基盤です。現在はホムラのポケカBOX全件取得を手動実行できます。自動定期実行はありません。
 
 ## 構成
 
@@ -9,13 +9,16 @@
 - `src/pokemon_box/pricing.py`: 状態別の最高値・中央値とシート出力用データ
 - `src/pokemon_box/safety.py`: 空データ、過大件数、重複の停止条件
 - `src/pokemon_box/sheets.py`: Sheets APIへの明示的な書き込み
+- `src/pokemon_box/sheet_schema.py`: 日本語見出しと内部フィールド名の対応
+- `src/pokemon_box/homura_export.py`: 原価格の差分更新と状態別の最高値・中央値
+- `src/pokemon_box/sheet_logging.py`: 店舗設定、件数急減の判定、実行ログ
 - `collectors/`: 店舗別収集器の追加場所
 - `collectors/homura.py`: ホムラのポケカBOX原価格取得（計算処理なし）
 - `docs/gas_audit.md`: 稼働中GASと旧版の確認結果
-- `docs/sheet_design.md`: 3シートの列・設定・計算仕様案
+- `docs/sheet_design.md`: 3シートの現在の列構成
 - `config/settings.example.json`: 設定例。実際の設定は `settings.json` に置き、Gitへ登録しません
 - `tests/`: 標準ライブラリによる基本テスト
-- `.github/workflows/sheets-test.yml`: 既存の手動接続テスト（維持）
+- `.github/workflows/sheets-test.yml`: 読み取り専用の接続試験と任意の手動原価格更新
 
 ## 開発とテスト
 
@@ -77,25 +80,26 @@ PYTHONPATH=src:. python3 -m collectors.homura --format csv --output work/homura.
 SSL_CERT_FILE=/etc/ssl/cert.pem PYTHONPATH=src:. python3 -m collectors.homura --format json --output work/homura.json
 ```
 
-最新の実測件数・旧GASとの処理分担は [GAS確認結果](docs/gas_audit.md)、比較・設定・商品マスタの構造は [シート設計案](docs/sheet_design.md) を参照してください。
+最新の実測件数・旧GASとの処理分担は [GAS確認結果](docs/gas_audit.md)、比較・設定・商品マスタの構造は [シート設計](docs/sheet_design.md) を参照してください。
 
 ## 変更内容別のメンテナンス
 
 | 変更したい内容 | 管理場所 |
 | --- | --- |
-| ROI、値引き額・率、基準価格、丸め、手数料・経費 | 将来の「設定・ログ」シート。Python修正・Push・クラウド再実行は不要な設計 |
-| 商品ごとの手動価格・買取除外 | 将来の「BOX価格比較」シートの手動列 |
-| 商品名の別名・商品種別・対応する商品ID | 将来の「商品マスタ」シート |
+| ROI、値引き額・率、基準価格、丸め、手数料・経費 | 現在は未実装。将来の別工程で決める |
+| 商品ごとの手動価格・買取除外 | 現在は未実装 |
+| 商品名の別名・正式名・対応する商品ID | 「商品マスタ」シート。確定名は次の原価格更新で比較シートに反映 |
+| 取得ON/OFF、件数急減閾値、取得結果 | 「設定・ログ」シート |
 | ホムラのAPI形式・カテゴリ変更 | `collectors/homura.py` とテスト |
 | 共通データ形式・比較の安全条件 | `src/pokemon_box/models.py`、`pricing.py`、`safety.py` とテスト |
 
-現在はシート関数・設定読み込み・Pythonからの差分更新を未接続です。原価格の確認結果を既存の本番BOX自動化シートへ書き込まないでください。
+店頭買取価格の計算とシート関数は未接続です。既存の本番BOX自動化GASは変更しません。
 
 ## スプレッドシート設計
 
 正式な運用先では `BOX価格比較`、`商品マスタ`、`設定・ログ` の3シートを使用します。GitHub Actions の手動ワークフローは通常、3シートの存在と比較シートの見出しを読み取るだけで、結果をログに表示します。`publish_homura` を明示的に選んだ場合だけ、ホムラのポケカBOX全件を取得して `BOX価格比較` に原価格を出力し、読み戻して検証します。定期実行はありません。
 
-初回出力では見出しだけの旧形式を新しい列構成へ移行します。A～D列は安定した商品識別子と商品情報、AB～AM列はホムラの第1・第2価格、取得日時、取得状態、取得元、掲載名、掲載状態です。E～AA列は手動入力・将来の数式用として出力処理から変更しません。未掲載は空欄と `unavailable` で表し、0円にはしません。商品が今回の全件取得から消えた場合、その行の価格を空欄にして `unavailable` にします。商品マスタへの自動結合や店頭買取価格の計算は行いません。取得0件・重複・既存の異なるスキーマは書き込み前に停止します。
+比較シートは表示用A～I列と非表示の管理用J～W列に分けています。商品名はA列、最高値と中央値はC～F列、ホムラの第1・第2原価格はG・H列です。内部の仮商品ID、正規化名、取得状態、出典、掲載名、掲載状態は右側に保持します。未掲載は空欄と `unavailable` で表し、0円にはしません。商品が今回の全件取得から消えた場合、その価格は空欄になります。取得0件・重複・ID衝突・件数急減は書き込み前に停止します。
 
 `prepare_comparison()` は商品種別を含む1商品1行の出力候補を返し、各店舗に `first_price` / `second_price` の2列、各区分に状態・最高値・中央値を用意します。未掲載・取得失敗・出力対象外の価格は空欄で、0円を補いません。`box_comparison_rows()` はポケカBOX用の互換関数です。
 
