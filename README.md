@@ -12,10 +12,12 @@
 - `src/pokemon_box/sheet_schema.py`: 日本語見出しと内部フィールド名の対応
 - `src/pokemon_box/homura_export.py`: 原価格の差分更新と状態別の最高値・中央値
 - `src/pokemon_box/sheet_logging.py`: 店舗設定、件数急減の判定、実行ログ
+- `src/pokemon_box/release_dates.py`: 確認済み発売日のSheets日付値への変換
 - `collectors/`: 店舗別収集器の追加場所
 - `collectors/homura.py`: ホムラのポケカBOX原価格取得（計算処理なし）
 - `docs/gas_audit.md`: 稼働中GASと旧版の確認結果
 - `docs/sheet_design.md`: 3シートの現在の列構成
+- `docs/release_research_2026-12-06.json`: 商品マスタ63件の発売日調査と出典
 - `config/settings.example.json`: 設定例。実際の設定は `settings.json` に置き、Gitへ登録しません
 - `tests/`: 標準ライブラリによる基本テスト
 - `.github/workflows/sheets-test.yml`: 読み取り専用の接続試験と任意の手動原価格更新
@@ -88,7 +90,7 @@ SSL_CERT_FILE=/etc/ssl/cert.pem PYTHONPATH=src:. python3 -m collectors.homura --
 | --- | --- |
 | ROI、値引き額・率、基準価格、丸め、手数料・経費 | 現在は未実装。将来の別工程で決める |
 | 商品ごとの手動価格・買取除外 | 現在は未実装 |
-| 商品名の別名・正式名・対応する商品ID | 「商品マスタ」シート。確定名は次の原価格更新で比較シートに反映 |
+| 商品名の別名・正式名・発売日・出典URL・対応する商品ID | 「商品マスタ」シート。確定名は次の原価格更新で比較シートに反映。発売日等は原価格更新で変更しない |
 | 取得ON/OFF、件数急減閾値、取得結果 | 「設定・ログ」シート |
 | ホムラのAPI形式・カテゴリ変更 | `collectors/homura.py` とテスト |
 | 共通データ形式・比較の安全条件 | `src/pokemon_box/models.py`、`pricing.py`、`safety.py` とテスト |

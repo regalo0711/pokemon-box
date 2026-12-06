@@ -54,7 +54,8 @@ jobs:
                     for sheet in metadata['sheets']}
           comparison = client.get_values(
               f"'BOX価格比較'!A1:{column_letter(widths['BOX価格比較']-1)}1")
-          master = client.get_values("'商品マスタ'!A1:I1")
+          master = client.get_values(
+              f"'商品マスタ'!A1:{column_letter(widths['商品マスタ']-1)}1")
           settings = client.get_values("'設定・ログ'!A1:H1")
           logs = client.get_values("'設定・ログ'!A5:F5")
           if not comparison or not master or not settings or not logs:

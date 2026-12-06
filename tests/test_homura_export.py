@@ -85,16 +85,40 @@ class HomuraExportTests(unittest.TestCase):
         self.assertEqual(client.rows[1][indexes["homura_first_price"]], 8000)
         self.assertEqual(len(client.rows), 2)
         self.assertEqual(len(client.master), 2)
-        self.assertEqual(client.master[1][3], "要確認")
+        self.assertEqual(client.master[1][4], "要確認")
 
     def test_confirmed_master_name_is_used(self):
         client = FakeSheets()
         records = [record("BOX", "シュリンクあり", 8000)]
         publish_homura(client, records)
         client.master[1][0] = "正式名称"
-        client.master[1][3] = "確定"
+        client.master[1][4] = "確定"
         publish_homura(client, records)
         self.assertEqual(client.rows[1][0], "正式名称")
+
+    def test_release_date_source_alias_and_notes_survive_price_update(self):
+        client = FakeSheets()
+        records = [record("BOX", "シュリンクあり", 8000)]
+        publish_homura(client, records)
+        client.master[1][2] = 45292  # 2024-01-01 in Sheets serial dates
+        client.master[1][3] = "旧表記"
+        client.master[1][5] = "公式ページ確認済み"
+        client.master[1][10] = "https://www.pokemon-card.com/products/"
+        before = client.master[1][:]
+        publish_homura(client, records)
+        self.assertEqual(client.master[1], before)
+
+    def test_master_column_reorder_keeps_release_data(self):
+        client = FakeSheets()
+        records = [record("BOX", "シュリンクあり", 8000)]
+        publish_homura(client, records)
+        client.master[1][2] = 45292
+        client.master[1][10] = "https://www.pokemon-card.com/products/example"
+        for row in client.master:
+            row[2], row[10] = row[10], row[2]
+        before = [row[:] for row in client.master]
+        publish_homura(client, records)
+        self.assertEqual(client.master, before)
 
     def test_comparison_uses_exact_condition_across_stores(self):
         headings = HEADER + ["別店・第1価格", "別店・第1取得状態", "別店・第1掲載状態"]

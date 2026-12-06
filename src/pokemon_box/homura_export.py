@@ -202,7 +202,9 @@ def publish_homura(client, records: list[PriceRecord]) -> dict[str, int]:
     if not rows:
         raise ValueError("comparison sheet is empty")
     indexes = header_index(rows[0], COMPARISON_COLUMNS)
-    master_rows = client.get_values(f"'{MASTER_SHEET}'!A1:Z1000")
+    master_width = tabs[MASTER_SHEET]["gridProperties"]["columnCount"]
+    master_rows = client.get_values(
+        f"'{MASTER_SHEET}'!A1:{column_letter(master_width - 1)}1000")
     if not master_rows:
         raise ValueError("product master is empty")
     master_indexes = header_index(master_rows[0], MASTER_COLUMNS)

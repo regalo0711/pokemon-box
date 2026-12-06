@@ -38,9 +38,11 @@ COMPARISON_COLUMNS = {
 COMPARISON_HEADERS = list(COMPARISON_COLUMNS.values())
 MASTER_COLUMNS = {
     "display_name": "商品名", "product_label": "商品種別",
-    "aliases": "別名・表記揺れ", "registration_status": "登録状態",
-    "notes": "備考", "product_id": "商品ID", "normalized_name": "正規化名",
+    "release_date": "発売日", "aliases": "別名・表記揺れ",
+    "registration_status": "登録状態", "notes": "備考",
+    "product_id": "商品ID", "normalized_name": "正規化名",
     "game_type": "ゲーム種別（内部）", "product_type": "商品区分（内部）",
+    "release_source_url": "発売日出典URL",
 }
 MASTER_HEADERS = list(MASTER_COLUMNS.values())
 SETTINGS_HEADERS = ["店舗", "取得ON/OFF", "シュリンクあり件数", "シュリンクなし件数",
