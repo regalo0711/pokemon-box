@@ -64,11 +64,12 @@ def update_homura_status(client, settings: dict, counts: dict[str, int],
 
 def append_run_log(client, kind: str, status: str, count: int,
                    detail: str, *, now: datetime | None = None) -> None:
-    rows = client.get_values(f"'{LOG_SHEET}'!I1:N1000")
+    rows = client.get_values(f"'{LOG_SHEET}'!A5:F1000")
     if not rows or rows[0] != LOG_HEADERS:
         raise ValueError("run log headings changed")
-    if len(rows) >= 1000:
+    if len(rows) >= 996:
         raise ValueError("run log is full")
     timestamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
-    client.update_values(f"'{LOG_SHEET}'!I{len(rows)+1}:N{len(rows)+1}",
+    next_row = 5 + len(rows)
+    client.update_values(f"'{LOG_SHEET}'!A{next_row}:F{next_row}",
                          [[timestamp, "ホムラ", kind, status, count, detail[:500]]])

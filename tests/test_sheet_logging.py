@@ -15,7 +15,7 @@ class FakeLogSheet:
         self.last = None
 
     def get_values(self, range_a1):
-        return [r[:] for r in (self.logs if "I1:N" in range_a1 else self.settings)]
+        return [r[:] for r in (self.logs if "A5:F" in range_a1 else self.settings)]
 
     def batch_update_values(self, data):
         self.batch = data
@@ -44,7 +44,7 @@ class SheetLoggingTests(unittest.TestCase):
                              "success")
         self.assertEqual(len(client.batch), 4)
         append_run_log(client, "全件取得", "success", 89, "63商品", now=now)
-        self.assertEqual(client.last[0], "'設定・ログ'!I2:N2")
+        self.assertEqual(client.last[0], "'設定・ログ'!A6:F6")
         self.assertEqual(client.last[1][0][4], 89)
 
 

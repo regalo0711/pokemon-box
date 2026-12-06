@@ -55,12 +55,13 @@ jobs:
           comparison = client.get_values(
               f"'BOX価格比較'!A1:{column_letter(widths['BOX価格比較']-1)}1")
           master = client.get_values("'商品マスタ'!A1:I1")
-          settings = client.get_values("'設定・ログ'!A1:N1")
-          if not comparison or not master or not settings:
+          settings = client.get_values("'設定・ログ'!A1:H1")
+          logs = client.get_values("'設定・ログ'!A5:F5")
+          if not comparison or not master or not settings or not logs:
               raise RuntimeError('Required header is empty')
           header_index(comparison[0], COMPARISON_COLUMNS)
           header_index(master[0], MASTER_COLUMNS)
-          if settings[0][:8] != SETTINGS_HEADERS or settings[0][8:14] != LOG_HEADERS:
+          if settings[0] != SETTINGS_HEADERS or logs[0] != LOG_HEADERS:
               raise RuntimeError('Settings/log headings changed')
           print('Read-only connection successful:', metadata['properties']['title'])
           print('Required tabs:', ', '.join(sorted(required)))
