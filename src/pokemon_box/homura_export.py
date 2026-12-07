@@ -337,6 +337,11 @@ def sort_comparison(client) -> dict[str, int | str]:
         check = [(row + [""] * len(rows[0]))[:len(rows[0])] for row in actual[1:]]
         if check != ordered:
             raise RuntimeError("comparison sort readback mismatch")
+    price_fields = ("first_highest", "first_median", "second_highest",
+                    "second_median", "homura_first_price", "homura_second_price")
+    client.format_number_columns(tabs[COMPARISON_SHEET]["sheetId"],
+                                 [cols[key] for key in price_fields],
+                                 tabs[COMPARISON_SHEET]["gridProperties"]["rowCount"])
     return {"order": mode, "products": len(ordered), "moved_rows": len(updates)}
 
 

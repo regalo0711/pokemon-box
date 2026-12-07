@@ -54,6 +54,23 @@ class SheetsClient:
             }}],
         })
 
+    def format_number_columns(self, sheet_id: int, columns: list[int],
+                              row_count: int) -> dict:
+        """Keep numeric display after whole-row value updates and reordering."""
+        if not columns or row_count < 2:
+            raise ValueError("price columns and data rows are required")
+        return self._request(":batchUpdate", method="POST", payload={
+            "requests": [{"repeatCell": {
+                "range": {"sheetId": sheet_id, "startRowIndex": 1,
+                          "endRowIndex": row_count,
+                          "startColumnIndex": column,
+                          "endColumnIndex": column + 1},
+                "cell": {"userEnteredFormat": {"numberFormat": {
+                    "type": "NUMBER", "pattern": "#,##0"}}},
+                "fields": "userEnteredFormat.numberFormat",
+            }} for column in columns],
+        })
+
     def update_values(self, range_a1: str, values: list[list[object]]) -> dict:
         if not values or not all(isinstance(row, list) for row in values):
             raise ValueError("non-empty rows are required")

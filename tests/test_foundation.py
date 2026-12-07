@@ -1,5 +1,6 @@
 import unittest
 from datetime import datetime, timezone
+from unittest.mock import patch
 
 from pokemon_box.models import (Condition, FetchStatus, OUTPUT_CONDITIONS,
                                 PriceGroup, make_record)
@@ -132,6 +133,22 @@ class FoundationTests(unittest.TestCase):
     def test_sheet_id_rejects_url(self):
         with self.assertRaises(ValueError):
             SheetsClient("https://docs.google.com/spreadsheets/d/abc", "token")
+
+    def test_price_number_format_targets_only_selected_columns(self):
+        client = SheetsClient("test-sheet", "token")
+        with patch.object(client, "_request", return_value={}) as request:
+            client.format_number_columns(7, [3, 5, 8], 1000)
+        path, = request.call_args.args
+        payload = request.call_args.kwargs["payload"]
+        self.assertEqual(path, ":batchUpdate")
+        self.assertEqual(request.call_args.kwargs["method"], "POST")
+        self.assertEqual([item["repeatCell"]["range"]["startColumnIndex"]
+                          for item in payload["requests"]], [3, 5, 8])
+        self.assertTrue(all(item["repeatCell"]["fields"] ==
+                            "userEnteredFormat.numberFormat" and
+                            item["repeatCell"]["cell"]["userEnteredFormat"]
+                            ["numberFormat"]["pattern"] == "#,##0"
+                            for item in payload["requests"]))
 
     def test_output_policy_for_all_four_product_types(self):
         cases = [

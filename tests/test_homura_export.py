@@ -26,6 +26,7 @@ class FakeSheets:
         self.master = [MASTER_HEADERS[:]]
         self.settings = [["表示順", "発売日が新しい順"]]
         self.updates = []
+        self.number_formats = []
 
     def metadata(self):
         return {"sheets": [{"properties": {"title": title, "sheetId": n,
@@ -55,6 +56,9 @@ class FakeSheets:
             values = update["values"][0]
             row += [""] * (offset + len(values) - len(row))
             row[offset:offset + len(values)] = values
+
+    def format_number_columns(self, sheet_id, columns, row_count):
+        self.number_formats.append((sheet_id, columns, row_count))
 
 
 class HomuraExportTests(unittest.TestCase):
@@ -294,6 +298,11 @@ class HomuraExportTests(unittest.TestCase):
         self.assertEqual(row[cidx["display_name"]], "短縮表示名")
         self.assertEqual(row[cidx["release_date"]], 45000)
         self.assertEqual(row[cidx["homura_first_price"]], 8000)
+        self.assertEqual(client.number_formats[-1],
+                         (1, [cidx[key] for key in (
+                             "first_highest", "first_median", "second_highest",
+                             "second_median", "homura_first_price",
+                             "homura_second_price")], 1000))
 
 
 if __name__ == "__main__":
