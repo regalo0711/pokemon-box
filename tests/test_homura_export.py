@@ -4,7 +4,8 @@ from datetime import datetime, timezone
 
 from pokemon_box.homura_export import (HEADER, LEGACY_HEADER, compare_store_columns,
                                       migrate_legacy_rows,
-                                      publish_homura, snapshot_rows)
+                                      publish_homura, snapshot_rows,
+                                      sort_comparison)
 from pokemon_box.models import FetchStatus, make_record
 from pokemon_box.sheet_schema import (COMPARISON_COLUMNS, MASTER_HEADERS,
                                       column_letter, header_index)
@@ -23,6 +24,7 @@ class FakeSheets:
     def __init__(self):
         self.rows = [HEADER[:]]
         self.master = [MASTER_HEADERS[:]]
+        self.settings = [["表示順", "発売日が新しい順"]]
         self.updates = []
 
     def metadata(self):
@@ -31,6 +33,8 @@ class FakeSheets:
                            for n, title in enumerate(("BOX価格比較", "商品マスタ"), 1)]}
 
     def get_values(self, range_a1):
+        if "設定・ログ" in range_a1:
+            return [row[:] for row in self.settings]
         return [row[:] for row in (self.master if "商品マスタ" in range_a1 else self.rows)]
 
     def batch_update_values(self, updates):
@@ -78,10 +82,11 @@ class HomuraExportTests(unittest.TestCase):
                    record("BOX", "シュリンクなし", 6500)]
         self.assertEqual(publish_homura(client, records)["new_products"], 1)
         indexes = header_index(client.rows[0], COMPARISON_COLUMNS)
-        client.rows[1][indexes["display_name"]] = "正式な商品名"
+        client.master[1][0] = "確認済み表示名"
+        client.rows[1][indexes["display_name"]] = "一時的な名前"
         client.rows[1][indexes["homura_first_price"]] = 7000
         self.assertEqual(publish_homura(client, records)["new_products"], 0)
-        self.assertEqual(client.rows[1][indexes["display_name"]], "正式な商品名")
+        self.assertEqual(client.rows[1][indexes["display_name"]], "確認済み表示名")
         self.assertEqual(client.rows[1][indexes["homura_first_price"]], 8000)
         self.assertEqual(len(client.rows), 2)
         self.assertEqual(len(client.master), 2)
@@ -123,7 +128,10 @@ class HomuraExportTests(unittest.TestCase):
     def test_comparison_uses_exact_condition_across_stores(self):
         headings = HEADER + ["別店・第1価格", "別店・第1取得状態", "別店・第1掲載状態"]
         row = [""] * len(headings)
-        row[6], row[15], row[21] = 8000, "success", "シュリンクあり"
+        indexes = header_index(headings, COMPARISON_COLUMNS)
+        row[indexes["homura_first_price"]] = 8000
+        row[indexes["homura_first_status"]] = "success"
+        row[indexes["homura_first_raw_condition"]] = "シュリンクあり"
         row[-3:] = [10000, "success", "シュリンクあり"]
         self.assertEqual(compare_store_columns(row, headings, "pokemon", "box")
                          ["first_highest"], 10000)
@@ -165,6 +173,127 @@ class HomuraExportTests(unittest.TestCase):
         one = record("BOX", "シュリンクあり", 8000)
         with self.assertRaises(ValueError):
             snapshot_rows([one, one])
+
+    def test_alias_and_official_name_keep_original_id_for_both_conditions(self):
+        client = FakeSheets()
+        publish_homura(client, [record("旧名", "シュリンクあり", 8000)])
+        pid = client.master[1][6]
+        client.master[1][3] = "新名"
+        client.master[1][11] = "ポケモンカードゲーム 正式名称"
+        publish_homura(client, [record("新名", "シュリンクあり", 9000),
+                                record("ポケモンカードゲーム 正式名称", "シュリンクなし", 7000)])
+        indexes = header_index(client.rows[0], COMPARISON_COLUMNS)
+        self.assertEqual(len(client.rows), 2)
+        self.assertEqual(len(client.master), 2)
+        self.assertEqual(client.rows[1][indexes["product_id"]], pid)
+        self.assertEqual(client.rows[1][indexes["homura_first_price"]], 9000)
+        self.assertEqual(client.rows[1][indexes["homura_second_price"]], 7000)
+
+    def test_ambiguous_alias_rejected_before_writing(self):
+        client = FakeSheets()
+        publish_homura(client, [record("BOX-A", "シュリンクあり", 8000),
+                                record("BOX-B", "シュリンクあり", 9000)])
+        client.master[1][3] = "共通名"
+        client.master[2][3] = "共通名"
+        client.updates.clear()
+        with self.assertRaisesRegex(ValueError, "ambiguous master title"):
+            publish_homura(client, [record("共通名", "シュリンクあり", 10000)])
+        self.assertEqual(client.updates, [])
+
+    def test_alias_conflict_with_direct_id_is_rejected(self):
+        client = FakeSheets()
+        publish_homura(client, [record("BOX-A", "シュリンクあり", 8000),
+                                record("BOX-B", "シュリンクあり", 9000)])
+        client.master[1][3] = "BOX-B"
+        client.updates.clear()
+        with self.assertRaisesRegex(ValueError, "ambiguous master title"):
+            publish_homura(client, [record("BOX-B", "シュリンクあり", 10000)])
+        self.assertEqual(client.updates, [])
+
+    def test_new_unconfirmed_product_does_not_replace_existing_row(self):
+        client = FakeSheets()
+        publish_homura(client, [record("既存", "シュリンクあり", 8000)])
+        existing_id = client.master[1][6]
+        publish_homura(client, [record("既存", "シュリンクあり", 8000),
+                                record("新商品", "シュリンクあり", 9000)])
+        cidx = header_index(client.rows[0], COMPARISON_COLUMNS)
+        by_id = {row[cidx["product_id"]]: row for row in client.rows[1:]}
+        self.assertEqual(len(by_id), 2)
+        self.assertEqual(by_id[existing_id][cidx["homura_first_price"]], 8000)
+        self.assertEqual(len(client.master), 3)
+        self.assertEqual(client.master[2][4], "要確認")
+
+    def test_sort_modes_move_whole_rows_and_keep_unknown_date_last(self):
+        client = FakeSheets()
+        publish_homura(client, [record("B", "シュリンクあり", 8000),
+                                record("A", "シュリンクあり", 9000),
+                                record("C", "シュリンクあり", 10000)])
+        for row in client.master[1:]:
+            if row[client.master[0].index("商品名")] == "A":
+                row[client.master[0].index("発売日")] = 45000
+            elif row[client.master[0].index("商品名")] == "B":
+                row[client.master[0].index("発売日")] = 46000
+        cidx = header_index(client.rows[0], COMPARISON_COLUMNS)
+        def names():
+            return [row[cidx["display_name"]] for row in client.rows[1:]]
+        for mode, expected in (("発売日が新しい順", ["B", "A", "C"]),
+                               ("発売日が古い順", ["A", "B", "C"]),
+                               ("商品名順", ["A", "B", "C"]),
+                               ("最高買取価格が高い順", ["C", "A", "B"])):
+            client.settings[0][1] = mode
+            sort_comparison(client)
+            self.assertEqual(names(), expected)
+            prices = {row[cidx["display_name"]]: row[cidx["homura_first_price"]]
+                      for row in client.rows[1:]}
+            self.assertEqual(prices, {"A": 9000, "B": 8000, "C": 10000})
+
+    def test_invalid_date_goes_to_end_without_stopping_sort(self):
+        client = FakeSheets()
+        publish_homura(client, [record("A", "シュリンクあり", 8000),
+                                record("B", "シュリンクあり", 9000)])
+        client.master[1][2] = "not a date"
+        client.master[2][2] = 45000
+        client.settings[0][1] = "発売日が新しい順"
+        sort_comparison(client)
+        cidx = header_index(client.rows[0], COMPARISON_COLUMNS)
+        self.assertEqual(client.rows[1][cidx["display_name"]], "B")
+
+    def test_new_headings_still_aggregate_raw_prices(self):
+        client = FakeSheets()
+        publish_homura(client, [record("BOX", "シュリンクあり", 8000),
+                                record("BOX", "シュリンクなし", 6000)])
+        cidx = header_index(client.rows[0], COMPARISON_COLUMNS)
+        row = client.rows[1]
+        self.assertEqual(row[cidx["first_highest"]], 8000)
+        self.assertEqual(row[cidx["second_highest"]], 6000)
+
+    def test_one_failed_condition_does_not_zero_other_price(self):
+        client = FakeSheets()
+        publish_homura(client, [record("BOX", "シュリンクあり", 8000),
+                                record("BOX", "シュリンクなし", 6000)])
+        publish_homura(client, [record("BOX", "シュリンクあり", None,
+                                       FetchStatus.ERROR),
+                                record("BOX", "シュリンクなし", 7000)])
+        cidx = header_index(client.rows[0], COMPARISON_COLUMNS)
+        row = client.rows[1]
+        self.assertEqual(row[cidx["homura_first_price"]], "")
+        self.assertEqual(row[cidx["first_highest"]], "")
+        self.assertEqual(row[cidx["homura_second_price"]], 7000)
+        self.assertEqual(row[cidx["second_highest"]], 7000)
+
+    def test_sort_only_syncs_master_display_and_date_without_price_change(self):
+        client = FakeSheets()
+        publish_homura(client, [record("BOX", "シュリンクあり", 8000)])
+        client.master[1][0] = "短縮表示名"
+        client.master[1][2] = 45000
+        result = sort_comparison(client)
+        cidx = header_index(client.rows[0], COMPARISON_COLUMNS)
+        row = client.rows[1]
+        self.assertEqual(result["order"], "発売日が新しい順")
+        self.assertEqual(result["moved_rows"], 1)
+        self.assertEqual(row[cidx["display_name"]], "短縮表示名")
+        self.assertEqual(row[cidx["release_date"]], 45000)
+        self.assertEqual(row[cidx["homura_first_price"]], 8000)
 
 
 if __name__ == "__main__":

@@ -8,7 +8,8 @@
       "https://www.30th.pokemon-card.com/product/m6a"
     ],
     "note": "公式30周年特設サイトの商品情報に発売日と商品名を明記。",
-    "status": "確定"
+    "status": "確定",
+    "display_name": "30th CELEBRATION"
   },
   {
     "row": 3,
@@ -20,7 +21,8 @@
       "https://www.pokemon-card.com/products/index.html?dateLowerD=1&dateLowerM=1&dateLowerY=2018&dateUpperD=31&dateUpperM=12&dateUpperY=2018&productType=expansion"
     ],
     "note": "発売当日の公式告知と公式商品一覧で確認。",
-    "status": "確定"
+    "status": "確定",
+    "display_name": "GXウルトラシャイニー"
   },
   {
     "row": 4,
@@ -31,7 +33,8 @@
       "https://www.pokemon-card.com/ex/s8b/index.html"
     ],
     "note": "公式商品ページ。掲載名は英字大小文字が異なる。",
-    "status": "確定"
+    "status": "確定",
+    "display_name": "VMAXクライマックス"
   },
   {
     "row": 5,
@@ -42,7 +45,8 @@
       "https://www.pokemon-card.com/products/s/s1a.html"
     ],
     "note": "公式商品ページに発売日を明記。",
-    "status": "確定"
+    "status": "確定",
+    "display_name": "VMAXライジング"
   },
   {
     "row": 6,
@@ -53,7 +57,8 @@
       "https://www.pokemon-card.com/ex/s12a/"
     ],
     "note": "公式商品ページ。",
-    "status": "確定"
+    "status": "確定",
+    "display_name": "VSTARユニバース"
   },
   {
     "row": 7,
@@ -64,7 +69,8 @@
       "https://www.pokemon-card.com/ex/m5/index.html"
     ],
     "note": "公式商品ページに発売日を明記。",
-    "status": "確定"
+    "status": "確定",
+    "display_name": "アビスアイ"
   },
   {
     "row": 8,
@@ -75,7 +81,8 @@
       "https://www.pokemon-card.com/ex/sm12/"
     ],
     "note": "公式商品ページ。",
-    "status": "確定"
+    "status": "確定",
+    "display_name": "オルタージェネシス"
   },
   {
     "row": 9,
@@ -86,7 +93,8 @@
       "https://www.pokemon-card.com/products/sv/SV5a.html"
     ],
     "note": "公式商品ページ。",
-    "status": "確定"
+    "status": "確定",
+    "display_name": "クリムゾンヘイズ"
   },
   {
     "row": 10,
@@ -97,7 +105,8 @@
       "https://www.pokemon-card.com/products/sv/sv2.html"
     ],
     "note": "スノーハザードとの同時発売。別商品として維持。",
-    "status": "確定"
+    "status": "確定",
+    "display_name": "クレイバースト"
   },
   {
     "row": 11,
@@ -108,7 +117,8 @@
       "https://www.pokemon-card.com/ex/sv5/index.html"
     ],
     "note": "ワイルドフォースとの同時発売。",
-    "status": "確定"
+    "status": "確定",
+    "display_name": "サイバージャッジ"
   },
   {
     "row": 12,
@@ -119,7 +129,8 @@
       "https://www.pokemon-card.com/ex/s4a/"
     ],
     "note": "公式商品ページ。",
-    "status": "確定"
+    "status": "確定",
+    "display_name": "シャイニースターV"
   },
   {
     "row": 13,
@@ -130,19 +141,22 @@
       "https://www.pokemon-card.com/ex/sv4a/index.html"
     ],
     "note": "公式商品ページ。",
-    "status": "確定"
+    "status": "確定",
+    "display_name": "シャイニートレジャーex"
   },
   {
     "row": 14,
     "original_name": "シールドV",
-    "official_name": null,
-    "release_date": null,
+    "official_name": "ポケモンカードゲーム ソード＆シールド 拡張パック「シールド」",
+    "release_date": "2019-12-06",
     "source_urls": [
-      "https://www.pokemon-card.com/ex/s1/index.html",
-      "https://www.pokemon-card.com/info/2019/20191202_002208.html"
+      "https://kaitori-homura.com/products/3409",
+      "https://www.suruga-ya.jp/kaitori/kaitori_detail/630015093",
+      "https://www.pokemon-card.com/ex/s1/index.html"
     ],
-    "note": "公式名称は拡張パック「シールド」（2019-12-06発売）。掲載名の末尾Vとの同一商品対応を確認できないため保留。",
-    "status": "要確認"
+    "note": "ホムラの掲載名とコード末尾13桁を、同名BOXのJAN・公式商品情報と照合。コード先頭2桁を店舗区分とみなす点は推論。",
+    "status": "確定",
+    "display_name": "シールドV"
   },
   {
     "row": 15,
@@ -153,7 +167,8 @@
       "https://www.pokemon-card.com/ex/sv1/"
     ],
     "note": "公式商品ページ。",
-    "status": "確定"
+    "status": "確定",
+    "display_name": "スカーレットex"
   },
   {
     "row": 16,
@@ -164,7 +179,8 @@
       "https://www.pokemon-card.com/ex/s9/index.html"
     ],
     "note": "公式商品ページ。",
-    "status": "確定"
+    "status": "確定",
+    "display_name": "スターバース"
   },
   {
     "row": 17,
@@ -175,7 +191,8 @@
       "https://www.pokemon-card.com/ex/sv7/index.html"
     ],
     "note": "公式商品ページに発売日を明記。",
-    "status": "確定"
+    "status": "確定",
+    "display_name": "ステラミラクル"
   },
   {
     "row": 18,
@@ -186,7 +203,8 @@
       "https://www.pokemon-card.com/ex/m6/"
     ],
     "note": "公式商品ページに発売日を明記。",
-    "status": "確定"
+    "status": "確定",
+    "display_name": "ストームエメラルダ"
   },
   {
     "row": 19,
@@ -197,7 +215,8 @@
       "https://www.pokemon-card.com/products/sv/sv2.html"
     ],
     "note": "クレイバーストとの同時発売。別商品として維持。",
-    "status": "確定"
+    "status": "確定",
+    "display_name": "スノーハザード"
   },
   {
     "row": 20,
@@ -208,19 +227,22 @@
       "https://www.pokemon-card.com/ex/s10/index.html"
     ],
     "note": "タイムゲイザーとの同時発売。別商品として維持。",
-    "status": "確定"
+    "status": "確定",
+    "display_name": "スペースジャグラー"
   },
   {
     "row": 21,
     "original_name": "ソードV",
-    "official_name": null,
-    "release_date": null,
+    "official_name": "ポケモンカードゲーム ソード＆シールド 拡張パック「ソード」",
+    "release_date": "2019-12-06",
     "source_urls": [
-      "https://www.pokemon-card.com/ex/s1/index.html",
-      "https://www.pokemon-card.com/info/2019/20191206_002225.html"
+      "https://kaitori-homura.com/products/3410",
+      "https://www.suruga-ya.jp/kaitori/kaitori_detail/630015092",
+      "https://www.pokemon-card.com/ex/s1/index.html"
     ],
-    "note": "公式名称は拡張パック「ソード」（2019-12-06発売）。掲載名の末尾Vとの同一商品対応を確認できないため保留。",
-    "status": "要確認"
+    "note": "ホムラの掲載名とコード末尾13桁を、同名BOXのJAN・公式商品情報と照合。コード先頭2桁を店舗区分とみなす点は推論。",
+    "status": "確定",
+    "display_name": "ソードV"
   },
   {
     "row": 22,
@@ -231,7 +253,8 @@
       "https://www.pokemon-card.com/ex/s10/index.html"
     ],
     "note": "スペースジャグラーとの同時発売。別商品として維持。",
-    "status": "確定"
+    "status": "確定",
+    "display_name": "タイムゲイザー"
   },
   {
     "row": 23,
@@ -242,7 +265,8 @@
       "https://www.pokemon-card.com/ex/sm12a/index.html"
     ],
     "status": "確定",
-    "note": "公式特設ページの商品情報。公式ニュースでは「TAG TEAM GX タッグオールスターズ」とも表記。"
+    "note": "公式特設ページの商品情報。公式ニュースでは「TAG TEAM GX タッグオールスターズ」とも表記。",
+    "display_name": "タッグオールスターズ"
   },
   {
     "row": 24,
@@ -254,7 +278,8 @@
       "https://www.pokemon-card.com/products/index.html?dateLowerD=1&dateLowerM=1&dateLowerY=2018&dateUpperD=31&dateUpperM=12&dateUpperY=2018&productType=expansion"
     ],
     "status": "確定",
-    "note": "公式特設ページと公式商品アーカイブで確認。"
+    "note": "公式特設ページと公式商品アーカイブで確認。",
+    "display_name": "タッグボルト"
   },
   {
     "row": 25,
@@ -265,7 +290,8 @@
       "https://www.pokemon-card.com/products/s/s10a.html"
     ],
     "status": "確定",
-    "note": "公式商品情報。"
+    "note": "公式商品情報。",
+    "display_name": "ダークファンタズマ"
   },
   {
     "row": 26,
@@ -276,7 +302,8 @@
       "https://www.pokemon-card.com/ex/sv8a/"
     ],
     "status": "確定",
-    "note": "公式特設ページの商品情報。"
+    "note": "公式特設ページの商品情報。",
+    "display_name": "テラスタルフェスex"
   },
   {
     "row": 27,
@@ -287,7 +314,8 @@
       "https://www.pokemon-card.com/products/sv/sv1a.html"
     ],
     "status": "確定",
-    "note": "公式商品情報。"
+    "note": "公式商品情報。",
+    "display_name": "トリプレットビート"
   },
   {
     "row": 28,
@@ -299,8 +327,9 @@
       "https://www.pokemon-card.com/info/2019.html",
       "https://www.pokemon-card.com/products/index.html?dateLowerD=1&dateLowerM=1&dateLowerY=2019&dateUpperD=31&dateUpperM=12&dateUpperY=2019&productType=expansion"
     ],
-    "status": "要確認",
-    "note": "公式特設ページの見出しは8月2日、同ページの商品情報欄は誤って7月5日と記載。公式ニュースの発売告知と公式商品アーカイブは2019年8月2日で一致。矛盾を記録した上で日付は8月2日。"
+    "status": "確定",
+    "note": "公式商品一覧・公式ニュース・特設ページ見出しは2019年8月2日で一致。特設ページ内の商品情報画像のみ7月5日と矛盾するため、その事実を記録。画像内日付の誤記という解釈は推論。",
+    "display_name": "ドリームリーグ"
   },
   {
     "row": 29,
@@ -311,7 +340,8 @@
       "https://www.pokemon-card.com/products/sv/sv6a.html"
     ],
     "status": "確定",
-    "note": "公式商品情報。"
+    "note": "公式商品情報。",
+    "display_name": "ナイトワンダラー"
   },
   {
     "row": 30,
@@ -322,7 +352,8 @@
       "https://www.pokemon-card.com/ex/m7/"
     ],
     "status": "確定",
-    "note": "公式特設ページの商品情報。"
+    "note": "公式特設ページの商品情報。",
+    "display_name": "ハドウシーカー"
   },
   {
     "row": 31,
@@ -333,7 +364,8 @@
       "https://www.pokemon-card.com/ex/sv1/"
     ],
     "status": "確定",
-    "note": "公式特設ページはスカーレットexと併記。同時発売だが別商品として維持。"
+    "note": "公式特設ページはスカーレットexと併記。同時発売だが別商品として維持。",
+    "display_name": "バイオレットex"
   },
   {
     "row": 32,
@@ -344,7 +376,8 @@
       "https://www.pokemon-card.com/ex/sv9/"
     ],
     "status": "確定",
-    "note": "公式特設ページの商品情報。デッキビルドBOXとは別商品。"
+    "note": "公式特設ページの商品情報。デッキビルドBOXとは別商品。",
+    "display_name": "バトルパートナーズ"
   },
   {
     "row": 33,
@@ -355,7 +388,8 @@
       "https://www.pokemon-card.com/products/s/s9a.html"
     ],
     "status": "確定",
-    "note": "公式商品情報。"
+    "note": "公式商品情報。",
+    "display_name": "バトルリージョン"
   },
   {
     "row": 34,
@@ -366,7 +400,8 @@
       "https://www.pokemon-card.com/ex/s12/index.html"
     ],
     "status": "確定",
-    "note": "公式特設ページの商品情報。"
+    "note": "公式特設ページの商品情報。",
+    "display_name": "パラダイムトリガー"
   },
   {
     "row": 35,
@@ -377,7 +412,8 @@
       "https://www.pokemon-card.com/ex/sv11/index.html"
     ],
     "status": "確定",
-    "note": "公式商品情報。通常版は7枚入り。デラックス版と区別。"
+    "note": "公式商品情報。通常版は7枚入り。デラックス版と区別。",
+    "display_name": "ブラックボルト"
   },
   {
     "row": 36,
@@ -388,7 +424,8 @@
       "https://www.pokemon-card.com/ex/sv11/index.html"
     ],
     "status": "確定",
-    "note": "公式商品情報。デラックス版は35枚入り。通常版と別商品として維持。"
+    "note": "公式商品情報。デラックス版は35枚入り。通常版と別商品として維持。",
+    "display_name": "ブラックボルトDX"
   },
   {
     "row": 37,
@@ -399,7 +436,8 @@
       "https://www.pokemon-card.com/ex/sv11/index.html"
     ],
     "status": "確定",
-    "note": "公式商品情報。通常版は7枚入り。デラックス版と区別。"
+    "note": "公式商品情報。通常版は7枚入り。デラックス版と区別。",
+    "display_name": "ホワイトフレア"
   },
   {
     "row": 38,
@@ -410,7 +448,8 @@
       "https://www.pokemon-card.com/ex/sv11/index.html"
     ],
     "status": "確定",
-    "note": "公式商品情報。デラックス版は35枚入り。通常版と別商品として維持。"
+    "note": "公式商品情報。デラックス版は35枚入り。通常版と別商品として維持。",
+    "display_name": "ホワイトフレアDX"
   },
   {
     "row": 39,
@@ -422,7 +461,8 @@
       "https://www.pokemon-card.com/info/003282.html"
     ],
     "status": "確定",
-    "note": "公式表記は英字・アクセント付きのPokémon GO。スペシャルセットとは別商品。"
+    "note": "公式表記は英字・アクセント付きのPokémon GO。スペシャルセットとは別商品。",
+    "display_name": "ポケモンGO"
   },
   {
     "row": 40,
@@ -433,7 +473,8 @@
       "https://www.pokemon-card.com/ex/sv2a/index.html"
     ],
     "status": "確定",
-    "note": "公式特設ページの商品情報。カードファイルセットとは別商品。"
+    "note": "公式特設ページの商品情報。カードファイルセットとは別商品。",
+    "display_name": "ポケモンカード151"
   },
   {
     "row": 41,
@@ -444,7 +485,8 @@
       "https://www.pokemon-card.com/ex/m3/index.html"
     ],
     "status": "確定",
-    "note": "公式特設ページの商品情報。スペシャルカードセットとは別商品。"
+    "note": "公式特設ページの商品情報。スペシャルカードセットとは別商品。",
+    "display_name": "ムニキスゼロ"
   },
   {
     "row": 42,
@@ -455,7 +497,8 @@
       "https://www.pokemon-card.com/ex/m1/index.html"
     ],
     "status": "確定",
-    "note": "公式特設ページの商品情報。メガブレイブとは別商品。"
+    "note": "公式特設ページの商品情報。メガブレイブとは別商品。",
+    "display_name": "メガシンフォニア"
   },
   {
     "row": 43,
@@ -466,7 +509,8 @@
       "https://www.pokemon-card.com/ex/m2a/index.html"
     ],
     "status": "確定",
-    "note": "公式表記は英大文字MEGA。"
+    "note": "公式表記は英大文字MEGA。",
+    "display_name": "MEGAドリームex"
   },
   {
     "row": 44,
@@ -477,7 +521,8 @@
       "https://www.pokemon-card.com/ex/m1/"
     ],
     "note": "公式商品情報の発売日。別商品のプレミアムトレーナーボックスと区別。",
-    "status": "確定"
+    "status": "確定",
+    "display_name": "メガブレイブ"
   },
   {
     "row": 45,
@@ -488,7 +533,8 @@
       "https://www.pokemon-card.com/products/sv/sv3a.html"
     ],
     "note": "公式商品情報の発売日。",
-    "status": "確定"
+    "status": "確定",
+    "display_name": "レイジングサーフ"
   },
   {
     "row": 46,
@@ -499,7 +545,8 @@
       "https://www.pokemon-card.com/ex/sv10/index.html"
     ],
     "note": "公式商品情報の発売日。同時発売のアタッシュケースセットとは別商品。",
-    "status": "確定"
+    "status": "確定",
+    "display_name": "ロケット団の栄光"
   },
   {
     "row": 47,
@@ -510,7 +557,8 @@
       "https://www.pokemon-card.com/ex/s11/"
     ],
     "note": "公式商品情報の発売日。後日発売のVSTARスペシャルセットと区別。",
-    "status": "確定"
+    "status": "確定",
+    "display_name": "ロストアビス"
   },
   {
     "row": 48,
@@ -521,7 +569,8 @@
       "https://www.pokemon-card.com/ex/sv5/"
     ],
     "note": "公式商品情報の発売日。同時発売のサイバージャッジとは別商品。",
-    "status": "確定"
+    "status": "確定",
+    "display_name": "ワイルドフォース"
   },
   {
     "row": 49,
@@ -532,7 +581,8 @@
       "https://www.pokemon-card.com/products/s/s5.html"
     ],
     "note": "公式商品情報の発売日。同時発売の連撃マスターとは別商品。",
-    "status": "確定"
+    "status": "確定",
+    "display_name": "一撃マスター"
   },
   {
     "row": 50,
@@ -543,7 +593,8 @@
       "https://www.pokemon-card.com/ex/s4/index.html"
     ],
     "note": "公式商品情報の発売日。",
-    "status": "確定"
+    "status": "確定",
+    "display_name": "仰天のボルテッカー"
   },
   {
     "row": 51,
@@ -554,7 +605,8 @@
       "https://www.pokemon-card.com/products/s/s3a.html"
     ],
     "note": "公式商品情報の発売日。",
-    "status": "確定"
+    "status": "確定",
+    "display_name": "伝説の鼓動"
   },
   {
     "row": 52,
@@ -565,7 +617,8 @@
       "https://www.pokemon-card.com/products/s/s5a.html"
     ],
     "note": "公式商品情報の発売日。",
-    "status": "確定"
+    "status": "確定",
+    "display_name": "双璧のファイター"
   },
   {
     "row": 53,
@@ -576,7 +629,8 @@
       "https://www.pokemon-card.com/ex/sv4/index.html"
     ],
     "note": "公式商品情報の発売日。同時発売の未来の一閃とは別商品。",
-    "status": "確定"
+    "status": "確定",
+    "display_name": "古代の咆哮"
   },
   {
     "row": 54,
@@ -587,7 +641,8 @@
       "https://www.pokemon-card.com/ex/sv6/"
     ],
     "note": "公式商品情報の発売日。同日発売のスペシャルジャンボカードセットと区別。",
-    "status": "確定"
+    "status": "確定",
+    "display_name": "変幻の仮面"
   },
   {
     "row": 55,
@@ -598,7 +653,8 @@
       "https://www.pokemon-card.com/products/s/s7.html"
     ],
     "note": "公式商品情報の発売日。同時発売の蒼空ストリームとは別商品。",
-    "status": "確定"
+    "status": "確定",
+    "display_name": "摩天パーフェクト"
   },
   {
     "row": 56,
@@ -609,7 +665,8 @@
       "https://www.pokemon-card.com/ex/sv4/index.html"
     ],
     "note": "公式商品情報の発売日。同時発売の古代の咆哮とは別商品。",
-    "status": "確定"
+    "status": "確定",
+    "display_name": "未来の一閃"
   },
   {
     "row": 57,
@@ -620,7 +677,8 @@
       "https://www.pokemon-card.com/products/sv/sv7a.html"
     ],
     "note": "公式商品情報の発売日。",
-    "status": "確定"
+    "status": "確定",
+    "display_name": "楽園ドラゴーナ"
   },
   {
     "row": 58,
@@ -631,7 +689,8 @@
       "https://www.pokemon-card.com/products/s/s6.html"
     ],
     "note": "公式商品情報の発売日。同時発売の白銀のランスとは別商品。",
-    "status": "確定"
+    "status": "確定",
+    "display_name": "漆黒のガイスト"
   },
   {
     "row": 59,
@@ -642,7 +701,8 @@
       "https://www.pokemon-card.com/products/sv/sv9a.html"
     ],
     "note": "公式商品情報に発売日明記。",
-    "status": "確定"
+    "status": "確定",
+    "display_name": "熱風のアリーナ"
   },
   {
     "row": 60,
@@ -653,7 +713,8 @@
       "https://www.pokemon-card.com/products/s/s11a.html"
     ],
     "note": "公式商品情報の発売日。",
-    "status": "確定"
+    "status": "確定",
+    "display_name": "白熱のアルカナ"
   },
   {
     "row": 61,
@@ -664,7 +725,8 @@
       "https://www.pokemon-card.com/products/s/s6.html"
     ],
     "note": "公式商品情報の発売日。同時発売の漆黒のガイストとは別商品。",
-    "status": "確定"
+    "status": "確定",
+    "display_name": "白銀のランス"
   },
   {
     "row": 62,
@@ -675,7 +737,8 @@
       "https://www.pokemon-card.com/ex/sv8/index.html"
     ],
     "note": "公式商品情報の発売日。",
-    "status": "確定"
+    "status": "確定",
+    "display_name": "超電ブレイカー"
   },
   {
     "row": 63,
@@ -686,7 +749,8 @@
       "https://www.pokemon-card.com/products/s/s5.html"
     ],
     "note": "公式商品情報の発売日。同時発売の一撃マスターとは別商品。",
-    "status": "確定"
+    "status": "確定",
+    "display_name": "連撃マスター"
   },
   {
     "row": 64,
@@ -697,6 +761,7 @@
       "https://www.pokemon-card.com/ex/sv3/index.html"
     ],
     "note": "公式商品情報の発売日。同日発売のデッキビルドBOXとは別商品。",
-    "status": "確定"
+    "status": "確定",
+    "display_name": "黒炎の支配者"
   }
 ]

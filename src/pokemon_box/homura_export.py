@@ -1,17 +1,22 @@
 """Update Homura's raw prices without moving product rows or manual columns."""
 from collections import defaultdict
+from dataclasses import replace
 from datetime import datetime
 from hashlib import sha256
 from statistics import median
+import math
+import re
 
 from .models import FetchStatus, PriceGroup, PriceRecord
 from .models import output_group
-from .normalize import normalize_condition
+from .normalize import normalize_condition, normalize_name
 from .safety import validate_batch
 from .sheet_schema import (COMPARISON_COLUMNS, COMPARISON_HEADERS,
                            COMPARISON_SHEET, MASTER_COLUMNS, MASTER_HEADERS,
                            MASTER_SHEET, column_letter, header_index,
-                           display_time, product_label, published_display_name)
+                           LOG_SHEET, SORT_OPTIONS, SORT_SETTING_HEADER,
+                           display_time, product_label,
+                           published_display_name)
 
 
 LEGACY_HEADER = [
@@ -49,14 +54,23 @@ def compare_store_columns(row: list[object], headings: list[str],
         prices = []
         conditions = set()
         suffix = f"・{label}価格"
+        candidates = []
+        prefix = "first" if group == PriceGroup.FIRST else "second"
         for index, heading in enumerate(headings):
-            if not heading.endswith(suffix):
+            if heading == COMPARISON_COLUMNS[f"homura_{prefix}_price"]:
+                shop = "ホムラ"
+                status_label = COMPARISON_COLUMNS[f"homura_{prefix}_status"]
+                condition_label = COMPARISON_COLUMNS[f"homura_{prefix}_raw_condition"]
+            elif heading.endswith(suffix):
+                shop = heading[:-len(suffix)]
+                status_label = f"{shop}・{label}取得状態"
+                condition_label = f"{shop}・{label}掲載状態"
+            else:
                 continue
-            shop = heading[:-len(suffix)]
-            status_label = f"{shop}・{label}取得状態"
-            condition_label = f"{shop}・{label}掲載状態"
             if status_label not in headings or condition_label not in headings:
                 raise ValueError(f"store provenance columns are missing: {shop}")
+            candidates.append((index, shop, status_label, condition_label))
+        for index, shop, status_label, condition_label in candidates:
             price = row[index] if index < len(row) else ""
             status = row[headings.index(status_label)] if headings.index(status_label) < len(row) else ""
             raw_condition = row[headings.index(condition_label)] if headings.index(condition_label) < len(row) else ""
@@ -70,7 +84,6 @@ def compare_store_columns(row: list[object], headings: list[str],
             prices.append(price)
             conditions.add(condition)
         high, med = _summary(prices) if len(conditions) <= 1 else ("", "")
-        prefix = "first" if group == PriceGroup.FIRST else "second"
         result[f"{prefix}_highest"] = high
         result[f"{prefix}_median"] = med
     return result
@@ -153,6 +166,7 @@ def migrate_legacy_rows(rows: list[list[object]]) -> list[list[object]]:
         display = published_display_name(source_name) if source_name else old[3]
         record = {
             "display_name": display, "product_label": product_label(old[1], old[2]),
+            "release_date": "",
             "first_highest": first, "first_median": first,
             "second_highest": second, "second_median": second,
             "homura_first_price": first, "homura_second_price": second,
@@ -190,9 +204,145 @@ def _append_updates(updates: list[dict], sheet: str, row_number: int,
                         "values": [[value for _, value in group]]})
 
 
+def _master_lookup(master_rows: list[list[object]], indexes: dict[str, int]):
+    """Use exact typed aliases; never infer identity from a partial title."""
+    by_id = {}
+    by_name = defaultdict(set)
+    for row in master_rows[1:]:
+        row = (row + [""] * len(master_rows[0]))[:len(master_rows[0])]
+        pid = row[indexes["product_id"]]
+        if not pid:
+            if any(value not in (None, "") for value in row):
+                raise ValueError("unidentified product master row")
+            continue
+        if pid in by_id:
+            raise ValueError(f"duplicate master product_id: {pid}")
+        by_id[pid] = row
+        game, kind = row[indexes["game_type"]], row[indexes["product_type"]]
+        names = [row[indexes["normalized_name"]], row[indexes["display_name"]]]
+        if "official_name" in indexes:
+            names.append(row[indexes["official_name"]])
+        aliases = row[indexes["aliases"]]
+        if isinstance(aliases, str):
+            names.extend(re.split(r"[\n,、;；]", aliases))
+        for name in names:
+            if isinstance(name, str) and name.strip():
+                by_name[(game, kind, normalize_name(name))].add(pid)
+    return by_id, by_name
+
+
+def _resolve_records(records: list[PriceRecord], master_by_id: dict,
+                     names: dict, indexes: dict) -> list[PriceRecord]:
+    resolved = []
+    for record in records:
+        key = (record.game_type, record.product_type, record.product_name)
+        candidates = names.get(key, set())
+        direct = product_id(*key)
+        if direct in master_by_id:
+            if candidates - {direct}:
+                raise ValueError(f"ambiguous master title: {record.product_name}")
+            master = master_by_id[direct]
+            if (master[indexes["game_type"]], master[indexes["product_type"]]) != key[:2]:
+                raise ValueError(f"master product type mismatch: {direct}")
+            pid = direct
+        elif len(candidates) == 1:
+            pid = next(iter(candidates))
+        elif len(candidates) > 1:
+            raise ValueError(f"ambiguous master title: {record.product_name}")
+        else:
+            resolved.append(record)
+            continue
+        canonical = master_by_id[pid][indexes["normalized_name"]]
+        if not canonical or product_id(*key[:2], canonical) != pid:
+            raise ValueError(f"master identity mismatch: {pid}")
+        resolved.append(replace(record, product_name=canonical))
+    return resolved
+
+
+def _sort_mode(client) -> str:
+    """Validate the operator's setting before any price update is written."""
+    setting = client.get_values(f"'{LOG_SHEET}'!J1:K1")
+    if len(setting) != 1 or setting[0][:1] != [SORT_SETTING_HEADER] or len(setting[0]) < 2:
+        raise ValueError("display order setting is missing")
+    mode = setting[0][1]
+    if mode not in SORT_OPTIONS:
+        raise ValueError(f"invalid display order: {mode}")
+    return mode
+
+
+def sort_comparison(client) -> dict[str, int | str]:
+    """Move complete product rows together, using master dates and stable ties."""
+    mode = _sort_mode(client)
+    metadata = client.metadata()
+    tabs = {s["properties"]["title"]: s["properties"] for s in metadata["sheets"]}
+    for name in (COMPARISON_SHEET, MASTER_SHEET):
+        if name not in tabs:
+            raise ValueError(f"required sheet is missing: {name}")
+    width = tabs[COMPARISON_SHEET]["gridProperties"]["columnCount"]
+    rows = client.get_values(f"'{COMPARISON_SHEET}'!A1:{column_letter(width-1)}1000")
+    if not rows:
+        raise ValueError("comparison sheet is empty")
+    cols = header_index(rows[0], COMPARISON_COLUMNS)
+    master_width = tabs[MASTER_SHEET]["gridProperties"]["columnCount"]
+    masters = client.get_values(f"'{MASTER_SHEET}'!A1:{column_letter(master_width-1)}1000")
+    if not masters:
+        raise ValueError("product master is empty")
+    master_cols = header_index(masters[0], MASTER_COLUMNS)
+    master_by_id, _ = _master_lookup(masters, master_cols)
+    values = []
+    original_rows = []
+    seen = set()
+    for row in rows[1:]:
+        row = (row + [""] * len(rows[0]))[:len(rows[0])]
+        pid = row[cols["product_id"]]
+        if not pid:
+            if any(value not in (None, "") for value in row):
+                raise ValueError("unidentified comparison row")
+            continue
+        if pid in seen or pid not in master_by_id:
+            raise ValueError(f"duplicate or unmatched comparison product_id: {pid}")
+        seen.add(pid)
+        original_rows.append(row[:])
+        master = master_by_id[pid]
+        display = master[master_cols["display_name"]]
+        if not display:
+            raise ValueError(f"master display name is blank: {pid}")
+        row[cols["display_name"]] = display
+        row[cols["release_date"]] = master[master_cols["release_date"]]
+        values.append(row)
+    def key(row):
+        pid = row[cols["product_id"]]
+        master = master_by_id[pid]
+        date = master[master_cols["release_date"]]
+        valid_date = type(date) in (int, float) and math.isfinite(date) and date > 0
+        name = normalize_name(str(row[cols["display_name"]]))
+        if mode == "発売日が新しい順":
+            return (not valid_date, -date if valid_date else 0, name, pid)
+        if mode == "発売日が古い順":
+            return (not valid_date, date if valid_date else 0, name, pid)
+        if mode == "商品名順":
+            return (name, pid)
+        price = row[cols["first_highest"]]
+        valid_price = type(price) in (int, float) and math.isfinite(price) and price > 0
+        return (not valid_price, -price if valid_price else 0, name, pid)
+    ordered = sorted(values, key=key)
+    updates = []
+    for i, row in enumerate(ordered, 2):
+        if i-2 >= len(original_rows) or row != original_rows[i-2]:
+            updates.append({"range": f"'{COMPARISON_SHEET}'!A{i}:{column_letter(len(rows[0])-1)}{i}",
+                            "values": [row]})
+    if updates:
+        client.batch_update_values(updates)
+        actual = client.get_values(f"'{COMPARISON_SHEET}'!A1:{column_letter(width-1)}{len(ordered)+1}")
+        check = [(row + [""] * len(rows[0]))[:len(rows[0])] for row in actual[1:]]
+        if check != ordered:
+            raise RuntimeError("comparison sort readback mismatch")
+    return {"order": mode, "products": len(ordered), "moved_rows": len(updates)}
+
+
 def publish_homura(client, records: list[PriceRecord]) -> dict[str, int]:
     """Update current price fields by heading, preserving names and IDs."""
-    snapshot = snapshot_rows(records)
+    _sort_mode(client)
     metadata = client.metadata()
     tabs = {s["properties"]["title"]: s["properties"] for s in metadata["sheets"]}
     if COMPARISON_SHEET not in tabs or MASTER_SHEET not in tabs:
@@ -208,14 +358,9 @@ def publish_homura(client, records: list[PriceRecord]) -> dict[str, int]:
     if not master_rows:
         raise ValueError("product master is empty")
     master_indexes = header_index(master_rows[0], MASTER_COLUMNS)
-    master_by_id = {}
-    for row in master_rows[1:]:
-        row += [""] * (len(master_rows[0]) - len(row))
-        pid = row[master_indexes["product_id"]]
-        if pid:
-            if pid in master_by_id:
-                raise ValueError(f"duplicate master product_id: {pid}")
-            master_by_id[pid] = row
+    master_by_id, master_names = _master_lookup(master_rows, master_indexes)
+    snapshot = snapshot_rows(_resolve_records(records, master_by_id,
+                                              master_names, master_indexes))
     master_ids = set(master_by_id)
     existing = {}
     for row_number, row in enumerate(rows[1:], start=2):
@@ -227,6 +372,10 @@ def publish_homura(client, records: list[PriceRecord]) -> dict[str, int]:
             continue
         if pid in existing:
             raise ValueError(f"duplicate product_id: {pid}")
+        if pid not in master_by_id:
+            raise ValueError(f"comparison product_id missing from master: {pid}")
+        if not master_by_id[pid][master_indexes["display_name"]]:
+            raise ValueError(f"master display name is blank: {pid}")
         if pid != product_id(row[indexes["game_type"]],
                              row[indexes["product_type"]],
                              row[indexes["normalized_name"]]):
@@ -245,6 +394,11 @@ def publish_homura(client, records: list[PriceRecord]) -> dict[str, int]:
             full = [""] * len(rows[0])
             for key, value in values.items():
                 full[indexes[key]] = value
+            master = master_by_id.get(pid)
+            if master:
+                full[indexes["display_name"]] = master[master_indexes["display_name"]]
+                if "release_date" in indexes:
+                    full[indexes["release_date"]] = master[master_indexes["release_date"]]
             full_summary = compare_store_columns(full, rows[0], values["game_type"],
                                                  values["product_type"])
             for key, value in full_summary.items():
@@ -252,7 +406,7 @@ def publish_homura(client, records: list[PriceRecord]) -> dict[str, int]:
             updates.append({"range": f"'{COMPARISON_SHEET}'!A{row_number}:{column_letter(len(full)-1)}{row_number}",
                             "values": [full]})
         else:
-            # Display name is deliberately excluded: a verified master name wins.
+            # Master-owned fields are never taken from a fresh source listing.
             excluded = {"display_name", "product_label", "product_id",
                         "normalized_name", "game_type", "product_type",
                         "first_highest", "first_median", "second_highest",
@@ -269,14 +423,17 @@ def publish_homura(client, records: list[PriceRecord]) -> dict[str, int]:
                                             values["game_type"], values["product_type"])
             _append_updates(updates, COMPARISON_SHEET, row_number, indexes, summary)
             master = master_by_id.get(pid)
-            if master and master[master_indexes["registration_status"]] == "確定":
+            if master:
                 if master[master_indexes["normalized_name"]] != values["normalized_name"]:
                     raise ValueError(f"master identity mismatch: {pid}")
-                official = master[master_indexes["display_name"]]
-                if not official:
-                    raise ValueError(f"confirmed master name is blank: {pid}")
+                display = master[master_indexes["display_name"]]
+                if not display:
+                    raise ValueError(f"master display name is blank: {pid}")
+                master_fields = {"display_name": display}
+                if "release_date" in indexes:
+                    master_fields["release_date"] = master[master_indexes["release_date"]]
                 _append_updates(updates, COMPARISON_SHEET, row_number, indexes,
-                                {"display_name": official})
+                                master_fields)
         assigned[pid] = row_number
         if pid not in master_ids:
             master_row = [""] * len(master_rows[0])
@@ -321,6 +478,8 @@ def publish_homura(client, records: list[PriceRecord]) -> dict[str, int]:
                                         values["product_type"])
         if any(row[indexes[key]] != value for key, value in summary.items()):
             raise RuntimeError(f"comparison summary readback failed for {pid}")
+    sort_result = sort_comparison(client)
     return {"records": len(records), "products": len(snapshot),
             "new_products": len(snapshot.keys() - existing.keys()),
-            "unavailable_products": len(existing.keys() - snapshot.keys())}
+            "unavailable_products": len(existing.keys() - snapshot.keys()),
+            "moved_rows": sort_result["moved_rows"]}

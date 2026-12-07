@@ -8,17 +8,18 @@ COMPARISON_SHEET = "BOX価格比較"
 MASTER_SHEET = "商品マスタ"
 LOG_SHEET = "設定・ログ"
 
-# The first nine fields are visible. Everything from product_id onward is
+# The first ten fields are visible. Everything from product_id onward is
 # retained for matching and provenance and hidden in the sheet UI.
 COMPARISON_COLUMNS = {
     "display_name": "商品名",
     "product_label": "商品種別",
-    "first_highest": "第1価格・最高値",
-    "first_median": "第1価格・中央値",
-    "second_highest": "第2価格・最高値",
-    "second_median": "第2価格・中央値",
-    "homura_first_price": "ホムラ・第1価格",
-    "homura_second_price": "ホムラ・第2価格",
+    "release_date": "発売日",
+    "first_highest": "最高値（有・未開封）",
+    "first_median": "中央値（有・未開封）",
+    "second_highest": "最高値（無・カット）",
+    "second_median": "中央値（無・カット）",
+    "homura_first_price": "ホムラ（有・未開封）",
+    "homura_second_price": "ホムラ（無・カット）",
     "updated_at": "更新日時",
     "product_id": "商品ID",
     "normalized_name": "正規化名",
@@ -43,11 +44,16 @@ MASTER_COLUMNS = {
     "product_id": "商品ID", "normalized_name": "正規化名",
     "game_type": "ゲーム種別（内部）", "product_type": "商品区分（内部）",
     "release_source_url": "発売日出典URL",
+    "official_name": "公式正式名称",
 }
 MASTER_HEADERS = list(MASTER_COLUMNS.values())
 SETTINGS_HEADERS = ["店舗", "取得ON/OFF", "シュリンクあり件数", "シュリンクなし件数",
                     "最終更新日時", "取得状態", "件数急減閾値", "備考"]
 LOG_HEADERS = ["実行日時", "店舗", "種別", "状態", "件数", "詳細"]
+SORT_SETTING_HEADER = "表示順"
+SORT_OPTIONS = (
+    "発売日が新しい順", "発売日が古い順", "商品名順", "最高買取価格が高い順",
+)
 
 
 def display_time(value: datetime) -> str:

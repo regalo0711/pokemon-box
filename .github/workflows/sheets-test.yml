@@ -7,6 +7,10 @@ on:
         description: 'Publish the complete Homura raw-price snapshot to BOX価格比較'
         type: boolean
         default: false
+      sort_only:
+        description: 'Apply the selected display order without collecting prices'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -110,4 +114,22 @@ jobs:
                   raise
               print('Homura category counts:', collection.counts)
               print('BOX価格比較 readback successful:', summary)
+          PY
+
+      - name: Apply display order without collecting prices
+        if: ${{ inputs.sort_only && !inputs.publish_homura }}
+        env:
+          ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+          SPREADSHEET_ID: ${{ vars.SPREADSHEET_ID }}
+          PYTHONPATH: src:.
+        run: |
+          python3 - <<'PY'
+          import os
+          from pokemon_box.homura_export import sort_comparison
+          from pokemon_box.sheets import SheetsClient
+
+          client = SheetsClient(os.environ['SPREADSHEET_ID'].strip(),
+                                os.environ['ACCESS_TOKEN'])
+          summary = sort_comparison(client)
+          print('BOX価格比較 display order applied without collection:', summary)
           PY
