@@ -71,6 +71,13 @@ class SheetsClient:
             }} for column in columns],
         })
 
+    def batch_update(self, requests: list[dict]) -> dict:
+        """Structural requests (insert columns/rows, hide, formatting)."""
+        if not requests:
+            raise ValueError("non-empty requests are required")
+        return self._request(":batchUpdate", method="POST",
+                             payload={"requests": requests})
+
     def update_values(self, range_a1: str, values: list[list[object]]) -> dict:
         if not values or not all(isinstance(row, list) for row in values):
             raise ValueError("non-empty rows are required")

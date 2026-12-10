@@ -11,6 +11,11 @@ on:
         description: 'Apply the selected display order without collecting prices'
         type: boolean
         default: false
+      store_mode:
+        description: 'Multi-store: dry-run (read-only rehearsal) / migrate-dry-run / migrate (layout change) / publish-all'
+        type: choice
+        default: none
+        options: [none, dry-run, migrate-dry-run, migrate, publish-all]
 
 permissions:
   contents: read
@@ -44,7 +49,6 @@ jobs:
           import os
           from pokemon_box.sheets import SheetsClient
           from pokemon_box.sheet_schema import (COMPARISON_COLUMNS, MASTER_COLUMNS,
-                                                SETTINGS_HEADERS, LOG_HEADERS,
                                                 column_letter, header_index)
 
           client = SheetsClient(os.environ['SPREADSHEET_ID'].strip(),
@@ -60,14 +64,16 @@ jobs:
               f"'BOX価格比較'!A1:{column_letter(widths['BOX価格比較']-1)}1")
           master = client.get_values(
               f"'商品マスタ'!A1:{column_letter(widths['商品マスタ']-1)}1")
-          settings = client.get_values("'設定・ログ'!A1:H1")
-          logs = client.get_values("'設定・ログ'!A5:F5")
-          if not comparison or not master or not settings or not logs:
+          from pokemon_box.migration import plan
+          if not comparison or not master:
               raise RuntimeError('Required header is empty')
-          header_index(comparison[0], COMPARISON_COLUMNS)
           header_index(master[0], MASTER_COLUMNS)
-          if settings[0] != SETTINGS_HEADERS or logs[0] != LOG_HEADERS:
-              raise RuntimeError('Settings/log headings changed')
+          steps = plan(client)  # raises on an unknown layout; reads only
+          if steps['comparison'] or steps['settings_columns'] or steps['new_store_rows']:
+              print('Layout: ホムラ-only. Run store_mode=migrate (after approval) before publishing.')
+          else:
+              header_index(comparison[0], COMPARISON_COLUMNS)
+              print('Layout: multi-store (all store columns and settings rows present)')
           print('Read-only connection successful:', metadata['properties']['title'])
           print('Required tabs:', ', '.join(sorted(required)))
           print('Comparison header columns:', len(comparison[0]))
@@ -79,68 +85,23 @@ jobs:
           ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
           SPREADSHEET_ID: ${{ vars.SPREADSHEET_ID }}
           PYTHONPATH: src:.
-        run: |
-          python3 - <<'PY'
-          import os
-          from collectors.homura import HomuraCollector
-          from pokemon_box.homura_export import publish_homura
-          from pokemon_box.models import FetchStatus
-          from pokemon_box.sheet_logging import (append_run_log, check_count_drop,
-                                                 homura_settings, update_homura_status)
-          from pokemon_box.sheets import SheetsClient
+        run: python3 -m pokemon_box.pipeline --mode publish --only homura
 
-          client = SheetsClient(os.environ['SPREADSHEET_ID'].strip(),
-                                os.environ['ACCESS_TOKEN'])
-          settings = homura_settings(client)
-          if not settings['enabled']:
-              print('Homura collection is OFF in 設定・ログ; no prices changed')
-          else:
-              try:
-                  collection = HomuraCollector().collect_with_report()
-                  warnings = check_count_drop(settings['counts'], collection.counts,
-                                              settings['threshold'])
-                  summary = publish_homura(
-                      client, collection.records,
-                      failed_categories=collection.failures,
-                      attempted_at=collection.fetched_at)
-                  item_errors = [record for record in collection.records
-                                 if record.status == FetchStatus.ERROR]
-                  status = ('warning' if warnings or collection.failures or item_errors
-                            else 'success')
-                  complete_counts = {key: count for key, count in collection.counts.items()
-                                     if key not in collection.failures}
-                  update_homura_status(client, settings, complete_counts,
-                                       collection.fetched_at, status)
-                  append_run_log(client, '全件取得', status,
-                                 summary['records'],
-                                 f"{summary['products']}商品を取得、"
-                                 f"未更新{summary['unupdated_products']}商品")
-                  for warning in warnings:
-                      append_run_log(client, '件数急減', 'warning',
-                                     warning.current, warning.detail)
-                  for category, reason in collection.failures.items():
-                      append_run_log(client, '取得異常', 'error',
-                                     collection.counts[category],
-                                     f"ホムラ/pokemon/box/{category}: {reason}")
-                  for record in item_errors:
-                      append_run_log(client, '商品取得異常', 'error', 1,
-                                     f"{record.raw_name}/{record.raw_condition}: 価格形式不正")
-              except Exception as exc:
-                  kind = ('商品照合エラー' if 'identity' in str(exc) or 'master' in str(exc)
-                          else '取得失敗')
-                  try:
-                      append_run_log(client, kind, 'error', 0, str(exc))
-                  except Exception as log_error:
-                      print('Could not record failure in 設定・ログ:', log_error)
-                  raise
-              print('Homura category counts:', collection.counts)
-              print('Homura category failures:', collection.failures)
-              print('Count-drop warnings:', [warning.detail for warning in warnings])
-              print('BOX価格比較 readback successful:', summary)
-          PY
+      - name: Multi-store dry run, migration or publish
+        if: ${{ inputs.store_mode != 'none' && !inputs.publish_homura }}
+        env:
+          ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+          SPREADSHEET_ID: ${{ vars.SPREADSHEET_ID }}
+          PYTHONPATH: src:.
+          STORE_MODE: ${{ inputs.store_mode }}
+        run: |
+          case "$STORE_MODE" in
+            publish-all) python3 -m pokemon_box.pipeline --mode publish ;;
+            *) python3 -m pokemon_box.pipeline --mode "$STORE_MODE" ;;
+          esac
 
       - name: Apply display order without collecting prices
-        if: ${{ inputs.sort_only && !inputs.publish_homura }}
+        if: ${{ inputs.sort_only && !inputs.publish_homura && inputs.store_mode == 'none' }}
         env:
           ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
           SPREADSHEET_ID: ${{ vars.SPREADSHEET_ID }}
@@ -148,7 +109,7 @@ jobs:
         run: |
           python3 - <<'PY'
           import os
-          from pokemon_box.homura_export import sort_comparison
+          from pokemon_box.export import sort_comparison
           from pokemon_box.sheets import SheetsClient
 
           client = SheetsClient(os.environ['SPREADSHEET_ID'].strip(),

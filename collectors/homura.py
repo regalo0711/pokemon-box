@@ -3,20 +3,17 @@
 This module stores published prices unchanged. It never calculates our offer.
 """
 
-import argparse
-import csv
 import json
 import re
-import sys
 import time
-from dataclasses import asdict, dataclass, fields
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Callable
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
+from collectors.common import (CollectionError, CollectionResult,  # noqa: F401
+                               ScopeIntegrityError, record_dict, run_cli)
 from pokemon_box.models import FetchStatus, PriceRecord, make_record
 from pokemon_box.normalize import normalize_name
 from pokemon_box.safety import validate_batch
@@ -27,22 +24,6 @@ CATEGORIES = {128: "シュリンクあり", 129: "シュリンクなし"}
 MAX_PAGES = 20
 MIN_INTERVAL_SECONDS = 1.0
 MAX_ATTEMPTS = 3
-
-
-class CollectionError(RuntimeError):
-    """A collection scope was incomplete."""
-
-
-class ScopeIntegrityError(CollectionError):
-    """Identity corruption makes every record in the affected category unsafe."""
-
-
-@dataclass(frozen=True)
-class CollectionResult:
-    records: list[PriceRecord]
-    counts: dict[str, int]
-    fetched_at: datetime
-    failures: dict[str, str]
 
 
 def _published_name(raw_name: str, category_id: int) -> str:
@@ -181,43 +162,11 @@ class HomuraCollector:
         return result.records
 
 
-def _record_dict(record: PriceRecord) -> dict:
-    data = asdict(record)
-    data["fetched_at"] = record.fetched_at.isoformat()
-    return data
+_record_dict = record_dict  # kept for existing callers
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Read Homura's published Pokemon BOX prices")
-    parser.add_argument("--format", choices=("json", "csv"), default="json")
-    parser.add_argument("--output", type=Path, help="write result to this local file")
-    args = parser.parse_args()
-    try:
-        result = HomuraCollector().collect_with_report()
-    except CollectionError as exc:
-        print(f"collection failed: {exc}", file=sys.stderr)
-        return 1
-    rows = [_record_dict(record) for record in result.records]
-    if args.output:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        stream = args.output.open("w", encoding="utf-8", newline="")
-    else:
-        stream = sys.stdout
-    try:
-        if args.format == "json":
-            json.dump(rows, stream, ensure_ascii=False, indent=2)
-            stream.write("\n")
-        else:
-            writer = csv.DictWriter(stream, fieldnames=(list(rows[0]) if rows else
-                                                         [field.name for field in fields(PriceRecord)]))
-            writer.writeheader()
-            writer.writerows(rows)
-    finally:
-        if args.output:
-            stream.close()
-    print(f"collected {len(rows)} records: {result.counts}; "
-          f"scope failures: {result.failures}", file=sys.stderr)
-    return 0
+    return run_cli(HomuraCollector, "Read Homura's published Pokemon BOX prices")
 
 
 if __name__ == "__main__":

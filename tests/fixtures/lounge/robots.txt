@@ -1,0 +1,11 @@
+# User-agent
+User-agent: *
+
+# Allow access to all paths
+Allow: /
+
+# Block access to authentication paths
+Disallow: /sign-in/
+Disallow: /sign-up/
+Disallow: /member/
+Disallow: /purchase/

@@ -1,0 +1,635 @@
+"""Publish raw prices of any registered store without moving rows or manual data.
+
+Each store run updates only that store's columns.  Stores that were not run
+(OFF, on hold, or crashed before collection) keep every cell unchanged.
+Product identity comes from 商品マスタ; existing product IDs are never
+rewritten, and a fuzzy title that fits more than one product is left out
+instead of being merged.
+"""
+from collections import defaultdict
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
+from hashlib import sha256
+from statistics import median
+import math
+import re
+
+from .models import FetchStatus, PriceGroup, PriceRecord, output_group
+from .normalize import match_key, normalize_condition, normalize_name
+from .safety import validate_batch
+from .sheet_schema import (COMPARISON_COLUMNS, COMPARISON_SHEET, LOG_SHEET,
+                           MASTER_COLUMNS, MASTER_SHEET, SORT_OPTIONS,
+                           SORT_SETTING_HEADER, column_letter, display_time,
+                           header_index, product_label, published_display_name,
+                           shop_key)
+from .shops import GROUP_PREFIXES, SHOP_BY_ID, SHOPS
+
+GROUP_PREFIX = {PriceGroup.FIRST: "first", PriceGroup.SECOND: "second"}
+CATEGORY_LABELS = {"first": "シュリンクあり", "second": "シュリンクなし"}
+PRICE_FIELDS = (["first_highest", "first_median", "second_highest", "second_median"] +
+                [shop_key(s.shop_id, p, "price") for s in SHOPS for p, _, _ in GROUP_PREFIXES])
+
+
+def product_id(game: str, kind: str, name: str) -> str:
+    """Stable ID of a product's normalized name.  The prefix is historical."""
+    key = "\x1f".join((game, kind, name))
+    return "homura-" + sha256(key.encode("utf-8")).hexdigest()[:16]
+
+
+@dataclass(frozen=True)
+class ShopRun:
+    """One store's collection outcome handed to ``publish_prices``.
+
+    ``failures`` is keyed by the raw condition label of a failed scope.
+    """
+    shop_id: str
+    records: list[PriceRecord]
+    failures: dict[str, str] = field(default_factory=dict)
+    attempted_at: datetime | None = None
+
+
+@dataclass
+class PublishReport:
+    records: int = 0
+    products: int = 0
+    new_products: int = 0
+    unupdated_products: int = 0
+    moved_rows: int = 0
+    matched: dict[str, int] = field(default_factory=dict)
+    unmatched: dict[str, list[str]] = field(default_factory=dict)
+    ambiguous: dict[str, list[str]] = field(default_factory=dict)
+    excluded: dict[str, list[str]] = field(default_factory=dict)
+    store_errors: dict[str, str] = field(default_factory=dict)
+
+    def as_dict(self) -> dict:
+        return dict(self.__dict__)
+
+
+def _summary(prices: list[int]) -> tuple[int | str, int | float | str]:
+    return (max(prices), median(prices)) if prices else ("", "")
+
+
+def compare_store_columns(row: list[object], headings: list[str],
+                          game: str, kind: str) -> dict[str, object]:
+    """Aggregate only successful prices with the same exact condition.
+
+    Stale, error, suspended, unlisted and unknown-condition cells are left out.
+    """
+    indexes = header_index(headings, COMPARISON_COLUMNS)
+    result = {}
+    for group, prefix in GROUP_PREFIX.items():
+        prices, conditions = [], set()
+        for shop in SHOPS:
+            def cell(field_name):
+                i = indexes[shop_key(shop.shop_id, prefix, field_name)]
+                return row[i] if i < len(row) else ""
+            if cell("status") != FetchStatus.SUCCESS:
+                continue
+            raw_condition = cell("raw_condition")
+            condition = normalize_condition(raw_condition)
+            if output_group(game, kind, condition, raw_condition) != group:
+                continue
+            price = cell("price")
+            if type(price) is not int or price <= 0:
+                raise ValueError(f"invalid published price: {shop.label}")
+            prices.append(price)
+            conditions.add(condition)
+        high, med = _summary(prices) if len(conditions) <= 1 else ("", "")
+        result[f"{prefix}_highest"] = high
+        result[f"{prefix}_median"] = med
+    return result
+
+
+def _display_name(record: PriceRecord) -> str:
+    if record.shop_id == "homura":
+        return published_display_name(record.raw_name)
+    return record.product_name
+
+
+def snapshot_rows(records: list[PriceRecord]) -> dict[str, dict[str, object]]:
+    """One candidate row per product from one store; never infer a missing price."""
+    validate_batch(records)
+    shops = {r.shop_id for r in records}
+    if len(shops) != 1 or not shops <= SHOP_BY_ID.keys():
+        raise ValueError("snapshot accepts one registered store at a time")
+    shop = next(iter(shops))
+    grouped: dict[tuple[str, str, str], dict[PriceGroup, PriceRecord]] = defaultdict(dict)
+    for record in records:
+        if (record.game_type, record.product_type) != ("pokemon", "box"):
+            raise ValueError("export currently accepts only Pokemon BOX records")
+        if record.price_group is None:
+            raise ValueError("out-of-scope condition in export")
+        key = (record.game_type, record.product_type, record.product_name)
+        if record.price_group in grouped[key]:
+            raise ValueError(f"ambiguous price group: {key}")
+        grouped[key][record.price_group] = record
+    result = {}
+    for (game, kind, name), groups in sorted(grouped.items()):
+        row: dict[str, object] = {}
+        prices: dict[str, int | str] = {}
+        for group, prefix in GROUP_PREFIX.items():
+            r = groups.get(group)
+            price = r.price if r and r.status == FetchStatus.SUCCESS else ""
+            prices[prefix] = price
+            row[shop_key(shop, prefix, "price")] = price
+            row[shop_key(shop, prefix, "fetched_at")] = r.fetched_at.isoformat() if r else ""
+            row[shop_key(shop, prefix, "status")] = r.status.value if r else "unavailable"
+            for attr in ("source_url", "raw_name", "raw_condition"):
+                row[shop_key(shop, prefix, attr)] = getattr(r, attr) if r else ""
+        for prefix, price in prices.items():
+            high, med = _summary([price] if type(price) is int else [])
+            row[f"{prefix}_highest"], row[f"{prefix}_median"] = high, med
+        source = groups.get(PriceGroup.FIRST) or groups.get(PriceGroup.SECOND)
+        pid = product_id(game, kind, name)
+        row.update({"display_name": _display_name(source),
+                    "product_label": product_label(game, kind),
+                    "updated_at": display_time(max(r.fetched_at for r in groups.values())),
+                    "product_id": pid, "normalized_name": name,
+                    "game_type": game, "product_type": kind})
+        result[pid] = row
+    return result
+
+
+def _append_updates(updates: list[dict], sheet: str, row_number: int,
+                    indexes: dict[str, int], changes: dict[str, object]) -> None:
+    """Coalesce adjacent fields while deriving positions from headings."""
+    ordered = sorted((indexes[key], value) for key, value in changes.items())
+    groups: list[list[tuple[int, object]]] = []
+    for item in ordered:
+        if not groups or item[0] != groups[-1][-1][0] + 1:
+            groups.append([])
+        groups[-1].append(item)
+    for group in groups:
+        first, last = group[0][0], group[-1][0]
+        updates.append({"range": f"'{sheet}'!{column_letter(first)}{row_number}:"
+                                 f"{column_letter(last)}{row_number}",
+                        "values": [[value for _, value in group]]})
+
+
+def _master_lookup(master_rows: list[list[object]], indexes: dict[str, int]):
+    """Exact names and looser match keys from typed master names/aliases."""
+    by_id = {}
+    by_name = defaultdict(set)
+    by_key = defaultdict(set)
+    for row in master_rows[1:]:
+        row = (row + [""] * len(master_rows[0]))[:len(master_rows[0])]
+        pid = row[indexes["product_id"]]
+        if not pid:
+            if any(value not in (None, "") for value in row):
+                raise ValueError("unidentified product master row")
+            continue
+        if pid in by_id:
+            raise ValueError(f"duplicate master product_id: {pid}")
+        by_id[pid] = row
+        game, kind = row[indexes["game_type"]], row[indexes["product_type"]]
+        names = [row[indexes["normalized_name"]], row[indexes["display_name"]]]
+        if "official_name" in indexes:
+            names.append(row[indexes["official_name"]])
+        aliases = row[indexes["aliases"]]
+        if isinstance(aliases, str):
+            names.extend(re.split(r"[\n,、;；]", aliases))
+        for name in names:
+            if isinstance(name, str) and name.strip():
+                by_name[(game, kind, normalize_name(name))].add(pid)
+                key = match_key(name)
+                if key:
+                    by_key[(game, kind, key)].add(pid)
+    return by_id, by_name, by_key
+
+
+@dataclass
+class _Resolution:
+    resolved: list[PriceRecord]
+    unmatched: list[PriceRecord]
+    ambiguous: list[PriceRecord]
+
+
+def _resolve_records(records: list[PriceRecord], master_by_id: dict,
+                     names: dict, keys: dict, indexes: dict) -> _Resolution:
+    """Exact name first; then a unique match key.  Ambiguity is never merged.
+
+    An exact name that fits several master rows is a master integrity problem
+    and stops publishing.  A fuzzy key that fits several rows only leaves that
+    listing out of this run.
+    """
+    out = _Resolution([], [], [])
+    for record in records:
+        key = (record.game_type, record.product_type, record.product_name)
+        candidates = names.get(key, set())
+        direct = product_id(*key)
+        if direct in master_by_id:
+            if candidates - {direct}:
+                raise ValueError(f"ambiguous master title: {record.product_name}")
+            master = master_by_id[direct]
+            if (master[indexes["game_type"]], master[indexes["product_type"]]) != key[:2]:
+                raise ValueError(f"master product type mismatch: {direct}")
+            pid = direct
+        elif len(candidates) == 1:
+            pid = next(iter(candidates))
+        elif len(candidates) > 1:
+            raise ValueError(f"ambiguous master title: {record.product_name}")
+        else:
+            fuzzy = keys.get((*key[:2], match_key(record.product_name)), set())
+            if len(fuzzy) > 1:
+                out.ambiguous.append(record)
+                continue
+            if not fuzzy:
+                out.unmatched.append(record)
+                continue
+            pid = next(iter(fuzzy))
+        canonical = master_by_id[pid][indexes["normalized_name"]]
+        if not canonical or product_id(*key[:2], canonical) != pid:
+            raise ValueError(f"master identity mismatch: {pid}")
+        out.resolved.append(replace(record, product_name=canonical))
+    return out
+
+
+def sort_setting(client) -> str:
+    """Read the operator's display order from the 表示順 cell pair in row 1."""
+    row = client.get_values(f"'{LOG_SHEET}'!A1:Z1")
+    row = row[0] if row else []
+    if row.count(SORT_SETTING_HEADER) != 1:
+        raise ValueError("display order setting is missing")
+    index = row.index(SORT_SETTING_HEADER)
+    mode = row[index + 1] if index + 1 < len(row) else ""
+    if mode not in SORT_OPTIONS:
+        raise ValueError(f"invalid display order: {mode}")
+    return mode
+
+
+def _tabs(client) -> dict:
+    metadata = client.metadata()
+    tabs = {s["properties"]["title"]: s["properties"] for s in metadata["sheets"]}
+    for name in (COMPARISON_SHEET, MASTER_SHEET):
+        if name not in tabs:
+            raise ValueError(f"required sheet is missing: {name}")
+    return tabs
+
+
+def _read(client, tabs: dict, sheet: str) -> list[list[object]]:
+    grid = tabs[sheet]["gridProperties"]
+    rows = client.get_values(f"'{sheet}'!A1:{column_letter(grid['columnCount'] - 1)}"
+                             f"{grid['rowCount']}")
+    if not rows:
+        raise ValueError(f"{sheet} is empty")
+    return rows
+
+
+def sort_comparison(client) -> dict[str, int | str]:
+    """Move complete product rows together, using master dates and stable ties."""
+    mode = sort_setting(client)
+    tabs = _tabs(client)
+    width = tabs[COMPARISON_SHEET]["gridProperties"]["columnCount"]
+    rows = _read(client, tabs, COMPARISON_SHEET)
+    cols = header_index(rows[0], COMPARISON_COLUMNS)
+    masters = _read(client, tabs, MASTER_SHEET)
+    master_cols = header_index(masters[0], MASTER_COLUMNS)
+    master_by_id, _, _ = _master_lookup(masters, master_cols)
+    values = []
+    original_rows = []
+    seen = set()
+    for row in rows[1:]:
+        row = (row + [""] * len(rows[0]))[:len(rows[0])]
+        pid = row[cols["product_id"]]
+        if not pid:
+            if any(value not in (None, "") for value in row):
+                raise ValueError("unidentified comparison row")
+            continue
+        if pid in seen or pid not in master_by_id:
+            raise ValueError(f"duplicate or unmatched comparison product_id: {pid}")
+        seen.add(pid)
+        original_rows.append(row[:])
+        master = master_by_id[pid]
+        display = master[master_cols["display_name"]]
+        if not display:
+            raise ValueError(f"master display name is blank: {pid}")
+        row[cols["display_name"]] = display
+        row[cols["release_date"]] = master[master_cols["release_date"]]
+        values.append(row)
+
+    def key(row):
+        pid = row[cols["product_id"]]
+        date = master_by_id[pid][master_cols["release_date"]]
+        valid_date = type(date) in (int, float) and math.isfinite(date) and date > 0
+        name = normalize_name(str(row[cols["display_name"]]))
+        if mode == "発売日が新しい順":
+            return (not valid_date, -date if valid_date else 0, name, pid)
+        if mode == "発売日が古い順":
+            return (not valid_date, date if valid_date else 0, name, pid)
+        if mode == "商品名順":
+            return (name, pid)
+        price = row[cols["first_highest"]]
+        valid_price = type(price) in (int, float) and math.isfinite(price) and price > 0
+        return (not valid_price, -price if valid_price else 0, name, pid)
+
+    ordered = sorted(values, key=key)
+    updates = []
+    for i, row in enumerate(ordered, 2):
+        if i - 2 >= len(original_rows) or row != original_rows[i - 2]:
+            updates.append({"range": f"'{COMPARISON_SHEET}'!A{i}:{column_letter(len(rows[0]) - 1)}{i}",
+                            "values": [row]})
+    if updates:
+        client.batch_update_values(updates)
+        actual = client.get_values(f"'{COMPARISON_SHEET}'!A1:{column_letter(width - 1)}{len(ordered) + 1}")
+        check = [(row + [""] * len(rows[0]))[:len(rows[0])] for row in actual[1:]]
+        if check != ordered:
+            raise RuntimeError("comparison sort readback mismatch")
+    client.format_number_columns(tabs[COMPARISON_SHEET]["sheetId"],
+                                 [cols[k] for k in PRICE_FIELDS],
+                                 tabs[COMPARISON_SHEET]["gridProperties"]["rowCount"])
+    return {"order": mode, "products": len(ordered), "moved_rows": len(updates)}
+
+
+def _failure_prefixes(run: ShopRun) -> dict[str, str]:
+    """Map failed raw scope labels to the price-group prefix they cover."""
+    result = {}
+    for label, reason in run.failures.items():
+        condition = normalize_condition(label)
+        group = output_group("pokemon", "box", condition, label)
+        if group is None:
+            # A failed scope with no output column (e.g. a raw 「未開封」 label
+            # for Pokemon BOX) cannot change any cell; it is still logged.
+            continue
+        result[GROUP_PREFIX[group]] = reason
+    return result
+
+
+def publish_prices(client, runs: list[ShopRun]) -> dict:
+    """Publish valid store states while retaining unsuccessful previous prices.
+
+    Raises before any write on identity, structure or provenance corruption.
+    """
+    if not runs:
+        raise ValueError("no store runs to publish")
+    if len({run.shop_id for run in runs}) != len(runs):
+        raise ValueError("duplicate store run")
+    report = PublishReport()
+    prepared = []
+    for run in runs:
+        if run.shop_id not in SHOP_BY_ID:
+            raise ValueError(f"unregistered store: {run.shop_id}")
+        label = SHOP_BY_ID[run.shop_id].label
+        try:
+            if not run.records and not run.failures:
+                raise ValueError("empty collection needs an explicit failure reason")
+            if run.records:
+                validate_batch(run.records)
+            for r in run.records:
+                if r.shop_id != run.shop_id:
+                    raise ValueError(f"record from {r.shop_id} in {run.shop_id} run")
+                if (r.game_type, r.product_type) != ("pokemon", "box"):
+                    raise ValueError("export currently accepts only Pokemon BOX records")
+        except ValueError as exc:
+            # A broken collector result is contained to that store: none of its
+            # records are used and its cells are marked as failed.
+            reason = f"取得結果の不整合: {exc}"
+            report.store_errors[label] = reason
+            run = ShopRun(run.shop_id, [], {c: reason for c in CATEGORY_LABELS.values()},
+                          run.attempted_at)
+        attempted = run.attempted_at or (max(r.fetched_at for r in run.records)
+                                         if run.records else datetime.now(timezone.utc))
+        if attempted.tzinfo is None or attempted.utcoffset() is None:
+            raise ValueError("attempted_at needs a timezone")
+        prepared.append((run, attempted, _failure_prefixes(run)))
+        report.records += len(run.records)
+
+    sort_setting(client)
+    tabs = _tabs(client)
+    count = tabs[COMPARISON_SHEET]["gridProperties"]["columnCount"]
+    rows = _read(client, tabs, COMPARISON_SHEET)
+    indexes = header_index(rows[0], COMPARISON_COLUMNS)
+    master_rows = _read(client, tabs, MASTER_SHEET)
+    master_indexes = header_index(master_rows[0], MASTER_COLUMNS)
+    master_by_id, master_names, master_keys = _master_lookup(master_rows, master_indexes)
+    for pid, master in master_by_id.items():
+        if pid != product_id(master[master_indexes["game_type"]],
+                             master[master_indexes["product_type"]],
+                             master[master_indexes["normalized_name"]]):
+            raise ValueError(f"master identity mismatch: {pid}")
+
+    # grouped[pid][shop_id][prefix] = record
+    grouped: dict[str, dict[str, dict[str, PriceRecord]]] = defaultdict(lambda: defaultdict(dict))
+    candidates: dict[str, dict[str, object]] = {}
+    new_by_key: dict[str, set[str]] = defaultdict(set)
+    for run, _, _ in prepared:
+        label = SHOP_BY_ID[run.shop_id].label
+        in_scope = [r for r in run.records if r.price_group is not None]
+        out_of_scope = [r for r in run.records if r.price_group is None]
+        if out_of_scope:
+            report.excluded[label] = [f"{r.raw_name}/{r.raw_condition}" for r in out_of_scope]
+        res = _resolve_records(in_scope, master_by_id, master_names, master_keys, master_indexes)
+        if res.ambiguous:
+            report.ambiguous[label] = sorted({r.raw_name for r in res.ambiguous})
+        if res.unmatched:
+            report.unmatched[label] = sorted({r.raw_name for r in res.unmatched})
+        report.matched[label] = len(res.resolved)
+        # A title new to the master that another store already introduced in
+        # this run (same match key, exactly one candidate) joins that row.
+        unmatched = []
+        for r in res.unmatched:
+            pids = new_by_key.get(match_key(r.product_name), set())
+            if len(pids) == 1:
+                r = replace(r, product_name=candidates[next(iter(pids))]["normalized_name"])
+            unmatched.append(r)
+        res.unmatched = unmatched
+        accepted = res.resolved + res.unmatched
+        slots: dict[tuple[str, str], list[PriceRecord]] = defaultdict(list)
+        for r in accepted:
+            pid = product_id(r.game_type, r.product_type, r.product_name)
+            slots[(pid, GROUP_PREFIX[r.price_group])].append(r)
+        for (pid, prefix), items in slots.items():
+            if len(items) > 1:
+                # Several listings fit one product cell: leave the cell out
+                # of this run instead of picking one.
+                report.ambiguous.setdefault(label, []).extend(
+                    sorted(f"{r.raw_name}（同一商品に複数掲載）" for r in items))
+                continue
+            grouped[pid][run.shop_id][prefix] = items[0]
+        new_unmatched = [r for r in res.unmatched
+                         if len(slots[(product_id(r.game_type, r.product_type, r.product_name),
+                                       GROUP_PREFIX[r.price_group])]) == 1]
+        if new_unmatched:
+            for pid, row in snapshot_rows(new_unmatched).items():
+                candidates.setdefault(pid, row)
+                new_by_key[match_key(row["normalized_name"])].add(pid)
+
+    existing: dict[str, tuple[int, list[object]]] = {}
+    for row_number, current in enumerate(rows[1:], start=2):
+        current = (current + [""] * len(rows[0]))[:len(rows[0])]
+        pid = current[indexes["product_id"]]
+        if not pid:
+            if any(value not in (None, "") for value in current):
+                raise ValueError(f"unidentified row {row_number}")
+            continue
+        if pid in existing:
+            raise ValueError(f"duplicate product_id: {pid}")
+        if pid not in master_by_id:
+            raise ValueError(f"comparison product_id missing from master: {pid}")
+        if pid != product_id(current[indexes["game_type"]],
+                             current[indexes["product_type"]],
+                             current[indexes["normalized_name"]]):
+            raise ValueError(f"product identity changed at row {row_number}")
+        if not master_by_id[pid][master_indexes["display_name"]]:
+            raise ValueError(f"master display name is blank: {pid}")
+        for shop in SHOPS:
+            for prefix, _, _ in GROUP_PREFIXES:
+                price = current[indexes[shop_key(shop.shop_id, prefix, "price")]]
+                status = current[indexes[shop_key(shop.shop_id, prefix, "status")]]
+                if price not in (None, "") and (type(price) is not int or price <= 0):
+                    raise ValueError(f"invalid previous price for {pid}/{shop.shop_id}/{prefix}")
+                if status == "success" and (price in (None, "") or not
+                                             current[indexes[shop_key(shop.shop_id, prefix, "source_url")]]):
+                    raise ValueError(f"previous price provenance is missing: {pid}/{shop.shop_id}/{prefix}")
+        existing[pid] = (row_number, current)
+
+    def _name_of(pid):
+        if pid in master_by_id:
+            return master_by_id[pid][master_indexes["normalized_name"]]
+        return candidates[pid]["normalized_name"]
+    # New rows are appended in name order (stable, independent of ID hashes).
+    new_ids = sorted((pid for pid in grouped if pid not in existing),
+                     key=lambda pid: (_name_of(pid), pid))
+    for pid in new_ids:
+        if pid not in master_by_id and pid not in candidates:
+            raise AssertionError(f"new product without candidate: {pid}")
+    if len(rows) + len(new_ids) > tabs[COMPARISON_SHEET]["gridProperties"]["rowCount"]:
+        raise ValueError("comparison tab has insufficient rows")
+    new_master_ids = [pid for pid in new_ids if pid not in master_by_id]
+    if len(master_rows) + len(new_master_ids) > tabs[MASTER_SHEET]["gridProperties"]["rowCount"]:
+        raise ValueError("product master has insufficient rows")
+
+    updates = []
+    expected = {}
+    assigned = {}
+    next_row = len(rows) + 1
+    for pid in [*existing, *new_ids]:
+        if pid in existing:
+            row_number, previous = existing[pid]
+            current = previous[:]
+        else:
+            row_number, previous = next_row, [""] * len(rows[0])
+            current = previous[:]
+            next_row += 1
+            if pid in master_by_id:
+                master = master_by_id[pid]
+                base = {"display_name": master[master_indexes["display_name"]],
+                        "product_label": product_label(master[master_indexes["game_type"]],
+                                                       master[master_indexes["product_type"]]),
+                        "product_id": pid,
+                        "normalized_name": master[master_indexes["normalized_name"]],
+                        "game_type": master[master_indexes["game_type"]],
+                        "product_type": master[master_indexes["product_type"]]}
+            else:
+                base = candidates[pid]
+            for key in ("display_name", "product_label", "product_id",
+                        "normalized_name", "game_type", "product_type"):
+                current[indexes[key]] = base[key]
+        master = master_by_id.get(pid)
+        if master is not None:
+            current[indexes["display_name"]] = master[master_indexes["display_name"]]
+            current[indexes["release_date"]] = master[master_indexes["release_date"]]
+
+        successful_times = []
+        for run, attempted_at, failed in prepared:
+            shop = run.shop_id
+            for prefix, _, _ in GROUP_PREFIXES:
+                record = grouped.get(pid, {}).get(shop, {}).get(prefix)
+
+                def put(suffix, value):
+                    current[indexes[shop_key(shop, prefix, suffix)]] = value
+
+                def get(suffix):
+                    return current[indexes[shop_key(shop, prefix, suffix)]]
+                if record is None:
+                    # Only a cell that holds a previous price (or was listed
+                    # before) can be stale/error; a never-listed cell is
+                    # "unlisted" so blank cells are not coloured.
+                    had_price = get("price") not in (None, "")
+                    was_listed = had_price or get("status") in ("success", "unavailable",
+                                                               "suspended", "error")
+                    put("attempted_at", attempted_at.isoformat())
+                    if prefix in failed:
+                        put("status", "error" if was_listed else "unlisted")
+                        put("issue", failed[prefix])
+                    elif had_price:
+                        put("status", "stale")
+                        put("issue", "今回の一覧で確認できず（未更新）")
+                    else:
+                        put("status", "unlisted")
+                        put("issue", "")
+                elif record.status == FetchStatus.SUCCESS:
+                    put("price", record.price)
+                    put("fetched_at", record.fetched_at.isoformat())
+                    put("attempted_at", record.fetched_at.isoformat())
+                    put("status", "success")
+                    put("source_url", record.source_url)
+                    put("raw_name", record.raw_name)
+                    put("raw_condition", record.raw_condition)
+                    put("issue", "")
+                    successful_times.append(record.fetched_at)
+                elif record.status in (FetchStatus.UNAVAILABLE, FetchStatus.SUSPENDED):
+                    put("price", "")
+                    put("attempted_at", record.fetched_at.isoformat())
+                    put("status", record.status.value)
+                    put("source_url", record.source_url)
+                    put("raw_name", record.raw_name)
+                    put("raw_condition", record.raw_condition)
+                    put("issue", "明示的な未掲載" if record.status == FetchStatus.UNAVAILABLE
+                        else "明示的な買取停止")
+                else:
+                    put("attempted_at", record.fetched_at.isoformat())
+                    put("status", "error")
+                    put("issue", f"価格取得エラー: {record.source_url}")
+        if successful_times:
+            latest = max(successful_times)
+            current[indexes["updated_at"]] = display_time(latest)
+        summary = compare_store_columns(current, rows[0],
+                                        current[indexes["game_type"]],
+                                        current[indexes["product_type"]])
+        for key, value in summary.items():
+            current[indexes[key]] = value
+
+        if pid in existing:
+            changes = {key: current[index] for key, index in indexes.items()
+                       if current[index] != previous[index]}
+            if changes:
+                _append_updates(updates, COMPARISON_SHEET, row_number, indexes, changes)
+        else:
+            updates.append({"range": f"'{COMPARISON_SHEET}'!A{row_number}:"
+                                     f"{column_letter(len(current) - 1)}{row_number}",
+                            "values": [current]})
+        expected[pid] = current
+        assigned[pid] = row_number
+
+    for n, pid in enumerate(new_master_ids):
+        candidate = candidates[pid]
+        master_row = [""] * len(master_rows[0])
+        shops = sorted({SHOP_BY_ID[s].label for s in grouped[pid]})
+        fields = {"display_name": candidate["display_name"],
+                  "product_label": candidate["product_label"],
+                  "registration_status": "要確認", "product_id": pid,
+                  "normalized_name": candidate["normalized_name"],
+                  "game_type": candidate["game_type"],
+                  "product_type": candidate["product_type"]}
+        if shops != ["ホムラ"]:
+            fields["notes"] = f"自動追加（{'・'.join(shops)}の掲載名）。既存商品との対応を確認"
+        for key, value in fields.items():
+            master_row[master_indexes[key]] = value
+        master_row_number = len(master_rows) + n + 1
+        updates.append({"range": f"'{MASTER_SHEET}'!A{master_row_number}:"
+                                 f"{column_letter(len(master_row) - 1)}{master_row_number}",
+                        "values": [master_row]})
+    if updates:
+        client.batch_update_values(updates)
+    actual = client.get_values(
+        f"'{COMPARISON_SHEET}'!A1:{column_letter(count - 1)}{max(assigned.values(), default=1)}")
+    for pid, row_number in assigned.items():
+        row = (actual[row_number - 1] + [""] * len(rows[0]))[:len(rows[0])]
+        if row != expected[pid]:
+            raise RuntimeError(f"comparison readback failed for {pid}")
+    sort_result = sort_comparison(client)
+    report.products = len(grouped)
+    report.new_products = len(new_ids)
+    report.unupdated_products = sum(pid not in grouped for pid in existing)
+    report.moved_rows = sort_result["moved_rows"]
+    return report.as_dict()

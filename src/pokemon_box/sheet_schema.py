@@ -3,43 +3,54 @@ import re
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+from .shops import FIELD_LABELS, GROUP_PREFIXES, SHOP_FIELDS, SHOPS
+
 
 COMPARISON_SHEET = "BOX価格比較"
 MASTER_SHEET = "商品マスタ"
 LOG_SHEET = "設定・ログ"
 
-# The first ten fields are visible. Everything from product_id onward is
-# retained for matching and provenance and hidden in the sheet UI.
-COMPARISON_COLUMNS = {
-    "display_name": "商品名",
-    "product_label": "商品種別",
-    "release_date": "発売日",
-    "first_highest": "最高値（有・未開封）",
-    "first_median": "中央値（有・未開封）",
-    "second_highest": "最高値（無・カット）",
-    "second_median": "中央値（無・カット）",
-    "homura_first_price": "ホムラ（有・未開封）",
-    "homura_second_price": "ホムラ（無・カット）",
-    "updated_at": "更新日時",
-    "product_id": "商品ID",
-    "normalized_name": "正規化名",
-    "game_type": "ゲーム種別（内部）",
-    "product_type": "商品区分（内部）",
-    "homura_first_fetched_at": "ホムラ・第1取得日時",
-    "homura_second_fetched_at": "ホムラ・第2取得日時",
-    "homura_first_status": "ホムラ・第1取得状態",
-    "homura_second_status": "ホムラ・第2取得状態",
-    "homura_first_source_url": "ホムラ・第1取得元URL",
-    "homura_second_source_url": "ホムラ・第2取得元URL",
-    "homura_first_raw_name": "ホムラ・第1掲載名",
-    "homura_second_raw_name": "ホムラ・第2掲載名",
-    "homura_first_raw_condition": "ホムラ・第1掲載状態",
-    "homura_second_raw_condition": "ホムラ・第2掲載状態",
-    "homura_first_attempted_at": "ホムラ・第1取得試行日時",
-    "homura_second_attempted_at": "ホムラ・第2取得試行日時",
-    "homura_first_issue": "ホムラ・第1異常理由",
-    "homura_second_issue": "ホムラ・第2異常理由",
-}
+# Visible: names, summaries, two adjacent price columns per store, update time.
+# Everything from product_id onward is retained for matching and provenance and
+# hidden in the sheet UI.  Store columns are generated from ``shops.SHOPS`` so
+# adding a store never needs hand-written headings; existing ホムラ headings are
+# unchanged because they follow the same pattern.
+def _build_comparison_columns() -> dict[str, str]:
+    columns = {
+        "display_name": "商品名",
+        "product_label": "商品種別",
+        "release_date": "発売日",
+        "first_highest": "最高値（有・未開封）",
+        "first_median": "中央値（有・未開封）",
+        "second_highest": "最高値（無・カット）",
+        "second_median": "中央値（無・カット）",
+    }
+    for shop in SHOPS:
+        for prefix, _, visible in GROUP_PREFIXES:
+            columns[f"{shop.shop_id}_{prefix}_price"] = f"{shop.label}（{visible}）"
+    columns.update({
+        "updated_at": "更新日時",
+        "product_id": "商品ID",
+        "normalized_name": "正規化名",
+        "game_type": "ゲーム種別（内部）",
+        "product_type": "商品区分（内部）",
+    })
+    for shop in SHOPS:
+        for field in SHOP_FIELDS[1:]:
+            for prefix, ordinal, _ in GROUP_PREFIXES:
+                columns[f"{shop.shop_id}_{prefix}_{field}"] = (
+                    f"{shop.label}・{ordinal}{FIELD_LABELS[field]}")
+    return columns
+
+
+COMPARISON_COLUMNS = _build_comparison_columns()
+VISIBLE_COMPARISON_COUNT = list(COMPARISON_COLUMNS).index("updated_at") + 1
+
+
+def shop_key(shop_id: str, prefix: str, field: str) -> str:
+    return f"{shop_id}_{prefix}_{field}"
+
+
 COMPARISON_HEADERS = list(COMPARISON_COLUMNS.values())
 MASTER_COLUMNS = {
     "display_name": "商品名", "product_label": "商品種別",
@@ -52,7 +63,11 @@ MASTER_COLUMNS = {
 }
 MASTER_HEADERS = list(MASTER_COLUMNS.values())
 SETTINGS_HEADERS = ["店舗", "取得ON/OFF", "シュリンクあり件数", "シュリンクなし件数",
-                    "最終更新日時", "取得状態", "件数急減閾値", "備考"]
+                    "最終更新日時", "取得状態", "件数急減閾値", "件数急減警告",
+                    "エラー詳細", "備考"]
+# Headings of the pre-multi-store layout, kept so the migration can verify it.
+LEGACY_SETTINGS_HEADERS = ["店舗", "取得ON/OFF", "シュリンクあり件数", "シュリンクなし件数",
+                           "最終更新日時", "取得状態", "件数急減閾値", "備考"]
 LOG_HEADERS = ["実行日時", "店舗", "種別", "状態", "件数", "詳細"]
 SORT_SETTING_HEADER = "表示順"
 SORT_OPTIONS = (

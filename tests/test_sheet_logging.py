@@ -7,15 +7,21 @@ from pokemon_box.sheet_schema import LOG_HEADERS, SETTINGS_HEADERS
 
 
 class FakeLogSheet:
+    """設定・ログ as one grid: store rows, blank rows, run log from row 5."""
+
     def __init__(self):
         self.settings = [SETTINGS_HEADERS[:],
-                         ["ホムラ", "ON", 50, 39, "", "success", 0.3, ""]]
+                         ["ホムラ", "ON", 50, 39, "", "success", 0.3, "", "", ""]]
         self.logs = [LOG_HEADERS[:]]
         self.batch = []
         self.last = None
 
+    def grid(self):
+        return [r[:] for r in self.settings] + [[]] * (4 - len(self.settings)) + \
+            [r[:] for r in self.logs]
+
     def get_values(self, range_a1):
-        return [r[:] for r in (self.logs if "A5:F" in range_a1 else self.settings)]
+        return self.grid()
 
     def batch_update_values(self, data):
         self.batch = data

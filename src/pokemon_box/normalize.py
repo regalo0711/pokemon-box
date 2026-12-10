@@ -27,3 +27,42 @@ def normalize_condition(raw_condition: str):
 
     return Condition(_CONDITION_ALIASES.get(normalize_name(raw_condition), "unknown"))
 
+
+
+_SERIES_WORDS = (
+    "ポケモンカードゲーム", "ポケカ", "スカーレット&バイオレット", "スカーレットバイオレット",
+    "ソード&シールド", "ソードシールド", "サン&ムーン", "サンムーン",
+    "強化拡張パック", "拡張パック", "ハイクラスパック", "box", "ボックス",
+)
+
+
+_KEEP_IN_BRACKETS = re.compile(r"dx|カートン|ケース|セット|パック|\d+\s*box|box\s*\d")
+
+
+def match_key(name: str) -> str:
+    """Looser key for matching another store's title to a master name.
+
+    Removes only decoration that never distinguishes two BOX products:
+    bracketed series codes/category tags, series and pack-type words, quotes,
+    spaces and punctuation.  デラックス/DX, ex, V, GX, 151 and every other word
+    stay, so a regular BOX never matches its DX edition.  Callers must treat a
+    key that fits more than one product as unmatched.
+    """
+    value = normalize_name(name).replace("デラックス", "dx")
+    # Quote marks only delimit the title; text around them (DX, カートン...)
+    # is kept and filtered by the same word rules as the rest.
+    value = value.replace("「", " ").replace("」", " ")
+    # Bracketed codes/tags are dropped, except brackets that name an edition
+    # or a different unit (DX, carton, case, set, pack): those stay.
+    value = re.sub(r"[\[\(【\{<（]([^\]\)】\}>）]*)[\]\)】\}>）]",
+                   lambda m: f" {m.group(1)} " if _KEEP_IN_BRACKETS.search(m.group(1)) else " ",
+                   value)
+    value = value.replace("＆", "&")
+    for word in sorted(_SERIES_WORDS, key=len, reverse=True):
+        value = value.replace(word, " ")
+    value = re.sub(r"^(?:mega\s+)+(?=\S)", "", value.strip())
+    value = value.replace("pokémon", "ポケモン").replace("pokemon", "ポケモン")
+    value = re.sub(r"[\s・･\-‐―!！?？、。,.&'\"「」『』]+", "", value)
+    if "dx" in value:  # edition marker in any position -> one trailing "dx"
+        value = value.replace("dx", "") + "dx"
+    return value

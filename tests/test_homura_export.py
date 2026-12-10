@@ -6,6 +6,7 @@ from pokemon_box.homura_export import (HEADER, LEGACY_HEADER, compare_store_colu
                                       migrate_legacy_rows,
                                       publish_homura, snapshot_rows,
                                       sort_comparison)
+from pokemon_box.export import PRICE_FIELDS
 from pokemon_box.models import FetchStatus, make_record
 from pokemon_box.sheet_schema import (COMPARISON_COLUMNS, MASTER_HEADERS,
                                       column_letter, header_index)
@@ -130,16 +131,18 @@ class HomuraExportTests(unittest.TestCase):
         self.assertEqual(client.master, before)
 
     def test_comparison_uses_exact_condition_across_stores(self):
-        headings = HEADER + ["別店・第1価格", "別店・第1取得状態", "別店・第1掲載状態"]
+        headings = HEADER[:]
         row = [""] * len(headings)
         indexes = header_index(headings, COMPARISON_COLUMNS)
         row[indexes["homura_first_price"]] = 8000
         row[indexes["homura_first_status"]] = "success"
         row[indexes["homura_first_raw_condition"]] = "シュリンクあり"
-        row[-3:] = [10000, "success", "シュリンクあり"]
+        row[indexes["hokusai_first_price"]] = 10000
+        row[indexes["hokusai_first_status"]] = "success"
+        row[indexes["hokusai_first_raw_condition"]] = "シュリンクあり"
         self.assertEqual(compare_store_columns(row, headings, "pokemon", "box")
                          ["first_highest"], 10000)
-        row[-1] = "未開封"
+        row[indexes["hokusai_first_raw_condition"]] = "未開封"
         self.assertEqual(compare_store_columns(row, headings, "pokemon", "box")
                          ["first_highest"], 8000)
 
@@ -300,10 +303,8 @@ class HomuraExportTests(unittest.TestCase):
         self.assertEqual(row[cidx["release_date"]], 45000)
         self.assertEqual(row[cidx["homura_first_price"]], 8000)
         self.assertEqual(client.number_formats[-1],
-                         (1, [cidx[key] for key in (
-                             "first_highest", "first_median", "second_highest",
-                             "second_median", "homura_first_price",
-                             "homura_second_price")], 1000))
+                         (1, [cidx[key] for key in PRICE_FIELDS], 1000))
+        self.assertIn(cidx["lounge_second_price"], client.number_formats[-1][1])
 
 
 if __name__ == "__main__":

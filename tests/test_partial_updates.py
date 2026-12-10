@@ -101,18 +101,19 @@ class PartialUpdateTests(unittest.TestCase):
         self.assertEqual(row[ix["first_median"]], "")
 
     def test_other_store_remains_active_when_homura_is_stale(self):
-        headings = list(COMPARISON_COLUMNS.values()) + [
-            "別店・第1価格", "別店・第1取得状態", "別店・第1掲載状態"]
+        headings = list(COMPARISON_COLUMNS.values())
         row = [""] * len(headings)
         ix = header_index(headings, COMPARISON_COLUMNS)
         row[ix["homura_first_price"]] = 8000
         row[ix["homura_first_status"]] = "stale"
         row[ix["homura_first_raw_condition"]] = "シュリンクあり"
-        row[-3:] = [10000, "success", "シュリンクあり"]
+        row[ix["masai_first_price"]] = 10000
+        row[ix["masai_first_status"]] = "success"
+        row[ix["masai_first_raw_condition"]] = "シュリンクあり"
         result = compare_store_columns(row, headings, "pokemon", "box")
         self.assertEqual((result["first_highest"], result["first_median"]),
                          (10000, 10000))
-        row[-2] = "error"
+        row[ix["masai_first_status"]] = "error"
         result = compare_store_columns(row, headings, "pokemon", "box")
         self.assertEqual(result["first_highest"], "")
 

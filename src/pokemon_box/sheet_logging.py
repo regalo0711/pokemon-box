@@ -1,42 +1,86 @@
-"""Homura collection settings and run log in the existing third sheet."""
+"""Per-store settings and the run log in the existing 設定・ログ sheet.
+
+Layout (resolved from headings, never from fixed row numbers):
+row 1 holds the store-settings headings (A..) and, to their right, the
+表示順 cell pair.  Store rows follow until the run-log heading row
+(実行日時, 店舗, ...), so adding store rows above the log never overwrites it.
+"""
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from .sheet_schema import LOG_HEADERS, LOG_SHEET, SETTINGS_HEADERS, column_letter, display_time
+from .sheet_schema import (LOG_HEADERS, LOG_SHEET, SETTINGS_HEADERS, column_letter,
+                           display_time)
+
+LAST_ROW = 1000
+COUNT_HEADINGS = {"シュリンクあり件数": "シュリンクあり", "シュリンクなし件数": "シュリンクなし"}
 
 
 def _column_map(header: list[str], required: list[str]) -> dict[str, int]:
-    if len(header) != len(set(header)) or not set(required).issubset(header):
+    if not set(required).issubset(header) or any(header.count(h) > 1 for h in required):
         raise ValueError("settings/log headings changed")
     return {name: header.index(name) for name in required}
 
 
-def homura_settings(client) -> dict[str, object]:
-    rows = client.get_values(f"'{LOG_SHEET}'!A1:H1000")
+def _log_header_row(rows: list[list[object]]) -> int:
+    """1-based row of the run-log heading; it must come after the store rows."""
+    matches = [n for n, row in enumerate(rows, start=1)
+               if [str(v) for v in row[:len(LOG_HEADERS)]] == LOG_HEADERS]
+    if len(matches) != 1 or matches[0] < 3:
+        raise ValueError("run log heading row is missing or duplicated")
+    return matches[0]
+
+
+def read_layout(client) -> dict:
+    """Read store rows once; parsing of each store row is done separately."""
+    width = column_letter(len(SETTINGS_HEADERS) - 1)
+    rows = client.get_values(f"'{LOG_SHEET}'!A1:{width}{LAST_ROW}")
     if not rows:
         raise ValueError("store settings are empty")
-    columns = _column_map(rows[0], SETTINGS_HEADERS)
-    matches = [(n, row) for n, row in enumerate(rows[1:], start=2)
-               if len(row) > columns["店舗"] and row[columns["店舗"]] == "ホムラ"]
-    if len(matches) != 1:
-        raise ValueError("Homura settings row must be unique")
-    row_number, row = matches[0]
-    row += [""] * (len(rows[0]) - len(row))
+    columns = _column_map(rows[0][:len(SETTINGS_HEADERS)], SETTINGS_HEADERS)
+    log_row = _log_header_row(rows)
+    stores: dict[str, tuple[int, list[object]]] = {}
+    for n, row in enumerate(rows[1:log_row - 1], start=2):
+        row = (row + [""] * len(SETTINGS_HEADERS))[:len(SETTINGS_HEADERS)]
+        label = row[columns["店舗"]]
+        if not label:
+            if any(value not in (None, "") for value in row):
+                raise ValueError(f"store settings row {n} has no store name")
+            continue
+        if label in stores:
+            raise ValueError(f"duplicate store settings row: {label}")
+        stores[label] = (n, row)
+    return {"columns": columns, "stores": stores, "log_row": log_row}
+
+
+def store_settings(layout: dict, label: str) -> dict[str, object]:
+    """Validate one store's row.  A bad row only affects that store."""
+    if label not in layout["stores"]:
+        raise ValueError(f"{label}: settings row is missing")
+    row_number, row = layout["stores"][label]
+    columns = layout["columns"]
     enabled = row[columns["取得ON/OFF"]]
     if enabled not in ("ON", "OFF"):
-        raise ValueError("Homura ON/OFF setting is invalid")
+        raise ValueError(f"{label}: ON/OFF setting is invalid")
     threshold = row[columns["件数急減閾値"]]
     if type(threshold) not in (int, float) or not 0 < threshold < 1:
-        raise ValueError("drop threshold must be between 0 and 1")
+        raise ValueError(f"{label}: drop threshold must be between 0 and 1")
     counts = {}
-    for label in ("シュリンクあり件数", "シュリンクなし件数"):
-        count = row[columns[label]]
+    for heading in COUNT_HEADINGS:
+        count = row[columns[heading]]
+        if count in ("", None):
+            continue  # never collected yet: no baseline for the drop warning
         if type(count) is not int or count < 0:
-            raise ValueError(f"invalid previous count: {label}")
-        counts[label] = count
-    return {"row_number": row_number, "columns": columns,
-            "enabled": enabled == "ON", "threshold": threshold,
-            "counts": counts}
+            raise ValueError(f"{label}: invalid previous count: {heading}")
+        counts[heading] = count
+    return {"label": label, "row_number": row_number, "columns": columns,
+            "enabled": enabled == "ON", "threshold": threshold, "counts": counts}
+
+
+def homura_settings(client) -> dict[str, object]:
+    settings = store_settings(read_layout(client), "ホムラ")
+    if set(settings["counts"]) != set(COUNT_HEADINGS):
+        raise ValueError("invalid previous count for ホムラ")
+    return settings
 
 
 @dataclass(frozen=True)
@@ -53,21 +97,19 @@ class CountDropWarning:
                 f"今回{self.current}件、減少率{self.decrease_rate:.1%}")
 
 
-def check_count_drop(previous: dict, current: dict,
-                     threshold: float) -> list[CountDropWarning]:
+def check_count_drop(previous: dict, current: dict, threshold: float,
+                     shop: str = "ホムラ") -> list[CountDropWarning]:
     """Return warnings per shop/product/condition; never block valid prices."""
     if type(threshold) not in (int, float) or not 0 < threshold < 1:
         raise ValueError("drop threshold must be between 0 and 1")
-    labels = {"シュリンクあり件数": "シュリンクあり",
-              "シュリンクなし件数": "シュリンクなし"}
     warnings = []
     for key, old in previous.items():
         if isinstance(key, tuple) and len(key) == 4:
             scope = key
             new = current.get(key)
-        elif key in labels:
-            category = labels[key]
-            scope = ("ホムラ", "pokemon", "box", category)
+        elif key in COUNT_HEADINGS:
+            category = COUNT_HEADINGS[key]
+            scope = (shop, "pokemon", "box", category)
             new = current.get(category)
         else:
             raise ValueError(f"unknown count scope: {key}")
@@ -82,14 +124,23 @@ def check_count_drop(previous: dict, current: dict,
     return warnings
 
 
-def update_homura_status(client, settings: dict, counts: dict[str, int],
-                         fetched_at: datetime, status: str) -> None:
-    values = {"最終更新日時": display_time(fetched_at),
-              "取得状態": status}
-    for heading, category in (("シュリンクあり件数", "シュリンクあり"),
-                              ("シュリンクなし件数", "シュリンクなし")):
+def update_store_status(client, settings: dict, counts: dict[str, int],
+                        fetched_at: datetime | None, status: str, *,
+                        warning: str | None = None, error: str | None = None) -> None:
+    """Write this store's status; counts only for scopes collected completely.
+
+    ``fetched_at=None`` (nothing collected) keeps the last update time.
+    """
+    values: dict[str, object] = {"取得状態": status}
+    if fetched_at is not None:
+        values["最終更新日時"] = display_time(fetched_at)
+    for heading, category in COUNT_HEADINGS.items():
         if category in counts:
             values[heading] = counts[category]
+    if warning is not None:
+        values["件数急減警告"] = warning[:500]
+    if error is not None:
+        values["エラー詳細"] = error[:500]
     row = settings["row_number"]
     data = []
     for heading, value in values.items():
@@ -98,18 +149,25 @@ def update_homura_status(client, settings: dict, counts: dict[str, int],
     client.batch_update_values(data)
 
 
+def update_homura_status(client, settings: dict, counts: dict[str, int],
+                         fetched_at: datetime, status: str) -> None:
+    update_store_status(client, settings, counts, fetched_at, status)
+
+
 def append_run_log(client, kind: str, status: str, count: int,
-                   detail: str, *, now: datetime | None = None) -> None:
-    rows = client.get_values(f"'{LOG_SHEET}'!A5:F1000")
-    if not rows or rows[0] != LOG_HEADERS:
-        raise ValueError("run log headings changed")
+                   detail: str, *, shop: str = "ホムラ",
+                   now: datetime | None = None) -> None:
+    rows = client.get_values(f"'{LOG_SHEET}'!A1:F{LAST_ROW}")
+    header_row = _log_header_row(rows)
+    logs = rows[header_row:]
     timestamp = display_time(now or datetime.now(timezone.utc))
-    entry = [timestamp, "ホムラ", kind, status, count, detail[:500]]
-    if len(rows) >= 996:
-        # Keep the newest 995 entries without touching the settings at J:K.
-        retained = [(row + [""] * 6)[:6] for row in rows[-994:]]
-        client.update_values(f"'{LOG_SHEET}'!A6:F1000", retained + [entry])
+    entry = [timestamp, shop, kind, status, count, detail[:500]]
+    capacity = LAST_ROW - header_row
+    if len(logs) >= capacity:
+        # Keep the newest entries; nothing above the log heading is touched.
+        retained = [(row + [""] * 6)[:6] for row in logs[-(capacity - 1):]]
+        client.update_values(f"'{LOG_SHEET}'!A{header_row + 1}:F{LAST_ROW}",
+                             retained + [entry])
     else:
-        next_row = 5 + len(rows)
-        client.update_values(f"'{LOG_SHEET}'!A{next_row}:F{next_row}",
-                             [entry])
+        next_row = header_row + 1 + len(logs)
+        client.update_values(f"'{LOG_SHEET}'!A{next_row}:F{next_row}", [entry])
