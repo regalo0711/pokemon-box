@@ -25,15 +25,21 @@ class FakeLogSheet:
 
 
 class SheetLoggingTests(unittest.TestCase):
-    def test_enabled_setting_and_drop_guard(self):
+    def test_enabled_setting_and_drop_warning(self):
         client = FakeLogSheet()
         settings = homura_settings(client)
         self.assertTrue(settings["enabled"])
-        check_count_drop(settings["counts"],
-                         {"シュリンクあり": 40, "シュリンクなし": 35}, 0.3)
-        with self.assertRaisesRegex(ValueError, "件数急減"):
-            check_count_drop(settings["counts"],
-                             {"シュリンクあり": 30, "シュリンクなし": 35}, 0.3)
+        self.assertEqual(check_count_drop(settings["counts"],
+                         {"シュリンクあり": 40, "シュリンクなし": 35}, 0.3), [])
+        warnings = check_count_drop(settings["counts"],
+                                    {"シュリンクあり": 30, "シュリンクなし": 35}, 0.3)
+        self.assertEqual(warnings[0].scope,
+                         ("ホムラ", "pokemon", "box", "シュリンクあり"))
+        client.settings[1][6] = 0.5
+        changed = homura_settings(client)
+        self.assertEqual(check_count_drop(changed["counts"],
+                         {"シュリンクあり": 30, "シュリンクなし": 35},
+                         changed["threshold"]), [])
 
     def test_status_and_log_writes_use_existing_sheet(self):
         client = FakeLogSheet()
@@ -47,6 +53,23 @@ class SheetLoggingTests(unittest.TestCase):
         self.assertEqual(client.last[0], "'設定・ログ'!A6:F6")
         self.assertEqual(client.last[1][0][0], "2026-12-06 09:00")
         self.assertEqual(client.last[1][0][4], 89)
+
+    def test_failed_category_keeps_previous_count_and_log_rolls_over(self):
+        client = FakeLogSheet()
+        settings = homura_settings(client)
+        update_homura_status(client, settings, {"シュリンクあり": 45},
+                             datetime(2026, 12, 10, tzinfo=timezone.utc),
+                             "warning")
+        ranges = [item["range"] for item in client.batch]
+        self.assertIn("'設定・ログ'!C2", ranges)
+        self.assertNotIn("'設定・ログ'!D2", ranges)
+        client.logs.extend([["old", "ホムラ", "run", "success", 1, ""]]
+                           * 995)
+        append_run_log(client, "取得異常", "error", 0, "0件",
+                       now=datetime(2026, 12, 10, tzinfo=timezone.utc))
+        self.assertEqual(client.last[0], "'設定・ログ'!A6:F1000")
+        self.assertEqual(len(client.last[1]), 995)
+        self.assertEqual(client.last[1][-1][2], "取得異常")
 
 
 if __name__ == "__main__":

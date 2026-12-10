@@ -1,7 +1,7 @@
 """Update Homura's raw prices without moving product rows or manual columns."""
 from collections import defaultdict
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timezone
 from hashlib import sha256
 from statistics import median
 import math
@@ -183,6 +183,9 @@ def migrate_legacy_rows(rows: list[list[object]]) -> list[list[object]]:
             "homura_second_raw_name": val(36),
             "homura_first_raw_condition": val(37),
             "homura_second_raw_condition": val(38),
+            "homura_first_attempted_at": val(29),
+            "homura_second_attempted_at": val(30),
+            "homura_first_issue": "", "homura_second_issue": "",
         }
         migrated.append([record[key] for key in COMPARISON_COLUMNS])
     return migrated
@@ -345,8 +348,20 @@ def sort_comparison(client) -> dict[str, int | str]:
     return {"order": mode, "products": len(ordered), "moved_rows": len(updates)}
 
 
-def publish_homura(client, records: list[PriceRecord]) -> dict[str, int]:
-    """Update current price fields by heading, preserving names and IDs."""
+def publish_homura(client, records: list[PriceRecord], *,
+                   failed_categories: dict[str, str] | None = None,
+                   attempted_at: datetime | None = None) -> dict[str, int]:
+    """Publish valid product states while retaining unsuccessful previous prices."""
+    failures = failed_categories or {}
+    categories = {"シュリンクあり", "シュリンクなし"}
+    if set(failures) - categories:
+        raise ValueError("unknown failed Homura category")
+    if not records and not failures:
+        raise ValueError("empty collection needs an explicit failure reason")
+    attempted_at = attempted_at or (max(r.fetched_at for r in records)
+                                    if records else datetime.now(timezone.utc))
+    if attempted_at.tzinfo is None or attempted_at.utcoffset() is None:
+        raise ValueError("attempted_at needs a timezone")
     _sort_mode(client)
     metadata = client.metadata()
     tabs = {s["properties"]["title"]: s["properties"] for s in metadata["sheets"]}
@@ -364,127 +379,154 @@ def publish_homura(client, records: list[PriceRecord]) -> dict[str, int]:
         raise ValueError("product master is empty")
     master_indexes = header_index(master_rows[0], MASTER_COLUMNS)
     master_by_id, master_names = _master_lookup(master_rows, master_indexes)
-    snapshot = snapshot_rows(_resolve_records(records, master_by_id,
-                                              master_names, master_indexes))
-    master_ids = set(master_by_id)
-    existing = {}
-    for row_number, row in enumerate(rows[1:], start=2):
-        row += [""] * (len(rows[0]) - len(row))
-        pid = row[indexes["product_id"]]
+    for pid, master in master_by_id.items():
+        if pid != product_id(master[master_indexes["game_type"]],
+                             master[master_indexes["product_type"]],
+                             master[master_indexes["normalized_name"]]):
+            raise ValueError(f"master identity mismatch: {pid}")
+    resolved = _resolve_records(records, master_by_id, master_names,
+                                master_indexes)
+    snapshot = snapshot_rows(resolved) if resolved else {}
+    grouped: dict[str, dict[PriceGroup, PriceRecord]] = defaultdict(dict)
+    for record in resolved:
+        grouped[product_id(record.game_type, record.product_type,
+                           record.product_name)][record.price_group] = record
+
+    existing: dict[str, tuple[int, list[object]]] = {}
+    for row_number, current in enumerate(rows[1:], start=2):
+        current = (current + [""] * len(rows[0]))[:len(rows[0])]
+        pid = current[indexes["product_id"]]
         if not pid:
-            if any(value not in (None, "") for value in row):
+            if any(value not in (None, "") for value in current):
                 raise ValueError(f"unidentified row {row_number}")
             continue
         if pid in existing:
             raise ValueError(f"duplicate product_id: {pid}")
         if pid not in master_by_id:
             raise ValueError(f"comparison product_id missing from master: {pid}")
+        if pid != product_id(current[indexes["game_type"]],
+                             current[indexes["product_type"]],
+                             current[indexes["normalized_name"]]):
+            raise ValueError(f"product identity changed at row {row_number}")
         if not master_by_id[pid][master_indexes["display_name"]]:
             raise ValueError(f"master display name is blank: {pid}")
-        if pid != product_id(row[indexes["game_type"]],
-                             row[indexes["product_type"]],
-                             row[indexes["normalized_name"]]):
-            raise ValueError(f"product identity changed at row {row_number}")
-        existing[pid] = row_number
-    if len(rows) + len(snapshot.keys() - existing.keys()) > 1000:
+        for prefix in ("first", "second"):
+            price = current[indexes[f"homura_{prefix}_price"]]
+            status = current[indexes[f"homura_{prefix}_status"]]
+            if price not in (None, "") and (type(price) is not int or price <= 0):
+                raise ValueError(f"invalid previous price for {pid}/{prefix}")
+            if status == "success" and (price in (None, "") or not
+                                         current[indexes[f"homura_{prefix}_source_url"]]):
+                raise ValueError(f"previous price provenance is missing: {pid}/{prefix}")
+        existing[pid] = (row_number, current)
+    new_ids = snapshot.keys() - existing.keys()
+    if len(rows) + len(new_ids) > tabs[COMPARISON_SHEET]["gridProperties"]["rowCount"]:
         raise ValueError("comparison tab has insufficient rows")
+    new_master_ids = new_ids - master_by_id.keys()
+    if len(master_rows) + len(new_master_ids) > tabs[MASTER_SHEET]["gridProperties"]["rowCount"]:
+        raise ValueError("product master has insufficient rows")
+
     updates = []
+    expected = {}
     assigned = {}
+    new_master_count = 0
     next_row = len(rows) + 1
-    for pid, values in snapshot.items():
-        row_number = existing.get(pid)
-        if row_number is None:
-            row_number = next_row
-            next_row += 1
-            full = [""] * len(rows[0])
-            for key, value in values.items():
-                full[indexes[key]] = value
-            master = master_by_id.get(pid)
-            if master:
-                full[indexes["display_name"]] = master[master_indexes["display_name"]]
-                if "release_date" in indexes:
-                    full[indexes["release_date"]] = master[master_indexes["release_date"]]
-            full_summary = compare_store_columns(full, rows[0], values["game_type"],
-                                                 values["product_type"])
-            for key, value in full_summary.items():
-                full[indexes[key]] = value
-            updates.append({"range": f"'{COMPARISON_SHEET}'!A{row_number}:{column_letter(len(full)-1)}{row_number}",
-                            "values": [full]})
+    for pid in [*existing, *(pid for pid in snapshot if pid in new_ids)]:
+        if pid in existing:
+            row_number, previous = existing[pid]
+            current = previous[:]
         else:
-            # Master-owned fields are never taken from a fresh source listing.
-            excluded = {"display_name", "product_label", "product_id",
-                        "normalized_name", "game_type", "product_type",
-                        "first_highest", "first_median", "second_highest",
-                        "second_median"}
-            _append_updates(updates, COMPARISON_SHEET, row_number, indexes,
-                            {key: value for key, value in values.items()
-                             if key not in excluded})
-            projected = rows[row_number-1][:]
-            for key, value in values.items():
-                if key not in {"display_name", "product_label", "product_id",
-                               "normalized_name", "game_type", "product_type"}:
-                    projected[indexes[key]] = value
-            summary = compare_store_columns(projected, rows[0],
-                                            values["game_type"], values["product_type"])
-            _append_updates(updates, COMPARISON_SHEET, row_number, indexes, summary)
-            master = master_by_id.get(pid)
-            if master:
-                if master[master_indexes["normalized_name"]] != values["normalized_name"]:
-                    raise ValueError(f"master identity mismatch: {pid}")
-                display = master[master_indexes["display_name"]]
-                if not display:
-                    raise ValueError(f"master display name is blank: {pid}")
-                master_fields = {"display_name": display}
-                if "release_date" in indexes:
-                    master_fields["release_date"] = master[master_indexes["release_date"]]
-                _append_updates(updates, COMPARISON_SHEET, row_number, indexes,
-                                master_fields)
+            row_number, previous = next_row, [""] * len(rows[0])
+            current = previous[:]
+            next_row += 1
+            candidate = snapshot[pid]
+            for key in ("display_name", "product_label", "product_id",
+                        "normalized_name", "game_type", "product_type"):
+                current[indexes[key]] = candidate[key]
+        master = master_by_id.get(pid)
+        if master is not None:
+            current[indexes["display_name"]] = master[master_indexes["display_name"]]
+            current[indexes["release_date"]] = master[master_indexes["release_date"]]
+
+        successful_times = []
+        for group, prefix, category in ((PriceGroup.FIRST, "first", "シュリンクあり"),
+                                        (PriceGroup.SECOND, "second", "シュリンクなし")):
+            record = grouped.get(pid, {}).get(group)
+            def put(suffix, value):
+                current[indexes[f"homura_{prefix}_{suffix}"]] = value
+            if record is None:
+                put("attempted_at", attempted_at.isoformat())
+                put("status", "error" if category in failures else "stale")
+                put("issue", failures.get(category, "今回の一覧で確認できず（未更新）"))
+            elif record.status == FetchStatus.SUCCESS:
+                put("price", record.price)
+                put("fetched_at", record.fetched_at.isoformat())
+                put("attempted_at", record.fetched_at.isoformat())
+                put("status", "success")
+                put("source_url", record.source_url)
+                put("raw_name", record.raw_name)
+                put("raw_condition", record.raw_condition)
+                put("issue", "")
+                successful_times.append(record.fetched_at)
+            elif record.status in (FetchStatus.UNAVAILABLE, FetchStatus.SUSPENDED):
+                put("price", "")
+                put("attempted_at", record.fetched_at.isoformat())
+                put("status", record.status.value)
+                put("source_url", record.source_url)
+                put("raw_name", record.raw_name)
+                put("raw_condition", record.raw_condition)
+                put("issue", "明示的な未掲載" if record.status == FetchStatus.UNAVAILABLE
+                    else "明示的な買取停止")
+            else:
+                put("attempted_at", record.fetched_at.isoformat())
+                put("status", "error")
+                put("issue", f"価格取得エラー: {record.source_url}")
+        if successful_times:
+            current[indexes["updated_at"]] = display_time(max(successful_times))
+        summary = compare_store_columns(current, rows[0],
+                                        current[indexes["game_type"]],
+                                        current[indexes["product_type"]])
+        for key, value in summary.items():
+            current[indexes[key]] = value
+
+        if pid in existing:
+            changes = {key: current[index] for key, index in indexes.items()
+                       if current[index] != previous[index]}
+            if changes:
+                _append_updates(updates, COMPARISON_SHEET, row_number,
+                                indexes, changes)
+        else:
+            updates.append({"range": f"'{COMPARISON_SHEET}'!A{row_number}:"
+                                     f"{column_letter(len(current)-1)}{row_number}",
+                            "values": [current]})
+        expected[pid] = current
         assigned[pid] = row_number
-        if pid not in master_ids:
+        if pid in new_master_ids:
+            candidate = snapshot[pid]
             master_row = [""] * len(master_rows[0])
-            fields = {"display_name": values["display_name"],
-                      "product_label": values["product_label"],
+            fields = {"display_name": candidate["display_name"],
+                      "product_label": candidate["product_label"],
                       "registration_status": "要確認", "product_id": pid,
-                      "normalized_name": values["normalized_name"],
-                      "game_type": values["game_type"],
-                      "product_type": values["product_type"]}
+                      "normalized_name": candidate["normalized_name"],
+                      "game_type": candidate["game_type"],
+                      "product_type": candidate["product_type"]}
             for key, value in fields.items():
                 master_row[master_indexes[key]] = value
-            # Count newly queued master records instead of relying on row order.
-            master_row_number = len(master_rows) + 1 + sum(
-                1 for update in updates if update["range"].startswith(f"'{MASTER_SHEET}'!"))
-            updates.append({"range": f"'{MASTER_SHEET}'!A{master_row_number}:{column_letter(len(master_row)-1)}{master_row_number}",
+            master_row_number = len(master_rows) + new_master_count + 1
+            updates.append({"range": f"'{MASTER_SHEET}'!A{master_row_number}:"
+                                     f"{column_letter(len(master_row)-1)}{master_row_number}",
                             "values": [master_row]})
-            master_ids.add(pid)
-    for pid, row_number in existing.items():
-        if pid not in snapshot:
-            projected = rows[row_number-1][:]
-            stale = {"homura_first_price": "", "homura_second_price": "",
-                     "homura_first_status": "unavailable",
-                     "homura_second_status": "unavailable"}
-            _append_updates(updates, COMPARISON_SHEET, row_number, indexes, stale)
-            for key, value in stale.items():
-                projected[indexes[key]] = value
-            summary = compare_store_columns(projected, rows[0],
-                                            projected[indexes["game_type"]],
-                                            projected[indexes["product_type"]])
-            _append_updates(updates, COMPARISON_SHEET, row_number, indexes, summary)
-    client.batch_update_values(updates)
-    actual = client.get_values(f"'{COMPARISON_SHEET}'!A1:{column_letter(count-1)}{max(next_row-1, *existing.values(), 1)}")
-    for pid, values in snapshot.items():
-        row = actual[assigned[pid]-1] + [""] * len(rows[0])
-        if row[indexes["product_id"]] != pid or any(
-            row[indexes[key]] != value for key, value in values.items()
-            if key not in {"display_name", "product_label", "normalized_name",
-                           "game_type", "product_type", "first_highest",
-                           "first_median", "second_highest", "second_median"}):
+            new_master_count += 1
+    if updates:
+        client.batch_update_values(updates)
+    actual = client.get_values(
+        f"'{COMPARISON_SHEET}'!A1:{column_letter(count-1)}{max(assigned.values(), default=1)}")
+    for pid, row_number in assigned.items():
+        row = (actual[row_number-1] + [""] * len(rows[0]))[:len(rows[0])]
+        if row != expected[pid]:
             raise RuntimeError(f"comparison readback failed for {pid}")
-        summary = compare_store_columns(row, rows[0], values["game_type"],
-                                        values["product_type"])
-        if any(row[indexes[key]] != value for key, value in summary.items()):
-            raise RuntimeError(f"comparison summary readback failed for {pid}")
     sort_result = sort_comparison(client)
     return {"records": len(records), "products": len(snapshot),
-            "new_products": len(snapshot.keys() - existing.keys()),
-            "unavailable_products": len(existing.keys() - snapshot.keys()),
+            "new_products": len(new_ids),
+            "unupdated_products": sum(pid not in grouped for pid in existing),
             "moved_rows": sort_result["moved_rows"]}

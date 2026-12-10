@@ -90,13 +90,15 @@ class QualityAuditTests(unittest.TestCase):
             publish_homura(client, [record("A", "シュリンクあり", 9000)])
         self.assertEqual(client.updates, [])
 
-    def test_drop_guard_means_more_than_thirty_percent_decline(self):
+    def test_drop_warning_means_more_than_thirty_percent_decline(self):
         previous = {"シュリンクあり件数": 50, "シュリンクなし件数": 39}
-        check_count_drop(previous, {"シュリンクあり": 35,
-                                    "シュリンクなし": 28}, 0.3)
-        with self.assertRaisesRegex(ValueError, "件数急減"):
-            check_count_drop(previous, {"シュリンクあり": 34,
-                                        "シュリンクなし": 39}, 0.3)
+        self.assertEqual(check_count_drop(previous, {"シュリンクあり": 35,
+                                                    "シュリンクなし": 28}, 0.3), [])
+        warnings = check_count_drop(previous, {"シュリンクあり": 34,
+                                               "シュリンクなし": 39}, 0.3)
+        self.assertEqual(len(warnings), 1)
+        self.assertEqual((warnings[0].previous, warnings[0].current), (50, 34))
+        self.assertAlmostEqual(warnings[0].decrease_rate, 0.32)
 
 
 if __name__ == "__main__":

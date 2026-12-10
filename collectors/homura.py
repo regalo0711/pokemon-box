@@ -9,7 +9,7 @@ import json
 import re
 import sys
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
@@ -30,7 +30,11 @@ MAX_ATTEMPTS = 3
 
 
 class CollectionError(RuntimeError):
-    """A collection was incomplete or unsafe to publish."""
+    """A collection scope was incomplete."""
+
+
+class ScopeIntegrityError(CollectionError):
+    """Identity corruption makes every record in the affected category unsafe."""
 
 
 @dataclass(frozen=True)
@@ -38,6 +42,7 @@ class CollectionResult:
     records: list[PriceRecord]
     counts: dict[str, int]
     fetched_at: datetime
+    failures: dict[str, str]
 
 
 def _published_name(raw_name: str, category_id: int) -> str:
@@ -95,6 +100,7 @@ class HomuraCollector:
     def collect_with_report(self) -> CollectionResult:
         records: list[PriceRecord] = []
         counts: dict[str, int] = {}
+        failures: dict[str, str] = {}
         self._requests = 0
         fetched_at = self.now()
         for category_id, raw_condition in CATEGORIES.items():
@@ -102,64 +108,77 @@ class HomuraCollector:
             category_records: list[PriceRecord] = []
             seen_ids: set[int] = set()
             seen_names: set[str] = set()
-            for page in range(1, MAX_PAGES + 1):
-                url = f"{API_BASE}?{urlencode({'page': page, 'product_sub_category_id': category_id})}"
-                payload = self._fetch(url)
-                if not isinstance(payload, dict) or not isinstance(payload.get("data"), list) or not isinstance(payload.get("meta"), dict):
-                    raise CollectionError(f"invalid response shape: {url}")
-                meta = payload["meta"]
-                count, pages, current = (meta.get("total_count"), meta.get("total_pages"),
-                                         meta.get("current_page"))
-                if any(type(n) is not int for n in (count, pages, current)) or count < 0 or pages < 0 or current != page:
-                    raise CollectionError(f"invalid pagination metadata: {url}")
-                if page == 1:
-                    expected_count, expected_pages = count, pages
-                    if count == 0 or pages == 0 or pages > MAX_PAGES:
-                        raise CollectionError(f"empty or oversized category {category_id}")
-                elif (count, pages) != (expected_count, expected_pages):
-                    raise CollectionError(f"pagination changed during collection: {url}")
-                items = payload["data"]
-                if not items:
-                    raise CollectionError(f"empty page in category {category_id}: {url}")
-                for item in items:
-                    if not isinstance(item, dict) or not isinstance(item.get("product_sub_category"), dict):
-                        raise CollectionError(f"invalid product: {url}")
-                    sub = item["product_sub_category"]
-                    if (type(item.get("id")) is not int or
-                        sub.get("id") != category_id or
-                        not isinstance(sub.get("product_category"), dict) or
-                        sub["product_category"].get("id") != 14 or
-                        not isinstance(item.get("name"), str)):
-                        raise CollectionError(f"unexpected product identity: {url}")
-                    product_name = _published_name(item["name"], category_id)
-                    if item["id"] in seen_ids or product_name in seen_names:
-                        raise CollectionError(f"duplicate product in category {category_id}: {product_name}")
-                    seen_ids.add(item["id"])
-                    seen_names.add(product_name)
-                    raw_price = item.get("price")
-                    if raw_price is None or raw_price == "" or type(raw_price) is int and raw_price == 0 or raw_price == "0":
-                        price, status = None, FetchStatus.UNAVAILABLE
-                    elif type(raw_price) is int and 0 < raw_price < 10_000_000:
-                        price, status = raw_price, FetchStatus.SUCCESS
-                    else:
-                        raise CollectionError(f"invalid price in category {category_id}: {product_name}")
-                    category_records.append(make_record(
-                        shop_id="homura", raw_name=item["name"],
-                        product_name=product_name, game_type="pokemon",
-                        product_type="box", raw_condition=raw_condition,
-                        price=price, fetched_at=fetched_at, source_url=url,
-                        status=status))
-                if page == expected_pages:
-                    break
-            if len(category_records) != expected_count:
-                raise CollectionError(f"incomplete category {category_id}: expected {expected_count}, got {len(category_records)}")
+            try:
+                for page in range(1, MAX_PAGES + 1):
+                    url = f"{API_BASE}?{urlencode({'page': page, 'product_sub_category_id': category_id})}"
+                    payload = self._fetch(url)
+                    if not isinstance(payload, dict) or not isinstance(payload.get("data"), list) or not isinstance(payload.get("meta"), dict):
+                        raise CollectionError(f"invalid response shape: {url}")
+                    meta = payload["meta"]
+                    count, pages, current = (meta.get("total_count"), meta.get("total_pages"),
+                                             meta.get("current_page"))
+                    if any(type(n) is not int for n in (count, pages, current)) or count < 0 or pages < 0 or current != page:
+                        raise CollectionError(f"invalid pagination metadata: {url}")
+                    if page == 1:
+                        expected_count, expected_pages = count, pages
+                        if count == 0 or pages == 0 or pages > MAX_PAGES:
+                            raise CollectionError(f"empty or oversized category {category_id}")
+                    elif (count, pages) != (expected_count, expected_pages):
+                        raise CollectionError(f"pagination changed during collection: {url}")
+                    items = payload["data"]
+                    if not items:
+                        raise CollectionError(f"empty page in category {category_id}: {url}")
+                    for item in items:
+                        if not isinstance(item, dict) or not isinstance(item.get("product_sub_category"), dict):
+                            raise ScopeIntegrityError(f"invalid product: {url}")
+                        sub = item["product_sub_category"]
+                        if (type(item.get("id")) is not int or
+                            sub.get("id") != category_id or
+                            not isinstance(sub.get("product_category"), dict) or
+                            sub["product_category"].get("id") != 14 or
+                            not isinstance(item.get("name"), str)):
+                            raise ScopeIntegrityError(f"unexpected product identity: {url}")
+                        try:
+                            product_name = _published_name(item["name"], category_id)
+                        except CollectionError as exc:
+                            raise ScopeIntegrityError(str(exc)) from exc
+                        if item["id"] in seen_ids or product_name in seen_names:
+                            raise ScopeIntegrityError(f"duplicate product in category {category_id}: {product_name}")
+                        seen_ids.add(item["id"])
+                        seen_names.add(product_name)
+                        raw_price = item.get("price")
+                        if raw_price is None or raw_price == "" or type(raw_price) is int and raw_price == 0 or raw_price == "0":
+                            price, status = None, FetchStatus.UNAVAILABLE
+                        elif type(raw_price) is int and 0 < raw_price < 10_000_000:
+                            price, status = raw_price, FetchStatus.SUCCESS
+                        else:
+                            price, status = None, FetchStatus.ERROR
+                        category_records.append(make_record(
+                            shop_id="homura", raw_name=item["name"],
+                            product_name=product_name, game_type="pokemon",
+                            product_type="box", raw_condition=raw_condition,
+                            price=price, fetched_at=fetched_at, source_url=url,
+                            status=status))
+                    if page == expected_pages:
+                        break
+                if len(category_records) != expected_count:
+                    raise CollectionError(f"incomplete category {category_id}: expected {expected_count}, got {len(category_records)}")
+            except ScopeIntegrityError as exc:
+                category_records.clear()
+                failures[raw_condition] = str(exc)
+            except CollectionError as exc:
+                failures[raw_condition] = str(exc)
             records.extend(category_records)
             counts[raw_condition] = len(category_records)
-        validate_batch(records)
-        return CollectionResult(records, counts, fetched_at)
+        if records:
+            validate_batch(records)
+        return CollectionResult(records, counts, fetched_at, failures)
 
     def collect(self) -> list[PriceRecord]:
-        return self.collect_with_report().records
+        result = self.collect_with_report()
+        if result.failures:
+            raise CollectionError("; ".join(result.failures.values()))
+        return result.records
 
 
 def _record_dict(record: PriceRecord) -> dict:
@@ -189,13 +208,15 @@ def main() -> int:
             json.dump(rows, stream, ensure_ascii=False, indent=2)
             stream.write("\n")
         else:
-            writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
+            writer = csv.DictWriter(stream, fieldnames=(list(rows[0]) if rows else
+                                                         [field.name for field in fields(PriceRecord)]))
             writer.writeheader()
             writer.writerows(rows)
     finally:
         if args.output:
             stream.close()
-    print(f"collected {len(rows)} records: {result.counts}", file=sys.stderr)
+    print(f"collected {len(rows)} records: {result.counts}; "
+          f"scope failures: {result.failures}", file=sys.stderr)
     return 0
 
 

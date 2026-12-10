@@ -280,7 +280,8 @@ class HomuraExportTests(unittest.TestCase):
                                 record("BOX", "シュリンクなし", 7000)])
         cidx = header_index(client.rows[0], COMPARISON_COLUMNS)
         row = client.rows[1]
-        self.assertEqual(row[cidx["homura_first_price"]], "")
+        self.assertEqual(row[cidx["homura_first_price"]], 8000)
+        self.assertEqual(row[cidx["homura_first_status"]], "error")
         self.assertEqual(row[cidx["first_highest"]], "")
         self.assertEqual(row[cidx["homura_second_price"]], 7000)
         self.assertEqual(row[cidx["second_highest"]], 7000)

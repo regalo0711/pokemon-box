@@ -97,10 +97,14 @@ class HomuraTests(unittest.TestCase):
         with self.assertRaisesRegex(CollectionError, "unexpected product name"):
             self.collector().collect()
 
-    def test_invalid_price_stops_collection(self):
+    def test_invalid_price_is_item_error_without_losing_other_prices(self):
         self.pages[128][0][0]["price"] = 123.5
-        with self.assertRaisesRegex(CollectionError, "invalid price"):
-            self.collector().collect()
+        result = self.collector().collect_with_report()
+        self.assertEqual(result.failures, {})
+        self.assertEqual(result.records[0].status, FetchStatus.ERROR)
+        self.assertIsNone(result.records[0].price)
+        self.assertEqual(result.records[1].price, 8000)
+        self.assertEqual(result.records[2].price, 11000)
 
     def test_transient_error_retries_with_bound(self):
         base = fixture(self.pages)

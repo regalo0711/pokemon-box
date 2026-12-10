@@ -1,4 +1,5 @@
 """Homura collection settings and run log in the existing third sheet."""
+from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from .sheet_schema import LOG_HEADERS, LOG_SHEET, SETTINGS_HEADERS, column_letter, display_time
@@ -38,22 +39,57 @@ def homura_settings(client) -> dict[str, object]:
             "counts": counts}
 
 
-def check_count_drop(previous: dict[str, int], current: dict[str, int],
-                     threshold: float) -> None:
+@dataclass(frozen=True)
+class CountDropWarning:
+    scope: tuple[str, str, str, str]
+    previous: int
+    current: int
+    decrease_rate: float
+
+    @property
+    def detail(self) -> str:
+        shop, game, kind, condition = self.scope
+        return (f"{shop}/{game}/{kind}/{condition}: 前回{self.previous}件、"
+                f"今回{self.current}件、減少率{self.decrease_rate:.1%}")
+
+
+def check_count_drop(previous: dict, current: dict,
+                     threshold: float) -> list[CountDropWarning]:
+    """Return warnings per shop/product/condition; never block valid prices."""
+    if type(threshold) not in (int, float) or not 0 < threshold < 1:
+        raise ValueError("drop threshold must be between 0 and 1")
     labels = {"シュリンクあり件数": "シュリンクあり",
               "シュリンクなし件数": "シュリンクなし"}
-    for heading, category in labels.items():
-        old, new = previous[heading], current[category]
-        if old and new < old * (1 - threshold):
-            raise ValueError(f"件数急減: {category} {old} -> {new} (threshold {threshold:.0%})")
+    warnings = []
+    for key, old in previous.items():
+        if isinstance(key, tuple) and len(key) == 4:
+            scope = key
+            new = current.get(key)
+        elif key in labels:
+            category = labels[key]
+            scope = ("ホムラ", "pokemon", "box", category)
+            new = current.get(category)
+        else:
+            raise ValueError(f"unknown count scope: {key}")
+        if type(old) is not int or old < 0 or (new is not None and
+                                               (type(new) is not int or new < 0)):
+            raise ValueError(f"invalid count for {scope}")
+        if new is None:
+            continue
+        rate = (old - new) / old if old else 0.0
+        if old and rate > threshold:
+            warnings.append(CountDropWarning(scope, old, new, rate))
+    return warnings
 
 
 def update_homura_status(client, settings: dict, counts: dict[str, int],
                          fetched_at: datetime, status: str) -> None:
-    values = {"シュリンクあり件数": counts["シュリンクあり"],
-              "シュリンクなし件数": counts["シュリンクなし"],
-              "最終更新日時": display_time(fetched_at),
+    values = {"最終更新日時": display_time(fetched_at),
               "取得状態": status}
+    for heading, category in (("シュリンクあり件数", "シュリンクあり"),
+                              ("シュリンクなし件数", "シュリンクなし")):
+        if category in counts:
+            values[heading] = counts[category]
     row = settings["row_number"]
     data = []
     for heading, value in values.items():
@@ -67,9 +103,13 @@ def append_run_log(client, kind: str, status: str, count: int,
     rows = client.get_values(f"'{LOG_SHEET}'!A5:F1000")
     if not rows or rows[0] != LOG_HEADERS:
         raise ValueError("run log headings changed")
-    if len(rows) >= 996:
-        raise ValueError("run log is full")
     timestamp = display_time(now or datetime.now(timezone.utc))
-    next_row = 5 + len(rows)
-    client.update_values(f"'{LOG_SHEET}'!A{next_row}:F{next_row}",
-                         [[timestamp, "ホムラ", kind, status, count, detail[:500]]])
+    entry = [timestamp, "ホムラ", kind, status, count, detail[:500]]
+    if len(rows) >= 996:
+        # Keep the newest 995 entries without touching the settings at J:K.
+        retained = [(row + [""] * 6)[:6] for row in rows[-994:]]
+        client.update_values(f"'{LOG_SHEET}'!A6:F1000", retained + [entry])
+    else:
+        next_row = 5 + len(rows)
+        client.update_values(f"'{LOG_SHEET}'!A{next_row}:F{next_row}",
+                             [entry])

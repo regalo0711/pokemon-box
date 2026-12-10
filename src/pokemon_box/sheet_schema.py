@@ -35,6 +35,10 @@ COMPARISON_COLUMNS = {
     "homura_second_raw_name": "ホムラ・第2掲載名",
     "homura_first_raw_condition": "ホムラ・第1掲載状態",
     "homura_second_raw_condition": "ホムラ・第2掲載状態",
+    "homura_first_attempted_at": "ホムラ・第1取得試行日時",
+    "homura_second_attempted_at": "ホムラ・第2取得試行日時",
+    "homura_first_issue": "ホムラ・第1異常理由",
+    "homura_second_issue": "ホムラ・第2異常理由",
 }
 COMPARISON_HEADERS = list(COMPARISON_COLUMNS.values())
 MASTER_COLUMNS = {

@@ -84,6 +84,7 @@ jobs:
           import os
           from collectors.homura import HomuraCollector
           from pokemon_box.homura_export import publish_homura
+          from pokemon_box.models import FetchStatus
           from pokemon_box.sheet_logging import (append_run_log, check_count_drop,
                                                  homura_settings, update_homura_status)
           from pokemon_box.sheets import SheetsClient
@@ -96,16 +97,36 @@ jobs:
           else:
               try:
                   collection = HomuraCollector().collect_with_report()
-                  check_count_drop(settings['counts'], collection.counts,
-                                   settings['threshold'])
-                  summary = publish_homura(client, collection.records)
-                  update_homura_status(client, settings, collection.counts,
-                                       collection.fetched_at, 'success')
-                  append_run_log(client, '全件取得', 'success',
-                                 summary['records'], f"{summary['products']}商品を更新")
+                  warnings = check_count_drop(settings['counts'], collection.counts,
+                                              settings['threshold'])
+                  summary = publish_homura(
+                      client, collection.records,
+                      failed_categories=collection.failures,
+                      attempted_at=collection.fetched_at)
+                  item_errors = [record for record in collection.records
+                                 if record.status == FetchStatus.ERROR]
+                  status = ('warning' if warnings or collection.failures or item_errors
+                            else 'success')
+                  complete_counts = {key: count for key, count in collection.counts.items()
+                                     if key not in collection.failures}
+                  update_homura_status(client, settings, complete_counts,
+                                       collection.fetched_at, status)
+                  append_run_log(client, '全件取得', status,
+                                 summary['records'],
+                                 f"{summary['products']}商品を取得、"
+                                 f"未更新{summary['unupdated_products']}商品")
+                  for warning in warnings:
+                      append_run_log(client, '件数急減', 'warning',
+                                     warning.current, warning.detail)
+                  for category, reason in collection.failures.items():
+                      append_run_log(client, '取得異常', 'error',
+                                     collection.counts[category],
+                                     f"ホムラ/pokemon/box/{category}: {reason}")
+                  for record in item_errors:
+                      append_run_log(client, '商品取得異常', 'error', 1,
+                                     f"{record.raw_name}/{record.raw_condition}: 価格形式不正")
               except Exception as exc:
-                  kind = ('件数急減' if '件数急減' in str(exc) else
-                          '商品照合エラー' if 'identity' in str(exc) or 'master' in str(exc)
+                  kind = ('商品照合エラー' if 'identity' in str(exc) or 'master' in str(exc)
                           else '取得失敗')
                   try:
                       append_run_log(client, kind, 'error', 0, str(exc))
@@ -113,6 +134,8 @@ jobs:
                       print('Could not record failure in 設定・ログ:', log_error)
                   raise
               print('Homura category counts:', collection.counts)
+              print('Homura category failures:', collection.failures)
+              print('Count-drop warnings:', [warning.detail for warning in warnings])
               print('BOX価格比較 readback successful:', summary)
           PY
 
