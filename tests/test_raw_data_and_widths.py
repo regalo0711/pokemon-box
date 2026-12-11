@@ -153,6 +153,26 @@ class OverLimitTests(unittest.TestCase):
         self.assertNotIn("商品取得異常", kinds)
 
 
+    def test_previous_valid_price_leaves_highest_and_median_after_cap(self):
+        client = workbook(master_row("ブラックボルト", "ブラックボルト"))
+        def lounge(price, status=FetchStatus.SUCCESS):
+            r = rec("lounge", "ブラックボルト", "未開封", price, at=T2, status=status)
+            return CollectionResult([r], {"未開封": 1, "シュリンクなし": 0}, T2, {},
+                                    [raw_from_record(r, str(price or 12000000))])
+        homura = rec("homura", "ブラックボルト", "シュリンクあり", 20000, at=T2)
+        homura_run = CollectionResult([homura], {"シュリンクあり": 1, "シュリンクなし": 0}, T2, {})
+        for result in (lounge(30000), lounge(None, FetchStatus.OVER_LIMIT)):
+            run_all(client, only=("homura", "lounge"),
+                    factory=lambda s, r=result: FakeCollector(homura_run if s.shop_id == "homura" else r),
+                    now=lambda: T2)
+            row = cells(client, "ブラックボルト")
+            if result.records[0].status == FetchStatus.SUCCESS:
+                self.assertEqual((row["first_highest"], row["first_median"]), (30000, 25000))
+        # The earlier 30,000 yen is no longer used once the price is over the cap.
+        self.assertEqual((row["lounge_first_price"], row["lounge_first_status"]), ("", "over_limit"))
+        self.assertEqual((row["first_highest"], row["first_median"]), (20000, 20000))
+
+
 class LoungeRuleTests(unittest.TestCase):
     def test_failed_lounge_scope_keeps_previous_first_price_in_red(self):
         client = workbook(master_row("ブラックボルト", "ブラックボルト"))
@@ -177,11 +197,11 @@ class LoungeRuleTests(unittest.TestCase):
 
 
 class WidthAndWriteMethodTests(unittest.TestCase):
-    def test_migration_sets_210px_and_later_updates_never_narrow(self):
+    def test_migration_sets_150px_and_later_updates_keep_widths(self):
         client = decorated_legacy()
         document = create_backup(client)
         migrate(client)
-        self.assertEqual([client.column_width(COMPARISON_SHEET, c) for c in F_TO_Q], [210] * 12)
+        self.assertEqual([client.column_width(COMPARISON_SHEET, c) for c in F_TO_Q], [150] * 12)
         self.assertEqual(F_TO_Q, list(range(5, 17)))  # F..Q
         client.meta[COMPARISON_SHEET]["widths"][6] = 260  # the operator widens G
         before = dict(client.meta[COMPARISON_SHEET]["widths"])
@@ -197,7 +217,7 @@ class WidthAndWriteMethodTests(unittest.TestCase):
         self.assertEqual(kinds, {"numberFormat"})  # number format only; no width, no clear
         restore(client, document, discard_changes=True)
         migrate(client)
-        self.assertEqual([client.column_width(COMPARISON_SHEET, c) for c in F_TO_Q], [210] * 12)
+        self.assertEqual([client.column_width(COMPARISON_SHEET, c) for c in F_TO_Q], [150] * 12)
 
     def test_publish_writes_only_changed_cells_without_clearing(self):
         client = workbook(master_row("ブラックボルト", "ブラックボルト"),
