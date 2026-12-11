@@ -486,6 +486,7 @@ def publish_prices(client, runs: list[ShopRun]) -> dict:
             report.resolution.append(_entry(
                 r, label, product_id=pid, match=how[id(r)], compared=ok,
                 reason="" if ok else {"unavailable": "明示的な未掲載", "suspended": "買取停止",
+                                      "over_limit": "安全上限による除外",
                                       "error": "価格を採用できない"}[r.status.value]))
         new_unmatched = [r for r in res.unmatched
                          if len(slots[(product_id(r.game_type, r.product_type, r.product_name),
@@ -608,15 +609,18 @@ def publish_prices(client, runs: list[ShopRun]) -> dict:
                     put("raw_condition", record.raw_condition)
                     put("issue", "")
                     successful_times.append(record.fetched_at)
-                elif record.status in (FetchStatus.UNAVAILABLE, FetchStatus.SUSPENDED):
+                elif record.status in (FetchStatus.UNAVAILABLE, FetchStatus.SUSPENDED,
+                                       FetchStatus.OVER_LIMIT):
                     put("price", "")
                     put("attempted_at", record.fetched_at.isoformat())
                     put("status", record.status.value)
                     put("source_url", record.source_url)
                     put("raw_name", record.raw_name)
                     put("raw_condition", record.raw_condition)
-                    put("issue", "明示的な未掲載" if record.status == FetchStatus.UNAVAILABLE
-                        else "明示的な買取停止")
+                    put("issue", {FetchStatus.UNAVAILABLE: "明示的な未掲載",
+                                  FetchStatus.SUSPENDED: "明示的な買取停止",
+                                  FetchStatus.OVER_LIMIT: "安全上限による除外（掲載価格は原データに保存）",
+                                  }[record.status])
                 else:
                     put("attempted_at", record.fetched_at.isoformat())
                     put("status", "error")

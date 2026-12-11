@@ -33,6 +33,7 @@ class StoreOutcome:
     failures: dict = field(default_factory=dict)
     warnings: list = field(default_factory=list)
     item_errors: list = field(default_factory=list)
+    over_limit: list = field(default_factory=list)  # excluded by the price cap
 
 
 def run_all(client, *, only: tuple[str, ...] | None = None,
@@ -78,6 +79,7 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
                     {scope(k): v for k, v in previous.items() if k in extra},
                     {scope(k): v for k, v in extra.items()}, settings["threshold"])
             item_errors = [r for r in result.records if r.status == FetchStatus.ERROR]
+            over_limit = [r for r in result.records if r.status == FetchStatus.OVER_LIMIT]
         except Exception as exc:  # one store's crash never stops the others
             reason = f"取得失敗: {type(exc).__name__}: {exc}"
             outcomes[shop.label] = StoreOutcome(shop.label, "error", reason)
@@ -92,7 +94,7 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
         collected[shop.shop_id] = {"state": state, "detail": "", "result": result}
         outcomes[shop.label] = StoreOutcome(shop.label, state, counts=result.counts,
                                             failures=result.failures, warnings=warnings,
-                                            item_errors=item_errors)
+                                            item_errors=item_errors, over_limit=over_limit)
         context[shop.label] = (settings, result.fetched_at)
         if result.records or result.failures:
             runs.append(ShopRun(shop.shop_id, result.records, result.failures,
@@ -154,6 +156,11 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
                            f"{label}/pokemon/box/{category}: {reason}", shop=label)
         notes = {(r.raw_name, r.raw_condition): r.note
                  for r in (collected.get(_shop_id(label), {}).get("result") or _EMPTY).raw}
+        if outcome.over_limit:
+            append_run_log(client, "安全上限除外", "info", len(outcome.over_limit),
+                           "掲載価格1,000万円以上（取得失敗ではない。原データに保存）: "
+                           + "、".join(r.raw_name for r in outcome.over_limit[:10])
+                           + ("…" if len(outcome.over_limit) > 10 else ""), shop=label)
         for record in outcome.item_errors[:20]:
             note = notes.get((record.raw_name, record.raw_condition)) or "価格を採用できない"
             append_run_log(client, "商品取得異常", "error", 1,
@@ -162,7 +169,8 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
             "stores": {label: {"state": o.state, "detail": o.detail, "counts": o.counts,
                                "failures": o.failures,
                                "warnings": [w.detail for w in o.warnings],
-                               "item_errors": len(o.item_errors)}
+                               "item_errors": len(o.item_errors),
+                               "over_limit": len(o.over_limit)}
                        for label, o in outcomes.items()}}
 
 

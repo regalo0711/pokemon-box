@@ -66,6 +66,8 @@ class RawListing:
 
 
 def raw_from_record(record: PriceRecord, raw_price: object, note: str = "") -> RawListing:
+    if not note and record.status.value == "over_limit":
+        note = OVER_LIMIT_NOTE
     if not note and record.status.value == "error":
         note = price_error_note(raw_price)
     if not note and record.price_group is None:
@@ -75,6 +77,23 @@ def raw_from_record(record: PriceRecord, raw_price: object, note: str = "") -> R
                       record.product_name, record.condition.value,
                       record.price_group.value if record.price_group else "",
                       record.status.value, note)
+
+
+def is_over_limit(raw_price: object) -> bool:
+    """True for a readable yen amount at or above the safety cap."""
+    import re
+    import unicodedata
+    if type(raw_price) is int:
+        return raw_price >= MAX_PRICE
+    if not isinstance(raw_price, str):
+        return False
+    text = unicodedata.normalize("NFKC", raw_price).strip()
+    text = re.sub(r"^[¥\\]\s*", "", text)
+    text = re.sub(r"\s*円$", "", text).replace(",", "").strip()
+    return bool(re.fullmatch(r"\d+", text)) and int(text) >= MAX_PRICE
+
+
+OVER_LIMIT_NOTE = f"安全上限による除外（掲載価格が{MAX_PRICE:,}円以上。原データに保存）"
 
 
 def price_error_note(raw_price: object) -> str:

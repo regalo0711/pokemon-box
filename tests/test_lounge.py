@@ -171,7 +171,7 @@ class CollectorTests(unittest.TestCase):
             "e": (FetchStatus.ERROR, None),
             "f": (FetchStatus.UNAVAILABLE, None),
             "g": (FetchStatus.ERROR, None),
-            "h": (FetchStatus.ERROR, None),
+            "h": (FetchStatus.OVER_LIMIT, None),  # safety cap, not a failure
             "i": (FetchStatus.ERROR, None),
         })
         self.assertFalse(any(r.price == 0 for r in result.records))

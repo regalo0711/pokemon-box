@@ -13,7 +13,8 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from collectors.common import (OTHER, CollectionError, CollectionResult,  # noqa: F401
-                               RawListing, ScopeIntegrityError, raw_from_record,
+                               RawListing, ScopeIntegrityError, is_over_limit,
+                               raw_from_record,
                                record_dict, run_cli)
 from pokemon_box.models import FetchStatus, PriceRecord, make_record
 from pokemon_box.normalize import normalize_name
@@ -137,6 +138,8 @@ class HomuraCollector:
                             price, status = None, FetchStatus.UNAVAILABLE
                         elif type(raw_price) is int and 0 < raw_price < 10_000_000:
                             price, status = raw_price, FetchStatus.SUCCESS
+                        elif is_over_limit(raw_price):
+                            price, status = None, FetchStatus.OVER_LIMIT
                         else:
                             price, status = None, FetchStatus.ERROR
                         record = make_record(

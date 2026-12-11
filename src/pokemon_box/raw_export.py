@@ -27,7 +27,8 @@ CONDITION_LABELS = {"sealed": "シュリンクあり", "unsealed": "シュリン
                     "unopened": "未開封", "tape_cut": "テープカット", "opened": "開封済み",
                     "unknown": "不明", "": ""}
 STATUS_LABELS = {"success": "取得成功", "unavailable": "未掲載（価格なし）",
-                 "suspended": "買取停止", "error": "価格採用不可", "": "比較対象外のため判定なし"}
+                 "suspended": "買取停止", "over_limit": "安全上限による除外",
+                 "error": "取得失敗（価格の形式不正）", "": "比較対象外のため判定なし"}
 
 RAW_COLUMNS = (("shop_id", "店舗ID"), ("shop", "店舗名"), ("raw_name", "元の商品名"),
                ("product_name", "正規化後の商品名"), ("raw_price", "掲載原価格"),
@@ -90,12 +91,16 @@ def save_collected(out_dir: Path, stores: dict[str, dict], run: dict) -> dict:
         rows = [_listing_row(item) for item in listings]
         if result is not None:
             _write_csv(raw_dir / f"{shop_id}.csv", RAW_COLUMNS, rows)
+        # Excluded on purpose (not a failure): other products, conditions
+        # outside the comparison and prices at or above the safety cap.
         excluded += [row for item, row in zip(listings, rows)
-                     if item.category != TARGET_BOX or not item.price_group]
+                     if item.category != TARGET_BOX or not item.price_group
+                     or item.status == "over_limit"]
         errors += [{"shop_id": shop_id, "shop": label, "kind": "商品取得異常",
                     "raw_name": item.raw_name, "raw_price": item.raw_price,
                     "raw_condition": item.raw_condition, "source_url": item.source_url,
                     "detail": item.note} for item in listings if item.status == "error"]
+        over_limit = sum(item.status == "over_limit" for item in listings)
         for scope, reason in (result.failures.items() if result is not None else []):
             errors.append({"shop_id": shop_id, "shop": label, "kind": "取得範囲の失敗",
                            "raw_condition": scope, "detail": reason})
@@ -112,6 +117,7 @@ def save_collected(out_dir: Path, stores: dict[str, dict], run: dict) -> dict:
             "counts": dict(result.counts) if result is not None else {},
             "failures": dict(result.failures) if result is not None else {},
             "item_errors": sum(item.status == "error" for item in listings),
+            "over_limit": over_limit,
             "fetched_at": result.fetched_at.isoformat() if result is not None else ""}
         payload[shop_id] = {"shop": label, **summary[shop_id],
                             "listings": [_json_listing(item) for item in listings]}

@@ -29,7 +29,7 @@ from urllib.parse import urlencode
 
 from collectors.common import (CARTON, OTHER, PACK, SPECIAL_SET, TARGET_BOX,
                                CollectionError, CollectionResult, PoliteFetcher,
-                               RawListing, ScopeIntegrityError, parse_price,
+                               RawListing, ScopeIntegrityError, is_over_limit, parse_price,
                                raw_from_record, run_cli, utc_now)
 from pokemon_box.models import FetchStatus, PriceRecord, make_record
 from pokemon_box.normalize import normalize_name
@@ -156,7 +156,7 @@ def _price(grades: list) -> tuple[int | None, FetchStatus]:
         return None, FetchStatus.UNAVAILABLE
     price = parse_price(raw)
     if price is None:
-        return None, FetchStatus.ERROR
+        return None, (FetchStatus.OVER_LIMIT if is_over_limit(raw) else FetchStatus.ERROR)
     return price, FetchStatus.SUCCESS
 
 

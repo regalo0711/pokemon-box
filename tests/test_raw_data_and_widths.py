@@ -28,14 +28,15 @@ def lounge_result(*, failures=None):
     plain = rec("lounge", "ブラックボルト", "未開封", 19500, at=T2)
     bare = rec("lounge", "ブラックボルト", "シュリンクなし", 16300, raw="ブラックボルト ※シュリンクなし",
                at=T2)
-    vintage = rec("lounge", "蒼空の激突", "未開封", None, at=T2, status=FetchStatus.ERROR)
+    vintage = rec("lounge", "蒼空の激突", "未開封", None, at=T2, status=FetchStatus.OVER_LIMIT)
+    broken = rec("lounge", "壊れた価格", "未開封", None, at=T2, status=FetchStatus.ERROR)
     raw = [raw_from_record(plain, "19500"), raw_from_record(bare, "16300"),
-           raw_from_record(vintage, "13000000"),
+           raw_from_record(vintage, "13000000"), raw_from_record(broken, "abc"),
            RawListing("lounge", "ブラックボルト（未開封パック）", "9000", "未開封",
                       "https://lounge.example/p", T2, PACK, note="パック（BOX単位ではない）"),
            RawListing("lounge", "スペシャルBOX ポケモンセンターヒロシマ", "9500", "未開封",
                       "https://lounge.example/s", T2, SPECIAL_SET, note="スペシャルセット")]
-    return CollectionResult([plain, bare, vintage], {"未開封": 2, "シュリンクなし": 1}, T2,
+    return CollectionResult([plain, bare, vintage, broken], {"未開封": 3, "シュリンクなし": 1}, T2,
                             failures or {}, raw)
 
 
@@ -68,9 +69,11 @@ class RawDataTests(unittest.TestCase):
                          "matched/unmatched.csv", "summary.json"):
                 self.assertTrue((out / name).exists(), name)
             lounge = read_csv(out / "raw/lounge.csv")
-            self.assertEqual(len(lounge), 5)
+            self.assertEqual(len(lounge), 6)
             by_name = {r["元の商品名"]: r for r in lounge}
             self.assertEqual(by_name["蒼空の激突"]["掲載原価格"], "13000000")  # unchanged
+            self.assertEqual(by_name["蒼空の激突"]["取得状態"], "安全上限による除外")
+            self.assertEqual(by_name["壊れた価格"]["取得状態"], "取得失敗（価格の形式不正）")
             self.assertEqual(by_name["ブラックボルト"]["元の商品状態"], "未開封")
             self.assertEqual(by_name["ブラックボルト"]["価格区分"], "第1（有・未開封）")
             self.assertEqual(by_name["ブラックボルト ※シュリンクなし"]["価格区分"], "第2（無・カット）")
@@ -78,15 +81,18 @@ class RawDataTests(unittest.TestCase):
             self.assertEqual(list(lounge[0])[:5],
                              ["店舗ID", "店舗名", "元の商品名", "正規化後の商品名", "掲載原価格"])
             excluded = {r["元の商品名"] for r in read_csv(out / "excluded.csv")}
-            self.assertEqual(excluded, {"ブラックボルト（未開封パック）",
+            self.assertEqual(excluded, {"ブラックボルト（未開封パック）", "蒼空の激突",
                                         "スペシャルBOX ポケモンセンターヒロシマ"})
+            # A price above the safety cap is excluded, not a fetch failure.
             errors = read_csv(out / "errors.csv")
-            self.assertEqual([e["元の商品名"] for e in errors], ["蒼空の激突"])
-            self.assertIn("安全上限", errors[0]["内容"])
+            self.assertEqual([e["元の商品名"] for e in errors], ["壊れた価格"])
+            self.assertIn("形式", errors[0]["内容"])
             document = json.loads((out / "raw/collected.json").read_text(encoding="utf-8"))
             self.assertEqual(document["stage"], "取得時点の原データ（照合前）")
             self.assertEqual(document["stores"]["lounge"]["categories"],
-                             {TARGET_BOX: 3, PACK: 1, SPECIAL_SET: 1})
+                             {TARGET_BOX: 4, PACK: 1, SPECIAL_SET: 1})
+            self.assertEqual((document["stores"]["lounge"]["over_limit"],
+                              document["stores"]["lounge"]["item_errors"]), (1, 1))
             matched = read_csv(out / "matched/matched.csv")
             unmatched = {r["元の商品名"]: r for r in read_csv(out / "matched/unmatched.csv")}
             self.assertEqual(unmatched["蒼空の激突"]["照合結果"], "未照合")
@@ -109,7 +115,7 @@ class RawDataTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(ValueError):
                 self.run_stores(client, {"lounge": lounge_result()}, tmp)
-            self.assertEqual(len(read_csv(Path(tmp) / "raw/lounge.csv")), 5)
+            self.assertEqual(len(read_csv(Path(tmp) / "raw/lounge.csv")), 6)
             summary = json.loads((Path(tmp) / "summary.json").read_text(encoding="utf-8"))
             self.assertIn("duplicate master product_id", summary["matching"]["error"])
 
@@ -123,6 +129,28 @@ class RawDataTests(unittest.TestCase):
             errors = read_csv(Path(tmp) / "errors.csv")
             self.assertEqual(errors[0]["種別"], "店舗の取得失敗")
             self.assertIn("site down", errors[0]["内容"])
+
+
+class OverLimitTests(unittest.TestCase):
+    def test_price_cap_is_logged_apart_from_failures_and_keeps_success(self):
+        client = workbook(master_row("ブラックボルト", "ブラックボルト"), master_row("蒼空の激突", "蒼空の激突"))
+        plain = rec("lounge", "ブラックボルト", "未開封", 19500, at=T2)
+        vintage = rec("lounge", "蒼空の激突", "未開封", None, at=T2, status=FetchStatus.OVER_LIMIT)
+        result = CollectionResult([plain, vintage], {"未開封": 2, "シュリンクなし": 0}, T2, {},
+                                  [raw_from_record(plain, "19500"),
+                                   raw_from_record(vintage, "13000000")])
+        out = run_all(client, only=("lounge",), factory=lambda s: FakeCollector(result),
+                      now=lambda: T2)
+        self.assertEqual(out["stores"]["ラウンジ"]["state"], "success")
+        self.assertEqual((out["stores"]["ラウンジ"]["item_errors"],
+                          out["stores"]["ラウンジ"]["over_limit"]), (0, 1))
+        row = cells(client, "蒼空の激突")
+        self.assertEqual((row["lounge_first_price"], row["lounge_first_status"]), ("", "over_limit"))
+        self.assertIn("安全上限", row["lounge_first_issue"])
+        logs = client.get_values("'設定・ログ'!A1:F1000")
+        kinds = [r[2] for r in logs if len(r) > 2 and r[1] == "ラウンジ"]
+        self.assertIn("安全上限除外", kinds)
+        self.assertNotIn("商品取得異常", kinds)
 
 
 class LoungeRuleTests(unittest.TestCase):

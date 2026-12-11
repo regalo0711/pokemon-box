@@ -24,6 +24,9 @@ class FetchStatus(StrEnum):
     SUCCESS = "success"
     SUSPENDED = "suspended"
     UNAVAILABLE = "unavailable"
+    # A readable published price at or above the safety cap: kept in the raw
+    # data, never compared, and not counted as a collection failure.
+    OVER_LIMIT = "over_limit"
     ERROR = "error"
 
 

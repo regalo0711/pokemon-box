@@ -24,7 +24,7 @@ from typing import Callable
 
 from collectors.common import (CARTON, OTHER, PACK, SPECIAL_SET, TARGET_BOX,
                                CollectionError, CollectionResult, PoliteFetcher,
-                               RawListing, ScopeIntegrityError, parse_price,
+                               RawListing, ScopeIntegrityError, is_over_limit, parse_price,
                                raw_from_record, run_cli, utc_now)
 from pokemon_box.models import FetchStatus, PriceRecord, make_record
 from pokemon_box.normalize import normalize_name
@@ -245,7 +245,9 @@ def _status(raw_price: object, suspended: bool) -> tuple[int | None, FetchStatus
         return None, FetchStatus.UNAVAILABLE
     if type(raw_price) is int:
         price = parse_price(raw_price)
-        return (price, FetchStatus.SUCCESS) if price else (None, FetchStatus.ERROR)
+        if price:
+            return price, FetchStatus.SUCCESS
+        return None, (FetchStatus.OVER_LIMIT if is_over_limit(raw_price) else FetchStatus.ERROR)
     return None, FetchStatus.ERROR
 
 
