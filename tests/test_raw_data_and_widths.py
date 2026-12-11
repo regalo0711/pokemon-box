@@ -215,6 +215,8 @@ class WidthAndWriteMethodTests(unittest.TestCase):
         self.assertEqual(client.meta[COMPARISON_SHEET]["widths"], before)
         kinds = {next(iter(r)) for r in client.requests}
         self.assertEqual(kinds, {"numberFormat"})  # number format only; no width, no clear
+        release = COMPARISON_HEADERS.index("発売日")
+        self.assertTrue(all(r["dates"] == [release] for r in client.requests))
         restore(client, document, discard_changes=True)
         migrate(client)
         self.assertEqual([client.column_width(COMPARISON_SHEET, c) for c in F_TO_Q], [150] * 12)

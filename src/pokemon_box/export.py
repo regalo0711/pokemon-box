@@ -352,9 +352,12 @@ def sort_comparison(client) -> dict[str, int | str]:
         check = [(row + [""] * len(rows[0]))[:len(rows[0])] for row in actual[1:]]
         if check != ordered:
             raise RuntimeError("comparison sort readback mismatch")
+    # Sorting moves dates into rows that may never have held one, so the
+    # 発売日 column keeps its yyyy/mm/dd display along with the prices.
     client.format_number_columns(tabs[COMPARISON_SHEET]["sheetId"],
                                  [cols[k] for k in PRICE_FIELDS],
-                                 tabs[COMPARISON_SHEET]["gridProperties"]["rowCount"])
+                                 tabs[COMPARISON_SHEET]["gridProperties"]["rowCount"],
+                                 date_columns=(cols["release_date"],))
     return {"order": mode, "products": len(ordered), "moved_rows": len(updates)}
 
 

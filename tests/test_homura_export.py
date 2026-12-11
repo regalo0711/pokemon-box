@@ -58,7 +58,7 @@ class FakeSheets:
             row += [""] * (offset + len(values) - len(row))
             row[offset:offset + len(values)] = values
 
-    def format_number_columns(self, sheet_id, columns, row_count):
+    def format_number_columns(self, sheet_id, columns, row_count, date_columns=()):
         self.number_formats.append((sheet_id, columns, row_count))
 
 

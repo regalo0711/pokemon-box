@@ -71,20 +71,22 @@ class SheetsClient:
         })
 
     def format_number_columns(self, sheet_id: int, columns: list[int],
-                              row_count: int) -> dict:
-        """Keep numeric display after whole-row value updates and reordering."""
+                              row_count: int, date_columns: tuple[int, ...] = ()) -> dict:
+        """Keep numeric and date display after whole-row value updates and
+        reordering (only the number format is set; nothing else changes)."""
         if not columns or row_count < 2:
             raise ValueError("price columns and data rows are required")
+        formats = [(column, {"type": "NUMBER", "pattern": "#,##0"}) for column in columns]
+        formats += [(column, {"type": "DATE", "pattern": "yyyy/mm/dd"}) for column in date_columns]
         return self._request(":batchUpdate", method="POST", payload={
             "requests": [{"repeatCell": {
                 "range": {"sheetId": sheet_id, "startRowIndex": 1,
                           "endRowIndex": row_count,
                           "startColumnIndex": column,
                           "endColumnIndex": column + 1},
-                "cell": {"userEnteredFormat": {"numberFormat": {
-                    "type": "NUMBER", "pattern": "#,##0"}}},
+                "cell": {"userEnteredFormat": {"numberFormat": number_format}},
                 "fields": "userEnteredFormat.numberFormat",
-            }} for column in columns],
+            }} for column, number_format in formats],
         })
 
     def batch_update(self, requests: list[dict]) -> dict:

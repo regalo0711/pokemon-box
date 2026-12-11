@@ -150,6 +150,19 @@ class FoundationTests(unittest.TestCase):
                             ["numberFormat"]["pattern"] == "#,##0"
                             for item in payload["requests"]))
 
+    def test_release_date_column_keeps_its_date_format(self):
+        client = SheetsClient("test-sheet", "token")
+        with patch.object(client, "_request", return_value={}) as request:
+            client.format_number_columns(7, [3], 1000, date_columns=(20,))
+        requests = request.call_args.kwargs["payload"]["requests"]
+        self.assertEqual([(r["repeatCell"]["range"]["startColumnIndex"],
+                           r["repeatCell"]["cell"]["userEnteredFormat"]["numberFormat"])
+                          for r in requests],
+                         [(3, {"type": "NUMBER", "pattern": "#,##0"}),
+                          (20, {"type": "DATE", "pattern": "yyyy/mm/dd"})])
+        self.assertTrue(all(r["repeatCell"]["fields"] == "userEnteredFormat.numberFormat"
+                            for r in requests))
+
     def test_output_policy_for_all_four_product_types(self):
         cases = [
             ("pokemon", "box", "シュリンクあり", PriceGroup.FIRST),

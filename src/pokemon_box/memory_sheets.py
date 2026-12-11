@@ -199,8 +199,9 @@ class MemorySheets:
         self._write(range_a1, values)
         return {}
 
-    def format_number_columns(self, sheet_id: int, columns: list[int], row_count: int) -> dict:
-        self.requests.append({"numberFormat": columns})
+    def format_number_columns(self, sheet_id: int, columns: list[int], row_count: int,
+                              date_columns: tuple[int, ...] = ()) -> dict:
+        self.requests.append({"numberFormat": columns, "dates": list(date_columns)})
         return {}
 
     def batch_update(self, requests: list[dict]) -> dict:
