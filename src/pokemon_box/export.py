@@ -541,15 +541,14 @@ def publish_prices(client, runs: list[ShopRun]) -> dict:
                 def get(suffix):
                     return current[indexes[shop_key(shop, prefix, suffix)]]
                 if record is None:
-                    # Only a cell that holds a previous price (or was listed
-                    # before) can be stale/error; a never-listed cell is
-                    # "unlisted" so blank cells are not coloured.
+                    # Failed scope: always "error" (red), with or without a
+                    # previous price.  Successful list without this product:
+                    # "stale" (yellow) if a previous price is kept, otherwise
+                    # "unlisted" (blank, no colour).
                     had_price = get("price") not in (None, "")
-                    was_listed = had_price or get("status") in ("success", "unavailable",
-                                                               "suspended", "error")
                     put("attempted_at", attempted_at.isoformat())
                     if prefix in failed:
-                        put("status", "error" if was_listed else "unlisted")
+                        put("status", "error")
                         put("issue", failed[prefix])
                     elif had_price:
                         put("status", "stale")

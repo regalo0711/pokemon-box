@@ -1,0 +1,133 @@
+"""Verified backup of the three operational sheets before a layout change.
+
+A backup holds, per sheet: cell values (unformatted), formulas, grid size,
+frozen rows/columns, hidden columns and rows, column widths, conditional
+formats, data validation (入力規則), merges and protected ranges.  Store
+settings, product IDs, headings and the run log are cell values and are
+therefore included.  No credential, token or spreadsheet ID is stored, and
+the editor e-mail addresses of protected ranges are replaced by counts.
+
+``save_backup`` writes the file, reads it back and checks a SHA-256 digest
+and the content; any failure raises, and callers must not migrate then.
+"""
+import hashlib
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+
+from .memory_sheets import SHEETS
+from .sheet_schema import column_letter
+
+FORMAT_VERSION = 1
+
+
+class BackupError(RuntimeError):
+    """The backup could not be created or verified; do not change the sheet."""
+
+
+def _digest(body: dict) -> str:
+    text = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _protected(item: dict) -> dict:
+    item = dict(item)
+    editors = item.pop("editors", None) or {}
+    item["editor_counts"] = {k: len(v) for k, v in editors.items() if isinstance(v, list)}
+    return item
+
+
+def _normalize_sheet(sheet: dict, values: list, formulas: list) -> dict:
+    props = sheet["properties"]
+    data = (sheet.get("data") or [{}])[0]
+    columns = data.get("columnMetadata", [])
+    rows = data.get("rowMetadata", [])
+    validation = {}
+    for r, row in enumerate(data.get("rowData", [])):
+        for c, cell in enumerate(row.get("values", [])):
+            if cell.get("dataValidation"):
+                validation[f"{r},{c}"] = cell["dataValidation"]
+    formula_cells = {f"{r},{c}": value for r, row in enumerate(formulas)
+                     for c, value in enumerate(row)
+                     if isinstance(value, str) and value.startswith("=")}
+    grid = props["gridProperties"]
+    return {
+        "sheet_id": props["sheetId"],
+        "row_count": grid["rowCount"], "column_count": grid["columnCount"],
+        "frozen_rows": grid.get("frozenRowCount", 0),
+        "frozen_columns": grid.get("frozenColumnCount", 0),
+        "hidden_columns": [i for i, m in enumerate(columns) if m.get("hiddenByUser")],
+        "hidden_rows": [i for i, m in enumerate(rows) if m.get("hiddenByUser")],
+        "column_widths": [m.get("pixelSize") for m in columns],
+        "conditional_formats": sheet.get("conditionalFormats", []),
+        "data_validation": validation,
+        "merges": sheet.get("merges", []),
+        "protected_ranges": [_protected(p) for p in sheet.get("protectedRanges", [])],
+        "values": values,
+        "formulas": formula_cells,
+    }
+
+
+def create_backup(client, *, now: datetime | None = None) -> dict:
+    """Read everything needed to restore the three sheets (read-only)."""
+    try:
+        structure = client.get_structure(list(SHEETS))
+        sheets = {s["properties"]["title"]: s for s in structure["sheets"]}
+        missing = set(SHEETS) - set(sheets)
+        if missing:
+            raise BackupError(f"sheets missing from backup: {sorted(missing)}")
+        body = {"format": FORMAT_VERSION,
+                "created_at": (now or datetime.now(timezone.utc)).isoformat(),
+                "title": structure.get("properties", {}).get("title", ""),
+                "sheets": {}}
+        for name in SHEETS:
+            grid = sheets[name]["properties"]["gridProperties"]
+            a1 = f"'{name}'!A1:{column_letter(grid['columnCount'] - 1)}{grid['rowCount']}"
+            values = client.get_values(a1)
+            formulas = client.get_values(a1, render="FORMULA")
+            if not values or not values[0]:
+                raise BackupError(f"{name} has no heading row")
+            body["sheets"][name] = _normalize_sheet(sheets[name], values, formulas)
+    except BackupError:
+        raise
+    except Exception as exc:  # any read failure means no backup
+        raise BackupError(f"backup read failed: {type(exc).__name__}: {exc}") from exc
+    return {"sha256": _digest(body), "backup": body}
+
+
+def verify_backup(document: dict) -> dict:
+    """Check digest and minimum content; return the backup body."""
+    if not isinstance(document, dict) or "backup" not in document:
+        raise BackupError("not a backup document")
+    body = document["backup"]
+    if _digest(body) != document.get("sha256"):
+        raise BackupError("backup digest mismatch (file changed or truncated)")
+    if body.get("format") != FORMAT_VERSION:
+        raise BackupError("unsupported backup format")
+    for name in SHEETS:
+        sheet = body["sheets"].get(name)
+        if not sheet or not sheet["values"] or not sheet["values"][0]:
+            raise BackupError(f"backup lacks {name}")
+    return body
+
+
+def save_backup(document: dict, path: Path) -> Path:
+    path = Path(path)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(document, ensure_ascii=False), encoding="utf-8")
+        reread = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise BackupError(f"backup write failed: {type(exc).__name__}: {exc}") from exc
+    if reread != document:
+        raise BackupError("backup file differs after writing")
+    verify_backup(reread)
+    return path
+
+
+def load_backup(path: Path) -> dict:
+    try:
+        document = json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise BackupError(f"backup unreadable: {type(exc).__name__}: {exc}") from exc
+    return verify_backup(document)

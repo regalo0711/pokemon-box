@@ -12,14 +12,23 @@ on:
         type: boolean
         default: false
       store_mode:
-        description: 'Multi-store: dry-run (read-only rehearsal) / migrate-dry-run / migrate (layout change) / publish-all'
+        description: 'Multi-store: dry-run / migrate-dry-run (read-only) / migrate (backup first) / publish-all / restore-dry-run (read-only) / restore'
         type: choice
         default: none
-        options: [none, dry-run, migrate-dry-run, migrate, publish-all]
+        options: [none, dry-run, migrate-dry-run, migrate, publish-all, restore-dry-run, restore]
+      backup_run_id:
+        description: 'restore modes: ID of the workflow run whose sheets-backup artifact to use'
+        type: string
+        default: ''
+      discard_changes:
+        description: 'restore only: also discard cells changed after the backup (review restore-dry-run first)'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
   id-token: write
+  actions: read   # restore modes download a backup artifact of an earlier run
 
 jobs:
   sheets-test:
@@ -87,6 +96,15 @@ jobs:
           PYTHONPATH: src:.
         run: python3 -m pokemon_box.pipeline --mode publish --only homura
 
+      - name: Download backup for restore
+        if: ${{ startsWith(inputs.store_mode, 'restore') }}
+        uses: actions/download-artifact@v4
+        with:
+          name: sheets-backup
+          path: restore-source
+          run-id: ${{ inputs.backup_run_id }}
+          github-token: ${{ github.token }}
+
       - name: Multi-store dry run, migration or publish
         if: ${{ inputs.store_mode != 'none' && !inputs.publish_homura }}
         env:
@@ -94,11 +112,27 @@ jobs:
           SPREADSHEET_ID: ${{ vars.SPREADSHEET_ID }}
           PYTHONPATH: src:.
           STORE_MODE: ${{ inputs.store_mode }}
+          DISCARD: ${{ inputs.discard_changes }}
         run: |
           case "$STORE_MODE" in
             publish-all) python3 -m pokemon_box.pipeline --mode publish ;;
+            migrate) python3 -m pokemon_box.pipeline --mode migrate --backup-dir backups ;;
+            restore-dry-run|restore)
+              set -- --mode "$STORE_MODE" --backup-dir backups \
+                --backup "$(ls restore-source/pre-migration-*.json | tail -n 1)"
+              if [ "$STORE_MODE" = restore ] && [ "$DISCARD" = true ]; then set -- "$@" --discard-changes; fi
+              python3 -m pokemon_box.pipeline "$@" ;;
             *) python3 -m pokemon_box.pipeline --mode "$STORE_MODE" ;;
           esac
+
+      - name: Keep sheet backups (values and layout only, no credentials)
+        if: ${{ always() && (inputs.store_mode == 'migrate' || inputs.store_mode == 'restore') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheets-backup
+          path: backups/
+          if-no-files-found: ignore
+          retention-days: 90
 
       - name: Apply display order without collecting prices
         if: ${{ inputs.sort_only && !inputs.publish_homura && inputs.store_mode == 'none' }}

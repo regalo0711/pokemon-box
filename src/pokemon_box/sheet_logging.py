@@ -13,6 +13,9 @@ from .sheet_schema import (LOG_HEADERS, LOG_SHEET, SETTINGS_HEADERS, column_lett
 
 LAST_ROW = 1000
 COUNT_HEADINGS = {"シュリンクあり件数": "シュリンクあり", "シュリンクなし件数": "シュリンクなし"}
+# Run-log kind holding counts of conditions without a settings column (e.g. a
+# store's raw 「未開封」 listings that are kept out of the comparison).
+LABEL_COUNT_KIND = "状態別件数"
 
 
 def _column_map(header: list[str], required: list[str]) -> dict[str, int]:
@@ -171,3 +174,16 @@ def append_run_log(client, kind: str, status: str, count: int,
     else:
         next_row = header_row + 1 + len(logs)
         client.update_values(f"'{LOG_SHEET}'!A{next_row}:F{next_row}", [entry])
+
+
+def previous_label_counts(client, shop: str) -> dict[str, int]:
+    """Latest logged count per extra condition label of one store."""
+    rows = client.get_values(f"'{LOG_SHEET}'!A1:F{LAST_ROW}")
+    header_row = _log_header_row(rows)
+    counts: dict[str, int] = {}
+    for row in rows[header_row:]:
+        row = (row + [""] * 6)[:6]
+        if row[1] == shop and row[2] == LABEL_COUNT_KIND and type(row[4]) is int \
+                and row[4] >= 0 and row[5]:
+            counts[str(row[5])] = row[4]  # later rows are newer
+    return counts

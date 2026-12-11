@@ -9,6 +9,7 @@ import argparse
 import json
 import os
 import sys
+from pathlib import Path
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Callable
@@ -17,7 +18,8 @@ from collectors.common import CollectionResult
 
 from .export import ShopRun, publish_prices
 from .models import FetchStatus
-from .sheet_logging import (append_run_log, check_count_drop, read_layout,
+from .sheet_logging import (COUNT_HEADINGS, LABEL_COUNT_KIND, append_run_log,
+                            check_count_drop, previous_label_counts, read_layout,
                             store_settings, update_store_status)
 from .shops import SHOPS, Shop
 
@@ -61,6 +63,16 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
                 raise TypeError(f"collector returned {type(result).__name__}")
             warnings = check_count_drop(settings["counts"], result.counts,
                                         settings["threshold"], shop.label)
+            # Conditions without a settings column are compared with the
+            # counts kept in the run log; failed scopes are not compared.
+            extra = {label: n for label, n in result.counts.items()
+                     if label not in COUNT_HEADINGS.values() and label not in result.failures}
+            if extra:
+                scope = lambda label: (shop.label, "pokemon", "box", label)  # noqa: E731
+                previous = previous_label_counts(client, shop.label)
+                warnings += check_count_drop(
+                    {scope(k): v for k, v in previous.items() if k in extra},
+                    {scope(k): v for k, v in extra.items()}, settings["threshold"])
             item_errors = [r for r in result.records if r.status == FetchStatus.ERROR]
         except Exception as exc:  # one store's crash never stops the others
             reason = f"取得失敗: {type(exc).__name__}: {exc}"
@@ -113,6 +125,9 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
         total = sum(outcome.counts.values())
         append_run_log(client, "全件取得", outcome.state, total,
                        f"件数 {outcome.counts}", shop=label)
+        for category, count in outcome.counts.items():
+            if category not in COUNT_HEADINGS.values() and category not in outcome.failures:
+                append_run_log(client, LABEL_COUNT_KIND, "info", count, category, shop=label)
         for w in outcome.warnings:
             append_run_log(client, "件数急減", "warning", w.current, w.detail, shop=label)
         for category, reason in outcome.failures.items():
@@ -129,21 +144,69 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
                        for label, o in outcomes.items()}}
 
 
+MODES = ("dry-run", "publish", "migrate-dry-run", "migrate", "restore-dry-run", "restore")
+
+
+def migrate_with_backup(client, backup_dir: Path, *, now=None) -> dict:
+    """Save and verify a backup, then migrate.  No backup → no migration."""
+    from .backup import create_backup, save_backup
+    from .migration import migrate, plan
+
+    steps = plan(client)  # refuse an unknown layout before reading everything
+    if not (steps["comparison"] or steps["settings_columns"] or steps["insert_rows"]
+            or steps["new_store_rows"]):
+        return {"migrated": False, "reason": "already in the multi-store layout"}
+    stamp = (now or datetime.now(timezone.utc)).strftime("%Y%m%dT%H%M%SZ")
+    path = save_backup(create_backup(client, now=now), backup_dir / f"pre-migration-{stamp}.json")
+    print(f"backup saved and verified: {path}", file=sys.stderr)
+    return {"migrated": True, "backup": str(path), "steps": migrate(client)}
+
+
+def _print_restore_plan(steps: dict) -> None:
+    shown = {k: v for k, v in steps.items() if k != "_plans"}
+    shown["changes_total"] = len(steps["changes"])
+    shown["changes"] = steps["changes"][:200]
+    print(json.dumps(shown, ensure_ascii=False, indent=2, default=str))
+
+
 def main() -> int:
     """GitHub Actions entry point; credentials come from the environment."""
     parser = argparse.ArgumentParser(description="Collect enabled stores and publish")
-    parser.add_argument("--mode", choices=("dry-run", "publish", "migrate-dry-run", "migrate"),
-                        required=True)
+    parser.add_argument("--mode", choices=MODES, required=True)
     parser.add_argument("--only", help="comma-separated shop_ids (default: all enabled)")
+    parser.add_argument("--backup-dir", type=Path, default=Path("backups"),
+                        help="where migrate/restore save verified backups")
+    parser.add_argument("--backup", type=Path, help="backup file for restore modes")
+    parser.add_argument("--discard-changes", action="store_true",
+                        help="restore even though cells changed after the backup")
     args = parser.parse_args()
+    from .backup import BackupError, load_backup
     from .memory_sheets import MemorySheets
     from .migration import migrate, plan
+    from .restore import plan_restore, restore
     from .sheets import SheetsClient
 
     live = SheetsClient(os.environ["SPREADSHEET_ID"].strip(), os.environ["ACCESS_TOKEN"])
     only = tuple(args.only.split(",")) if args.only else None
+    if args.mode in ("restore-dry-run", "restore"):
+        if not args.backup:
+            parser.error("--backup is required for restore modes")
+        document = json.loads(args.backup.read_text(encoding="utf-8"))
+        load_backup(args.backup)  # verify before anything else
+        if args.mode == "restore-dry-run":
+            _print_restore_plan(plan_restore(live, document))
+            return 0
+        result = restore(live, document, discard_changes=args.discard_changes,
+                         pre_restore_dir=args.backup_dir)
+        print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
+        return 0
     if args.mode == "migrate":
-        print(json.dumps(migrate(live), ensure_ascii=False, indent=2))
+        try:
+            result = migrate_with_backup(live, args.backup_dir)
+        except BackupError as exc:
+            print(f"backup failed; migration not started: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
     if args.mode == "publish":
         print(json.dumps(run_all(live, only=only), ensure_ascii=False, indent=2, default=str))

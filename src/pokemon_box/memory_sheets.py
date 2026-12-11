@@ -1,16 +1,18 @@
 """In-memory stand-in for SheetsClient used by dry runs and tests.
 
-It applies value writes and the structural requests the migration uses
-(insert/append rows and columns) so a full run can be rehearsed against a
-copy of the live workbook without writing to it.  Formatting requests are
-recorded, not rendered.
+It applies value writes and the structural requests used by migration and
+restore (insert/append/delete rows and columns, hidden columns, frozen
+panes, conditional formats, data validation) so a whole run can be
+rehearsed against a copy of the live workbook without writing to it.
+Formulas are stored as strings starting with "=" and are not evaluated.
 """
 import copy
 import re
 
-from .sheet_schema import COMPARISON_SHEET, LOG_SHEET, MASTER_SHEET
+from .sheet_schema import COMPARISON_SHEET, LOG_SHEET, MASTER_SHEET, column_letter
 
 _CELL = re.compile(r"([A-Z]+)(\d+)?")
+SHEETS = (COMPARISON_SHEET, MASTER_SHEET, LOG_SHEET)
 
 
 def _col(letters: str) -> int:
@@ -33,17 +35,31 @@ def _parse_range(range_a1: str) -> tuple[str, int, int, int | None, int | None]:
             int(r2) - 1 if r2 else None, _col(c2))
 
 
+def _shift(index: int, start: int, count: int) -> int | None:
+    """Position of ``index`` after inserting (count>0) or deleting (count<0)."""
+    if count > 0:
+        return index + count if index >= start else index
+    if start <= index < start - count:
+        return None
+    return index + count if index >= start - count else index
+
+
 class MemorySheets:
     def __init__(self, sheets: dict[str, list[list[object]]],
-                 *, row_count: int = 1000, column_counts: dict[str, int] | None = None):
+                 *, row_count: int = 1000, column_counts: dict[str, int] | None = None,
+                 fail_after_batches: int | None = None):
         self.grids = {name: [list(r) for r in rows] for name, rows in sheets.items()}
         self.ids = {name: n for n, name in enumerate(self.grids, 1)}
         self.row_counts = {name: max(row_count, len(rows)) for name, rows in self.grids.items()}
         widths = column_counts or {}
         self.column_counts = {name: widths.get(name, max((len(r) for r in rows), default=1))
                               for name, rows in self.grids.items()}
+        self.meta = {name: {"hidden_columns": set(), "hidden_rows": set(), "frozen": (1, 0), "rules": [],
+                            "validation": {}, "protected": [], "merges": []}
+                     for name in self.grids}
         self.writes: list[str] = []
         self.requests: list[dict] = []
+        self.fail_after_batches = fail_after_batches  # simulate a mid-run outage
 
     @classmethod
     def from_client(cls, client) -> "MemorySheets":
@@ -51,27 +67,38 @@ class MemorySheets:
         meta = client.metadata()
         tabs = {s["properties"]["title"]: s["properties"] for s in meta["sheets"]}
         sheets, widths = {}, {}
-        for name in (COMPARISON_SHEET, MASTER_SHEET, LOG_SHEET):
+        for name in SHEETS:
             grid = tabs[name]["gridProperties"]
             widths[name] = grid["columnCount"]
-            last = _letters(grid["columnCount"] - 1)
+            last = column_letter(grid["columnCount"] - 1)
             sheets[name] = client.get_values(f"'{name}'!A1:{last}{grid['rowCount']}")
         return cls(sheets, row_count=max(t["gridProperties"]["rowCount"] for t in tabs.values()),
                    column_counts=widths)
 
-    def snapshot(self) -> dict[str, list[list[object]]]:
-        return copy.deepcopy(self.grids)
+    def snapshot(self) -> dict:
+        return copy.deepcopy({"grids": self.grids, "meta": self.meta,
+                              "columns": self.column_counts, "rows": self.row_counts})
+
+    def _tick(self) -> None:
+        if self.fail_after_batches is not None:
+            if self.fail_after_batches <= 0:
+                raise RuntimeError("simulated Sheets API outage")
+            self.fail_after_batches -= 1
 
     # --- SheetsClient interface -------------------------------------------
     def metadata(self) -> dict:
         return {"properties": {"title": "dry-run"},
-                "sheets": [{"properties": {"title": name, "sheetId": self.ids[name],
-                                           "gridProperties": {
-                                               "rowCount": self.row_counts[name],
-                                               "columnCount": self.column_counts[name]}}}
-                           for name in self.grids]}
+                "sheets": [{"properties": self._properties(name)} for name in self.grids]}
 
-    def get_values(self, range_a1: str) -> list[list[object]]:
+    def _properties(self, name: str) -> dict:
+        frozen_rows, frozen_cols = self.meta[name]["frozen"]
+        return {"title": name, "sheetId": self.ids[name], "index": self.ids[name] - 1,
+                "gridProperties": {"rowCount": self.row_counts[name],
+                                   "columnCount": self.column_counts[name],
+                                   "frozenRowCount": frozen_rows,
+                                   "frozenColumnCount": frozen_cols}}
+
+    def get_values(self, range_a1: str, render: str = "UNFORMATTED_VALUE") -> list[list[object]]:
         sheet, r1, c1, r2, c2 = _parse_range(range_a1)
         grid = self.grids[sheet]
         r2 = len(grid) - 1 if r2 is None else r2
@@ -85,6 +112,32 @@ class MemorySheets:
             out.pop()
         return out
 
+    def get_structure(self, titles: list[str]) -> dict:
+        sheets = []
+        for name in titles:
+            m = self.meta[name]
+            sid = self.ids[name]
+            rows = {}
+            for (r, c), rule in m["validation"].items():
+                rows.setdefault(r, {})[c] = rule
+            row_data = []
+            for r in range(max(rows, default=-1) + 1):
+                cells = rows.get(r, {})
+                row_data.append({"values": [({"dataValidation": cells[c]} if c in cells else {})
+                                            for c in range(max(cells, default=-1) + 1)]})
+            sheets.append({
+                "properties": self._properties(name),
+                "conditionalFormats": copy.deepcopy(m["rules"]),
+                "protectedRanges": copy.deepcopy(m["protected"]),
+                "merges": copy.deepcopy(m["merges"]),
+                "data": [{"columnMetadata": [({"hiddenByUser": True, "pixelSize": 100}
+                                              if c in m["hidden_columns"] else {"pixelSize": 100})
+                                             for c in range(self.column_counts[name])],
+                          "rowMetadata": [({"hiddenByUser": True} if r in m["hidden_rows"] else {})
+                                          for r in range(max(m["hidden_rows"], default=-1) + 1)],
+                          "rowData": row_data}]})
+        return {"properties": {"title": "dry-run"}, "sheets": sheets}
+
     def _write(self, range_a1: str, values: list[list[object]]) -> None:
         sheet, r1, c1, _, _ = _parse_range(range_a1)
         grid = self.grids[sheet]
@@ -96,14 +149,16 @@ class MemorySheets:
             row[c1:c1 + len(vals)] = vals
         self.writes.append(range_a1)
 
-    def batch_update_values(self, data: list[dict]) -> dict:
+    def batch_update_values(self, data: list[dict], input_option: str = "RAW") -> dict:
         if not data:
             raise ValueError("non-empty update data is required")
+        self._tick()
         for item in data:
             self._write(item["range"], item["values"])
         return {}
 
     def update_values(self, range_a1: str, values: list[list[object]]) -> dict:
+        self._tick()
         self._write(range_a1, values)
         return {}
 
@@ -112,34 +167,97 @@ class MemorySheets:
         return {}
 
     def batch_update(self, requests: list[dict]) -> dict:
+        self._tick()
         names = {v: k for k, v in self.ids.items()}
         for request in requests:
             self.requests.append(request)
-            if "insertDimension" in request:
-                rng = request["insertDimension"]["range"]
-                self._insert(names[rng["sheetId"]], rng["dimension"],
-                             rng["startIndex"], rng["endIndex"] - rng["startIndex"])
-            elif "appendDimension" in request:
-                spec = request["appendDimension"]
-                name = names[spec["sheetId"]]
-                if spec["dimension"] == "COLUMNS":
-                    self.column_counts[name] += spec["length"]
-                else:
-                    self.row_counts[name] += spec["length"]
+            (kind, body), = request.items()
+            if kind in ("insertDimension", "deleteDimension"):
+                rng = body["range"]
+                count = rng["endIndex"] - rng["startIndex"]
+                self._resize(names[rng["sheetId"]], rng["dimension"], rng["startIndex"],
+                             count if kind == "insertDimension" else -count)
+            elif kind == "appendDimension":
+                name = names[body["sheetId"]]
+                key = "column_counts" if body["dimension"] == "COLUMNS" else "row_counts"
+                getattr(self, key)[name] += body["length"]
+            elif kind == "updateDimensionProperties":
+                rng = body["range"]
+                if "hiddenByUser" not in body["fields"]:
+                    continue
+                hidden = self.meta[names[rng["sheetId"]]][
+                    "hidden_rows" if rng["dimension"] == "ROWS" else "hidden_columns"]
+                for c in range(rng["startIndex"], rng["endIndex"]):
+                    (hidden.add if body["properties"].get("hiddenByUser") else hidden.discard)(c)
+            elif kind == "addConditionalFormatRule":
+                rule = body["rule"]
+                sheet = names[rule["ranges"][0]["sheetId"]]
+                self.meta[sheet]["rules"].insert(body.get("index", 0), copy.deepcopy(rule))
+            elif kind == "deleteConditionalFormatRule":
+                del self.meta[names[body["sheetId"]]]["rules"][body["index"]]
+            elif kind == "updateSheetProperties":
+                props = body["properties"]
+                grid = props.get("gridProperties", {})
+                name = names[props["sheetId"]]
+                rows, cols = self.meta[name]["frozen"]
+                self.meta[name]["frozen"] = (grid.get("frozenRowCount", rows),
+                                             grid.get("frozenColumnCount", cols))
+                if "columnCount" in grid:
+                    self.column_counts[name] = grid["columnCount"]
+            elif kind == "setDataValidation":
+                rng = body["range"]
+                validation = self.meta[names[rng["sheetId"]]]["validation"]
+                for r in range(rng["startRowIndex"], rng["endRowIndex"]):
+                    for c in range(rng["startColumnIndex"], rng["endColumnIndex"]):
+                        if body.get("rule"):
+                            validation[(r, c)] = copy.deepcopy(body["rule"])
+                        else:
+                            validation.pop((r, c), None)
+            else:
+                raise ValueError(f"unsupported request: {kind}")
         return {}
 
-    def _insert(self, name: str, dimension: str, start: int, count: int) -> None:
-        grid = self.grids[name]
-        if dimension == "ROWS":
-            grid[start:start] = [[] for _ in range(count)]
+    def _resize(self, name: str, dimension: str, start: int, count: int) -> None:
+        """Insert (count>0) or delete (count<0) rows/columns and shift metadata."""
+        grid, m = self.grids[name], self.meta[name]
+        axis = 0 if dimension == "ROWS" else 1
+        if axis == 0:
+            if count > 0:
+                grid[start:start] = [[] for _ in range(count)]
+            else:
+                del grid[start:start - count]
             self.row_counts[name] += count
+            m["hidden_rows"] = {n for n in (_shift(r, start, count) for r in m["hidden_rows"])
+                                if n is not None}
         else:
             for row in grid:
-                if len(row) > start:
+                if count > 0 and len(row) > start:
                     row[start:start] = [""] * count
+                elif count < 0:
+                    del row[start:start - count]
             self.column_counts[name] += count
-
-
-def _letters(index: int) -> str:
-    from .sheet_schema import column_letter
-    return column_letter(index)
+            m["hidden_columns"] = {n for n in (_shift(c, start, count) for c in m["hidden_columns"])
+                                   if n is not None}
+        moved = {}
+        for (r, c), rule in m["validation"].items():
+            r2 = _shift(r, start, count) if axis == 0 else r
+            c2 = _shift(c, start, count) if axis == 1 else c
+            if r2 is not None and c2 is not None:
+                moved[(r2, c2)] = rule
+        m["validation"] = moved
+        lo, hi = ("startRowIndex", "endRowIndex") if axis == 0 else ("startColumnIndex", "endColumnIndex")
+        for item in m["rules"] + m["protected"] + m["merges"]:
+            ranges = item["ranges"] if "ranges" in item else [item.get("range", item)]
+            for rng in ranges:
+                if lo not in rng:
+                    continue
+                a, b = rng[lo], rng[hi]
+                if count > 0:
+                    rng[lo] = a + count if a >= start else a
+                    rng[hi] = b + count if b > start else b
+                else:
+                    gone_lo, gone_hi = start, start - count
+                    rng[lo] = a - max(0, min(a, gone_hi) - gone_lo) if a > gone_lo else a
+                    rng[hi] = b - max(0, min(b, gone_hi) - gone_lo)
+        m["rules"] = [r for r in m["rules"] if any(
+            rng.get(hi, 1) > rng.get(lo, 0) for rng in r["ranges"])]

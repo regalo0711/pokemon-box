@@ -1,0 +1,308 @@
+"""Put the three sheets back to a verified backup (e.g. after a failed migration).
+
+``plan_restore`` is read-only.  It maps the current sheets onto the backup
+(columns and rows that the migration inserted are recognised by position and
+heading), then lists every difference in two groups:
+
+* ``migration`` – headings and store rows written by the migration itself;
+  removing them is the purpose of the restore.
+* ``changes`` – everything else that differs from the backup: prices published
+  after the backup, edits made by people, new master rows, new run-log lines.
+
+``restore`` refuses while ``changes`` is non-empty unless the caller passes
+``discard_changes=True`` after reviewing them, so edits made after the
+migration are never removed silently.  Before writing it saves a backup of the
+current state (when given a directory), then deletes the inserted columns and
+rows, rewrites values and formulas, conditional formats, hidden columns,
+frozen panes and data validation from the backup, and reads everything back
+to confirm the result equals the backup.
+"""
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .backup import BackupError, create_backup, save_backup, verify_backup
+from .memory_sheets import SHEETS
+from .migration import DEFAULT_THRESHOLD
+from .sheet_schema import COMPARISON_HEADERS, LOG_HEADERS, LOG_SHEET, column_letter
+from .shops import SHOPS
+
+MIGRATION_SETTINGS_HEADINGS = ("件数急減警告", "エラー詳細")
+
+
+class RestoreError(RuntimeError):
+    """The current sheet cannot be mapped onto the backup safely."""
+
+
+def _blank(value) -> bool:
+    return value in ("", None)
+
+
+def _cell(rows, r, c):
+    return rows[r][c] if r < len(rows) and c < len(rows[r]) else ""
+
+
+def _align(current: list, original: list) -> list[int]:
+    """Indices of ``current`` that hold ``original`` in order; others were inserted."""
+    kept, j = [], 0
+    for i, value in enumerate(current):
+        if j < len(original) and str(value) == str(original[j]):
+            kept.append(i)
+            j += 1
+    if j != len(original):
+        raise RestoreError("current headings cannot be mapped onto the backup")
+    return kept
+
+
+def _log_header(rows) -> int | None:
+    hits = [n for n, row in enumerate(rows) if [str(v) for v in row[:6]] == LOG_HEADERS]
+    if len(hits) > 1:
+        raise RestoreError("run log heading appears more than once")
+    return hits[0] if hits else None
+
+
+def _store_row_written_by_migration(row: list) -> bool:
+    """True for a settings row exactly as ``migration.migrate`` writes it."""
+    values = [("" if _blank(v) else str(v)) for v in row[:10]]
+    values += [""] * (10 - len(values))
+    # The same row after 件数急減警告/エラー詳細 were removed again (old layout).
+    legacy = values[:7] + ["", ""] + values[7:8]
+    return _matches_migration_row(values) or _matches_migration_row(legacy)
+
+
+def _matches_migration_row(values: list[str]) -> bool:
+    labels = {shop.label: shop for shop in SHOPS}
+    shop = labels.get(values[0])
+    if shop is None or any(values[n] for n in (2, 3, 4, 7, 8)):
+        return False
+    try:
+        threshold = float(values[6])
+    except ValueError:
+        return False
+    note = f"保留: {shop.hold_reason}" if not shop.collector else "手動実行のみ。ONで取得対象"
+    return (values[1] in ("ON", "OFF") and values[5] == "未取得"
+            and threshold == DEFAULT_THRESHOLD and values[9] == note)
+
+
+@dataclass
+class SheetPlan:
+    name: str
+    kept_columns: list[int]
+    kept_rows: list[int]
+    delete_columns: list[int]
+    delete_rows: list[int]
+    migration: list[dict] = field(default_factory=list)
+    changes: list[dict] = field(default_factory=list)
+
+
+def _diff(name: str, current: dict, backup: dict) -> SheetPlan:
+    original, rows = backup["values"], current["values"]
+    header = [_cell(original, 0, c) for c in range(backup["column_count"])]
+    current_header = [_cell(rows, 0, c) for c in range(current["column_count"])]
+    kept_cols = _align(current_header, header)
+    delete_cols = [c for c in range(current["column_count"]) if c not in kept_cols]
+
+    delete_rows: list[int] = []
+    if name == LOG_SHEET:
+        before, now = _log_header(original), _log_header(rows)
+        if before is None or now is None:
+            raise RestoreError("run log heading missing")
+        if now < before:
+            raise RestoreError("run log moved up; cannot map rows")
+        delete_rows = list(range(before, now))  # migration inserts right above the log
+    kept_rows = [r for r in range(max(len(rows), len(original) + len(delete_rows)))
+                 if r not in delete_rows]
+    plan = SheetPlan(name, kept_cols, kept_rows, delete_cols, delete_rows)
+    is_store_row = {r for r in range(len(rows))
+                    if name == LOG_SHEET and _store_row_written_by_migration(rows[r])}
+
+    def record(group, r, c, before, after, heading):
+        group.append({"sheet": name, "cell": f"{column_letter(c)}{r + 1}",
+                      "heading": str(heading), "backup": before, "current": after})
+
+    for r in range(len(rows)):
+        for c in range(len(rows[r])):
+            value = rows[r][c]
+            if _blank(value) or (r not in delete_rows and c not in delete_cols):
+                continue
+            # Cell in an inserted row or column: only migration output is expected.
+            expected = (r in is_store_row) or (r == 0 and (
+                value in COMPARISON_HEADERS or value in MIGRATION_SETTINGS_HEADINGS))
+            record(plan.migration if expected else plan.changes, r, c, "", value,
+                   _cell(rows, 0, c))
+    for i, r in enumerate(kept_rows):
+        for j, c in enumerate(kept_cols):
+            before, after = _cell(original, i, j), _cell(rows, r, c)
+            if _blank(before) and _blank(after) or before == after:
+                continue
+            group = plan.migration if _blank(before) and r in is_store_row else plan.changes
+            record(group, r, c, before, after, header[j])
+    return plan
+
+
+def plan_restore(client, document: dict) -> dict:
+    """Read-only: verify the backup and list what a restore would change."""
+    backup = verify_backup(document)
+    current = create_backup(client)["backup"]
+    if current.get("title") != backup.get("title"):
+        raise RestoreError("backup belongs to a different spreadsheet title")
+    plans = {}
+    for name in SHEETS:
+        if current["sheets"][name]["sheet_id"] != backup["sheets"][name]["sheet_id"]:
+            raise RestoreError(f"{name} is a different tab than in the backup")
+        plans[name] = _diff(name, current["sheets"][name], backup["sheets"][name])
+    return {
+        "backup_created_at": backup["created_at"],
+        "delete_columns": {n: [column_letter(c) for c in p.delete_columns] for n, p in plans.items()},
+        "delete_rows": {n: [r + 1 for r in p.delete_rows] for n, p in plans.items()},
+        "migration_cells": sum(len(p.migration) for p in plans.values()),
+        "changes": [item for p in plans.values() for item in p.changes],
+        "_plans": plans,
+    }
+
+
+def _runs(indices: list[int]) -> list[tuple[int, int]]:
+    runs: list[tuple[int, int]] = []
+    for i in sorted(indices):
+        if runs and runs[-1][1] == i:
+            runs[-1] = (runs[-1][0], i + 1)
+        else:
+            runs.append((i, i + 1))
+    return runs
+
+
+def restore(client, document: dict, *, discard_changes: bool = False,
+            pre_restore_dir: Path | None = None) -> dict:
+    steps = plan_restore(client, document)
+    backup = verify_backup(document)
+    if steps["changes"] and not discard_changes:
+        raise RestoreError(f"{len(steps['changes'])} cells changed after the backup; "
+                           "review them (restore-dry-run) and pass discard_changes")
+    if pre_restore_dir is not None:
+        try:
+            save_backup(create_backup(client), Path(pre_restore_dir) / "pre-restore.json")
+        except BackupError as exc:
+            raise RestoreError(f"could not save the current state first: {exc}") from exc
+    meta = {s["properties"]["title"]: s["properties"] for s in client.metadata()["sheets"]}
+
+    # 1. Structure: remove inserted rows/columns (right/bottom first).
+    for name in SHEETS:
+        plan = steps["_plans"][name]
+        sid = meta[name]["sheetId"]
+        requests = []
+        for dimension, indices in (("ROWS", plan.delete_rows), ("COLUMNS", plan.delete_columns)):
+            for start, end in reversed(_runs(indices)):
+                requests.append({"deleteDimension": {"range": {
+                    "sheetId": sid, "dimension": dimension, "startIndex": start, "endIndex": end}}})
+        if requests:
+            client.batch_update(requests)
+
+    meta = {s["properties"]["title"]: s["properties"] for s in client.metadata()["sheets"]}
+    for name in SHEETS:
+        sheet = backup["sheets"][name]
+        sid = meta[name]["sheetId"]
+        grid = meta[name]["gridProperties"]
+        requests = []
+        if grid["rowCount"] < sheet["row_count"]:
+            requests.append({"appendDimension": {"sheetId": sid, "dimension": "ROWS",
+                                                 "length": sheet["row_count"] - grid["rowCount"]}})
+        if grid["columnCount"] < sheet["column_count"]:
+            requests.append({"appendDimension": {"sheetId": sid, "dimension": "COLUMNS",
+                                                 "length": sheet["column_count"] - grid["columnCount"]}})
+        if requests:
+            client.batch_update(requests)
+        if grid["rowCount"] > sheet["row_count"] or grid["columnCount"] > sheet["column_count"]:
+            raise RestoreError(f"{name} is larger than the backup after removing inserted cells")
+
+    # 2. Values (RAW) over the whole backed-up grid, then formulas.
+    data, formulas = [], []
+    for name in SHEETS:
+        sheet = backup["sheets"][name]
+        last = column_letter(sheet["column_count"] - 1)
+        rows = [[_cell(sheet["values"], r, c) for c in range(sheet["column_count"])]
+                for r in range(sheet["row_count"])]
+        for key in sheet["formulas"]:
+            r, c = map(int, key.split(","))
+            rows[r][c] = ""
+        data.append({"range": f"'{name}'!A1:{last}{sheet['row_count']}", "values": rows})
+        for key, formula in sheet["formulas"].items():
+            r, c = map(int, key.split(","))
+            formulas.append({"range": f"'{name}'!{column_letter(c)}{r + 1}", "values": [[formula]]})
+    client.batch_update_values(data)
+    if formulas:
+        client.batch_update_values(formulas, input_option="USER_ENTERED")
+
+    # 3. Formats, hidden columns/rows, frozen panes, data validation.
+    current = create_backup(client)["backup"]
+    requests = []
+    for name in SHEETS:
+        sheet, now = backup["sheets"][name], current["sheets"][name]
+        sid = sheet["sheet_id"]
+        for _ in now["conditional_formats"]:
+            requests.append({"deleteConditionalFormatRule": {"sheetId": sid, "index": 0}})
+        for index, rule in enumerate(sheet["conditional_formats"]):
+            requests.append({"addConditionalFormatRule": {"index": index, "rule": rule}})
+        for dimension, key, count in (("COLUMNS", "hidden_columns", sheet["column_count"]),
+                                      ("ROWS", "hidden_rows", sheet["row_count"])):
+            if sorted(now[key]) == sorted(sheet[key]):
+                continue
+            requests.append({"updateDimensionProperties": {
+                "range": {"sheetId": sid, "dimension": dimension, "startIndex": 0, "endIndex": count},
+                "properties": {"hiddenByUser": False}, "fields": "hiddenByUser"}})
+            for start, end in _runs(sheet[key]):
+                requests.append({"updateDimensionProperties": {
+                    "range": {"sheetId": sid, "dimension": dimension, "startIndex": start, "endIndex": end},
+                    "properties": {"hiddenByUser": True}, "fields": "hiddenByUser"}})
+        requests.append({"updateSheetProperties": {
+            "properties": {"sheetId": sid, "gridProperties": {
+                "frozenRowCount": sheet["frozen_rows"], "frozenColumnCount": sheet["frozen_columns"]}},
+            "fields": "gridProperties.frozenRowCount,gridProperties.frozenColumnCount"}})
+        if now["data_validation"] != sheet["data_validation"]:
+            for key in now["data_validation"]:
+                r, c = map(int, key.split(","))
+                requests.append({"setDataValidation": {"range": {
+                    "sheetId": sid, "startRowIndex": r, "endRowIndex": r + 1,
+                    "startColumnIndex": c, "endColumnIndex": c + 1}}})
+            for key, rule in sheet["data_validation"].items():
+                r, c = map(int, key.split(","))
+                requests.append({"setDataValidation": {"range": {
+                    "sheetId": sid, "startRowIndex": r, "endRowIndex": r + 1,
+                    "startColumnIndex": c, "endColumnIndex": c + 1}, "rule": rule}})
+    client.batch_update(requests)
+
+    # 4. Read back: everything restorable must equal the backup.
+    after = create_backup(client)["backup"]
+    mismatches = compare(backup, after)
+    if mismatches:
+        raise RestoreError(f"restore read-back differs from backup: {mismatches[:5]}")
+    return {k: v for k, v in steps.items() if k != "_plans"} | {"verified": True}
+
+
+def _trim(rows: list) -> list:
+    out = [list(r) for r in rows]
+    for row in out:
+        while row and _blank(row[-1]):
+            row.pop()
+    while out and not out[-1]:
+        out.pop()
+    return out
+
+
+def compare(expected: dict, actual: dict) -> list[str]:
+    """Differences between two backups in everything restore puts back."""
+    problems = []
+    for name in SHEETS:
+        e, a = expected["sheets"][name], actual["sheets"][name]
+        ev, av = _trim(e["values"]), _trim(a["values"])
+        for key in set(e["formulas"]):  # computed values may differ; formulas must not
+            r, c = map(int, key.split(","))
+            for rows in (ev, av):
+                if r < len(rows) and c < len(rows[r]):
+                    rows[r][c] = ""
+        if _trim(ev) != _trim(av):
+            problems.append(f"{name}: values")
+        for key in ("formulas", "row_count", "column_count", "frozen_rows", "frozen_columns",
+                    "hidden_columns", "hidden_rows", "conditional_formats", "data_validation",
+                    "merges", "protected_ranges"):
+            if e[key] != a[key]:
+                problems.append(f"{name}: {key}")
+    return problems

@@ -33,16 +33,32 @@ class SheetsClient:
     def metadata(self) -> dict:
         return self._request("?fields=spreadsheetId,properties(title),sheets(properties)")
 
-    def get_values(self, range_a1: str) -> list[list[object]]:
+    def get_values(self, range_a1: str, render: str = "UNFORMATTED_VALUE") -> list[list[object]]:
+        """``render``: UNFORMATTED_VALUE (default) or FORMULA."""
+        if render not in ("UNFORMATTED_VALUE", "FORMULA"):
+            raise ValueError("unsupported value render option")
         encoded = urllib.parse.quote(range_a1, safe="")
-        result = self._request(f"/values/{encoded}?valueRenderOption=UNFORMATTED_VALUE")
+        result = self._request(f"/values/{encoded}?valueRenderOption={render}")
         return result.get("values", [])
 
-    def batch_update_values(self, data: list[dict]) -> dict:
+    STRUCTURE_FIELDS = ("properties.title,sheets(properties,conditionalFormats,"
+                        "protectedRanges,merges,data(columnMetadata(hiddenByUser,pixelSize),"
+                        "rowMetadata(hiddenByUser,pixelSize),rowData.values.dataValidation))")
+
+    def get_structure(self, titles: list[str]) -> dict:
+        """Read-only: layout, formats, validation and protection of the tabs."""
+        query = [("includeGridData", "true"), ("fields", self.STRUCTURE_FIELDS)]
+        query += [("ranges", f"'{title}'") for title in titles]
+        return self._request("?" + urllib.parse.urlencode(query))
+
+    def batch_update_values(self, data: list[dict], input_option: str = "RAW") -> dict:
+        """RAW for prices/text; USER_ENTERED only to restore backed-up formulas."""
         if not data:
             raise ValueError("non-empty update data is required")
+        if input_option not in ("RAW", "USER_ENTERED"):
+            raise ValueError("unsupported value input option")
         return self._request("/values:batchUpdate", method="POST", payload={
-            "valueInputOption": "RAW", "data": data,
+            "valueInputOption": input_option, "data": data,
         })
 
     def resize_columns(self, sheet_id: int, column_count: int) -> dict:
