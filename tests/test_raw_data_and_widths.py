@@ -105,6 +105,14 @@ class RawDataTests(unittest.TestCase):
                 ("homura", "第2（無・カット）"): row["homura_second_price"],
                 ("lounge", "第1（有・未開封）"): row["lounge_first_price"],
                 ("lounge", "第2（無・カット）"): row["lounge_second_price"]})
+            # Each listing is counted in exactly one bucket; the buckets add up to the total.
+            summary = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["breakdown"]["stores"]["ラウンジ"], {
+                "総取得件数": 6, "対象外商品": 2, "取得失敗": 1, "安全上限除外": 1,
+                "照合成功": 2, "未照合": 0, "内訳合計": 6, "整合": True})
+            self.assertEqual(summary["breakdown"]["stores"]["ホムラ"]["照合成功"], 2)
+            self.assertTrue(summary["breakdown"]["stores"]["ホムラ"]["整合"])
+            self.assertIn("安全上限除外", summary["breakdown"]["definitions"])
             text = "".join(p.read_text(encoding="utf-8-sig") for p in out.rglob("*") if p.is_file())
             for secret in ("ACCESS_TOKEN", "ya29.", "private_key", "Bearer"):
                 self.assertNotIn(secret, text)

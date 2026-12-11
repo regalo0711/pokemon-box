@@ -152,12 +152,48 @@ def save_matched(out_dir: Path, resolution: list[dict], document: dict,
     for entry in resolution:
         shop = counts.setdefault(entry["shop"], {})
         shop[entry["match"]] = shop.get(entry["match"], 0) + 1
+    document["breakdown"] = store_breakdown(document.get("stores", {}), resolution)
     document["matching"] = {"by_store": counts,
                             "compared": sum(e["compared"] for e in resolution),
                             "publish": {k: v for k, v in (publish or {}).items()
                                         if k != "resolution"},
                             "error": error}
     _write_summary(out_dir, document)
+
+
+BREAKDOWN_DEFINITIONS = {
+    "総取得件数": "店舗の一覧から取得した全掲載件数（パック・スペシャルセット等を含む）",
+    "対象外商品": "比較対象外の掲載（BOX以外の商品種別、または比較しない商品状態）",
+    "取得失敗": "比較対象の掲載のうち、価格の形式が不正で読めなかった件数",
+    "安全上限除外": "比較対象の掲載のうち、掲載価格が安全上限（1,000万円）以上の件数",
+    "照合成功": "上記を除く比較対象の掲載のうち、商品マスタの商品に照合できた件数（未掲載・買取停止を含む）",
+    "未照合": "上記を除く比較対象の掲載のうち、商品マスタの商品に照合できなかった件数",
+}
+BREAKDOWN_PARTS = ("対象外商品", "取得失敗", "安全上限除外", "照合成功", "未照合")
+
+
+def store_breakdown(stores: dict[str, dict], resolution: list[dict]) -> dict:
+    """Split each store's listings into disjoint buckets that add up to the total.
+
+    Every listing falls in exactly one bucket, so 安全上限除外 and 取得失敗
+    are never also counted as 未照合 or 照合成功.  Failures of a whole store
+    or scope have no listings and are reported in errors.csv instead.
+    """
+    result = {}
+    for info in stores.values():
+        label = info["shop"]
+        entries = [e for e in resolution if e["shop"] == label]
+        row = {"総取得件数": info["listings"],
+               "対象外商品": info["listings"] - info["records"],
+               "取得失敗": sum(e["status"] == "error" for e in entries),
+               "安全上限除外": sum(e["status"] == "over_limit" for e in entries)}
+        rest = [e for e in entries if e["status"] not in ("error", "over_limit")]
+        row["照合成功"] = sum(e["match"] not in UNMATCHED for e in rest)
+        row["未照合"] = sum(e["match"] in UNMATCHED for e in rest)
+        row["内訳合計"] = sum(row[key] for key in BREAKDOWN_PARTS)
+        row["整合"] = row["内訳合計"] == row["総取得件数"] and len(entries) == info["records"]
+        result[label] = row
+    return {"definitions": BREAKDOWN_DEFINITIONS, "stores": result}
 
 
 def _write_summary(out_dir: Path, document: dict) -> None:
