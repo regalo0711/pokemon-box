@@ -12,8 +12,9 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-from collectors.common import (CollectionError, CollectionResult,  # noqa: F401
-                               ScopeIntegrityError, record_dict, run_cli)
+from collectors.common import (OTHER, CollectionError, CollectionResult,  # noqa: F401
+                               RawListing, ScopeIntegrityError, raw_from_record,
+                               record_dict, run_cli)
 from pokemon_box.models import FetchStatus, PriceRecord, make_record
 from pokemon_box.normalize import normalize_name
 from pokemon_box.safety import validate_batch
@@ -80,6 +81,7 @@ class HomuraCollector:
 
     def collect_with_report(self) -> CollectionResult:
         records: list[PriceRecord] = []
+        raw: list[RawListing] = []
         counts: dict[str, int] = {}
         failures: dict[str, str] = {}
         self._requests = 0
@@ -122,6 +124,9 @@ class HomuraCollector:
                         try:
                             product_name = _published_name(item["name"], category_id)
                         except CollectionError as exc:
+                            raw.append(RawListing("homura", item["name"], item.get("price"),
+                                                  raw_condition, url, fetched_at, OTHER,
+                                                  note=f"商品名の形式が想定外: {exc}"))
                             raise ScopeIntegrityError(str(exc)) from exc
                         if item["id"] in seen_ids or product_name in seen_names:
                             raise ScopeIntegrityError(f"duplicate product in category {category_id}: {product_name}")
@@ -134,12 +139,14 @@ class HomuraCollector:
                             price, status = raw_price, FetchStatus.SUCCESS
                         else:
                             price, status = None, FetchStatus.ERROR
-                        category_records.append(make_record(
+                        record = make_record(
                             shop_id="homura", raw_name=item["name"],
                             product_name=product_name, game_type="pokemon",
                             product_type="box", raw_condition=raw_condition,
                             price=price, fetched_at=fetched_at, source_url=url,
-                            status=status))
+                            status=status)
+                        category_records.append(record)
+                        raw.append(raw_from_record(record, raw_price))
                     if page == expected_pages:
                         break
                 if len(category_records) != expected_count:
@@ -153,7 +160,7 @@ class HomuraCollector:
             counts[raw_condition] = len(category_records)
         if records:
             validate_batch(records)
-        return CollectionResult(records, counts, fetched_at, failures)
+        return CollectionResult(records, counts, fetched_at, failures, raw)
 
     def collect(self) -> list[PriceRecord]:
         result = self.collect_with_report()

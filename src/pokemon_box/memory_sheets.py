@@ -44,6 +44,9 @@ def _shift(index: int, start: int, count: int) -> int | None:
     return index + count if index >= start - count else index
 
 
+DEFAULT_WIDTH = 100  # Google Sheets' default column width (px)
+
+
 class MemorySheets:
     def __init__(self, sheets: dict[str, list[list[object]]],
                  *, row_count: int = 1000, column_counts: dict[str, int] | None = None,
@@ -55,7 +58,7 @@ class MemorySheets:
         self.column_counts = {name: widths.get(name, max((len(r) for r in rows), default=1))
                               for name, rows in self.grids.items()}
         self.meta = {name: {"hidden_columns": set(), "hidden_rows": set(), "frozen": (1, 0), "rules": [],
-                            "validation": {}, "protected": [], "merges": []}
+                            "validation": {}, "protected": [], "merges": [], "widths": {}}
                      for name in self.grids}
         self.writes: list[str] = []
         self.requests: list[dict] = []
@@ -86,8 +89,13 @@ class MemorySheets:
                 "validation": {tuple(map(int, k.split(","))): copy.deepcopy(v)
                                for k, v in sheet["data_validation"].items()},
                 "protected": copy.deepcopy(sheet["protected_ranges"]),
-                "merges": copy.deepcopy(sheet["merges"])}
+                "merges": copy.deepcopy(sheet["merges"]),
+                "widths": {c: w for c, w in enumerate(sheet.get("column_widths") or [])
+                           if w is not None and w != DEFAULT_WIDTH}}
         return client
+
+    def column_width(self, name: str, column: int) -> int:
+        return self.meta[name]["widths"].get(column, DEFAULT_WIDTH)
 
     @classmethod
     def from_client(cls, client) -> "MemorySheets":
@@ -158,9 +166,10 @@ class MemorySheets:
                 "conditionalFormats": copy.deepcopy(m["rules"]),
                 "protectedRanges": copy.deepcopy(m["protected"]),
                 "merges": copy.deepcopy(m["merges"]),
-                "data": [{"columnMetadata": [({"hiddenByUser": True, "pixelSize": 100}
-                                              if c in m["hidden_columns"] else {"pixelSize": 100})
-                                             for c in range(self.column_counts[name])],
+                "data": [{"columnMetadata": [
+                    ({"hiddenByUser": True} if c in m["hidden_columns"] else {})
+                    | {"pixelSize": m["widths"].get(c, DEFAULT_WIDTH)}
+                    for c in range(self.column_counts[name])],
                           "rowMetadata": [({"hiddenByUser": True} if r in m["hidden_rows"] else {})
                                           for r in range(max(m["hidden_rows"], default=-1) + 1)],
                           "rowData": row_data}]})
@@ -215,6 +224,10 @@ class MemorySheets:
                 getattr(self, key)[name] += body["length"]
             elif kind == "updateDimensionProperties":
                 rng = body["range"]
+                if "pixelSize" in body["fields"] and rng["dimension"] == "COLUMNS":
+                    widths = self.meta[names[rng["sheetId"]]]["widths"]
+                    for c in range(rng["startIndex"], rng["endIndex"]):
+                        widths[c] = body["properties"]["pixelSize"]
                 if "hiddenByUser" not in body["fields"]:
                     continue
                 hidden = self.meta[names[rng["sheetId"]]][
@@ -265,6 +278,7 @@ class MemorySheets:
             row[:] = [row[old] for old in order]
         m = self.meta[name]
         m["hidden_columns"] = {new_index[c] for c in m["hidden_columns"]}
+        m["widths"] = {new_index[c]: w for c, w in m["widths"].items()}
         m["validation"] = {(r, new_index[c]): rule for (r, c), rule in m["validation"].items()}
         for item in m["rules"] + m["protected"] + m["merges"]:
             ranges = item["ranges"] if "ranges" in item else [item.get("range", item)]
@@ -295,6 +309,8 @@ class MemorySheets:
             self.column_counts[name] += count
             m["hidden_columns"] = {n for n in (_shift(c, start, count) for c in m["hidden_columns"])
                                    if n is not None}
+            m["widths"] = {n: w for n, w in ((_shift(c, start, count), w)
+                                             for c, w in m["widths"].items()) if n is not None}
         moved = {}
         for (r, c), rule in m["validation"].items():
             r2 = _shift(r, start, count) if axis == 0 else r

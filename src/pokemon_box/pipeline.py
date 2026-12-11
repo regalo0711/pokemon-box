@@ -37,11 +37,14 @@ class StoreOutcome:
 
 def run_all(client, *, only: tuple[str, ...] | None = None,
             factory: Callable[[Shop], object] = lambda shop: shop.load_collector(),
-            now: Callable[[], datetime] = lambda: datetime.now(timezone.utc)) -> dict:
+            now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+            raw_dir: Path | None = None, run_info: dict | None = None) -> dict:
+    """``raw_dir``: save collected raw data there before matching/writing."""
     layout = read_layout(client)
     runs: list[ShopRun] = []
     outcomes: dict[str, StoreOutcome] = {}
     context = {}
+    collected: dict[str, dict] = {}
     for shop in SHOPS:
         if only is not None and shop.shop_id not in only:
             continue
@@ -57,6 +60,7 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
             outcomes[shop.label] = StoreOutcome(shop.label, "skipped", f"保留: {shop.hold_reason}")
             continue
         started = now()
+        result = None
         try:
             result = factory(shop).collect_with_report()
             if not isinstance(result, CollectionResult):
@@ -77,11 +81,15 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
         except Exception as exc:  # one store's crash never stops the others
             reason = f"取得失敗: {type(exc).__name__}: {exc}"
             outcomes[shop.label] = StoreOutcome(shop.label, "error", reason)
+            collected[shop.shop_id] = {"state": "error", "detail": reason,
+                                       "result": result if isinstance(result, CollectionResult)
+                                       else None}
             context[shop.label] = (settings, None)
             runs.append(ShopRun(shop.shop_id, [], {"シュリンクあり": reason,
                                                    "シュリンクなし": reason}, started))
             continue
         state = "warning" if warnings or result.failures or item_errors else "success"
+        collected[shop.shop_id] = {"state": state, "detail": "", "result": result}
         outcomes[shop.label] = StoreOutcome(shop.label, state, counts=result.counts,
                                             failures=result.failures, warnings=warnings,
                                             item_errors=item_errors)
@@ -90,11 +98,18 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
             runs.append(ShopRun(shop.shop_id, result.records, result.failures,
                                 result.fetched_at))
 
+    from .raw_export import save_collected, save_matched
+    saved = None
+    if raw_dir is not None and collected:
+        # Saved before 商品マスタ matching, aggregation and any sheet write.
+        saved = save_collected(raw_dir, collected, run_info or {})
     summary = None
     if runs:
         try:
             summary = publish_prices(client, runs)
         except Exception as exc:
+            if saved is not None:
+                save_matched(raw_dir, [], saved, error=f"{type(exc).__name__}: {exc}")
             kind = ("商品照合エラー" if "identity" in str(exc) or "master" in str(exc)
                     else "書き込み停止")
             try:
@@ -103,6 +118,10 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
                 print("Could not record failure in 設定・ログ:", log_error)
             raise
 
+    if saved is not None and summary is not None:
+        save_matched(raw_dir, summary.get("resolution", []), saved, summary)
+    if summary is not None:
+        summary = {k: v for k, v in summary.items() if k != "resolution"}
     for label, reason in (summary or {}).get("store_errors", {}).items():
         outcome = outcomes[label]
         outcome.state, outcome.detail = "error", reason
@@ -133,15 +152,29 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
         for category, reason in outcome.failures.items():
             append_run_log(client, "取得異常", "error", outcome.counts.get(category, 0),
                            f"{label}/pokemon/box/{category}: {reason}", shop=label)
+        notes = {(r.raw_name, r.raw_condition): r.note
+                 for r in (collected.get(_shop_id(label), {}).get("result") or _EMPTY).raw}
         for record in outcome.item_errors[:20]:
+            note = notes.get((record.raw_name, record.raw_condition)) or "価格を採用できない"
             append_run_log(client, "商品取得異常", "error", 1,
-                           f"{record.raw_name}/{record.raw_condition}: 価格形式不正", shop=label)
+                           f"{record.raw_name}/{record.raw_condition}: {note}", shop=label)
     return {"publish": summary,
             "stores": {label: {"state": o.state, "detail": o.detail, "counts": o.counts,
                                "failures": o.failures,
                                "warnings": [w.detail for w in o.warnings],
                                "item_errors": len(o.item_errors)}
                        for label, o in outcomes.items()}}
+
+
+class _Empty:
+    raw: list = []
+
+
+_EMPTY = _Empty()
+
+
+def _shop_id(label: str) -> str:
+    return next(s.shop_id for s in SHOPS if s.label == label)
 
 
 MODES = ("dry-run", "publish", "migrate-dry-run", "backup", "migrate", "restore-dry-run",
@@ -212,6 +245,8 @@ def main() -> int:
     parser.add_argument("--enable", default="masai,lounge",
                         help="dry-run: stores switched ON in the in-memory copy only")
     parser.add_argument("--report", type=Path, default=Path("dry-run-report/report.json"))
+    parser.add_argument("--raw-dir", type=Path, default=Path("collected-data"),
+                        help="dry-run/publish: save collected raw data here before matching")
     args = parser.parse_args()
     from .backup import BackupError, load_backup
     from .memory_sheets import MemorySheets
@@ -253,12 +288,17 @@ def main() -> int:
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
     if args.mode == "publish":
-        print(json.dumps(run_all(live, only=only), ensure_ascii=False, indent=2, default=str))
+        from .backup import run_source
+        info = {**run_source(), "mode": "publish"}
+        print(json.dumps(run_all(live, only=only, raw_dir=args.raw_dir, run_info=info),
+                         ensure_ascii=False, indent=2, default=str))
         return 0
     if args.mode == "dry-run":
         from .dry_run import rehearse
         enable = tuple(x for x in args.enable.split(",") if x)
-        report = rehearse(live, enable=enable)  # reads the live sheet once, writes nothing
+        from .backup import run_source
+        report = rehearse(live, enable=enable, raw_dir=args.raw_dir,
+                          run_info={**run_source(), "mode": "dry-run"})  # writes nothing live
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps(report, ensure_ascii=False, indent=2, default=str),
                                encoding="utf-8")

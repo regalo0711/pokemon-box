@@ -22,9 +22,10 @@ from datetime import datetime
 from html.parser import HTMLParser
 from typing import Callable
 
-from collectors.common import (CollectionError, CollectionResult, PoliteFetcher,
-                               ScopeIntegrityError, parse_price,
-                               run_cli, utc_now)
+from collectors.common import (CARTON, OTHER, PACK, SPECIAL_SET, TARGET_BOX,
+                               CollectionError, CollectionResult, PoliteFetcher,
+                               RawListing, ScopeIntegrityError, parse_price,
+                               raw_from_record, run_cli, utc_now)
 from pokemon_box.models import FetchStatus, PriceRecord, make_record
 from pokemon_box.normalize import normalize_name
 from pokemon_box.safety import validate_batch
@@ -223,6 +224,20 @@ def _box_name(raw_name: str) -> str | None:
     return normalize_name(name)
 
 
+def _classify_other(raw_name: str, category: str) -> tuple[str, str]:
+    """Category and reason for a card that is not a single Pokemon BOX."""
+    if category.strip() != CATEGORY_LABEL:
+        return OTHER, f"ポケモンカード以外のカテゴリ（{category.strip()}）"
+    folded = unicodedata.normalize("NFKC", raw_name).casefold()
+    if "カートン" in folded or "ケース" in folded:
+        return CARTON, "カートン・ケース（BOX単位ではない）"
+    if "パック" in folded or "pack" in folded:
+        return PACK, "パック（BOX単位ではない）"
+    if "セット" in folded or "デッキ" in folded:
+        return SPECIAL_SET, "セット・デッキ（BOX比較の対象外）"
+    return OTHER, "BOX名の形式（『名称』(型番)）に一致しない・サプライ等"
+
+
 def _status(raw_price: object, suspended: bool) -> tuple[int | None, FetchStatus]:
     if suspended:
         return None, FetchStatus.SUSPENDED
@@ -267,8 +282,9 @@ class MasaiCollector:
             pairs = self._cards(html)
         except (CollectionError, UnicodeDecodeError) as exc:
             return CollectionResult([], {scope: 0 for scope in SCOPES}, fetched_at,
-                                    {scope: str(exc) for scope in SCOPES})
+                                    {scope: str(exc) for scope in SCOPES}, [])
         seen: dict[str, set[str]] = {scope: set() for scope in SCOPES}
+        raw: list[RawListing] = []
 
         def break_scope(scope: str, message: str) -> None:
             # Identity corruption: nothing in this scope can be trusted.
@@ -277,12 +293,15 @@ class MasaiCollector:
 
         for card, item in pairs:
             raw_name = card["name"].strip()
-            if card["category"].strip() != CATEGORY_LABEL:
-                continue
-            product_name = _box_name(raw_name)
-            if product_name is None:
-                continue  # sets, cartons, packs, supplies
             slug = item["slug"]
+            source = f"{LIST_URL}#{slug}"
+            product_name = (_box_name(raw_name) if card["category"].strip() == CATEGORY_LABEL
+                            else None)
+            if product_name is None:  # sets, cartons, packs, supplies, other games
+                category, note = _classify_other(raw_name, card["category"])
+                raw.append(RawListing("masai", raw_name, card["price"].strip(), "",
+                                      source, fetched_at, category, note=note))
+                continue
             suspended = any(term in text for text in [raw_name, *card["badges"]]
                             for term in SUSPENDED_TERMS)
             try:
@@ -293,6 +312,12 @@ class MasaiCollector:
                     break_scope(scope, str(exc))
                 continue
             labels = [label for _, label, _ in variants]
+            for _, label, price in variants:
+                if label not in CONDITION_LABELS:
+                    raw.append(RawListing("masai", raw_name, price, label, source, fetched_at,
+                                          TARGET_BOX,
+                                          product_name=product_name,
+                                          note="対象外の状態ラベル（シュリンク付き／無し以外）"))
             for store_label, scope in CONDITION_LABELS.items():
                 if scope in failures or store_label not in labels:
                     continue
@@ -302,11 +327,15 @@ class MasaiCollector:
                 seen[scope].add(product_name)
                 raw_price = next(p for _, label, p in variants if label == store_label)
                 price, status = _status(raw_price, suspended)
-                scope_records[scope].append(make_record(
+                record = make_record(
                     shop_id="masai", raw_name=raw_name, product_name=product_name,
                     game_type="pokemon", product_type="box", raw_condition=scope,
                     price=price, fetched_at=fetched_at, source_url=LIST_URL,
-                    status=status))
+                    status=status)
+                scope_records[scope].append(record)
+                raw.append(raw_from_record(record, raw_price,
+                                           note=f"店舗表記: {store_label}" if status ==
+                                           FetchStatus.SUCCESS else ""))
         records = [record for scope in SCOPES for record in scope_records[scope]]
         counts = {scope: len(scope_records[scope]) for scope in SCOPES}
         for scope in SCOPES:
@@ -314,7 +343,7 @@ class MasaiCollector:
                 failures[scope] = f"no products found for {scope}"
         if records:
             validate_batch(records)
-        return CollectionResult(records, counts, fetched_at, failures)
+        return CollectionResult(records, counts, fetched_at, failures, raw)
 
     def collect(self) -> list[PriceRecord]:
         result = self.collect_with_report()

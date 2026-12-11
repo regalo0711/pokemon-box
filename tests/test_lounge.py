@@ -8,7 +8,7 @@ from urllib.parse import parse_qs, urlparse
 from collectors.common import CollectionError, PoliteFetcher
 from collectors.lounge import (GRADE, UNWRAPPED, LoungeCollector, list_url,
                                parse_list_page, split_name)
-from pokemon_box.models import Condition, FetchStatus
+from pokemon_box.models import Condition, PriceGroup, FetchStatus
 
 
 FIXTURES = Path(__file__).parent / "fixtures" / "lounge"
@@ -100,7 +100,11 @@ class ParseRealFixtureTests(unittest.TestCase):
         self.assertEqual((plain.price, bare.price), (8600, 8000))
         self.assertEqual(bare.condition, Condition.UNSEALED)
         self.assertNotEqual(plain.condition, Condition.SEALED)
-        self.assertIsNone(plain.price_group)
+        # Approved Lounge rule: plain 未開封 BOX → first group; the raw label
+        # is kept as 「未開封」 and is never relabelled シュリンクあり.
+        self.assertEqual(plain.price_group, PriceGroup.FIRST)
+        self.assertEqual(plain.raw_condition, "未開封")
+        self.assertEqual(bare.price_group, PriceGroup.SECOND)
         self.assertEqual(bare.raw_name, "バイオレットex ※シュリンクなし")
         self.assertEqual(by_key[("ムニキスゼロ", UNWRAPPED)].price, 6100)
         self.assertEqual(result.counts, {GRADE: 66, UNWRAPPED: 34})
@@ -130,7 +134,15 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(result.failures, {})
         self.assertEqual(opener.urls, [list_url(1), list_url(2)])
         self.assertEqual(result.counts, {GRADE: 102, UNWRAPPED: 1})
-        self.assertEqual(c.excluded, {"pack_or_carton": 2, "not_pokemon_box": 1})
+        self.assertEqual(c.excluded, {"パック": 1, "カートン": 1, "その他": 1})
+        # Every listing is kept in the raw data, excluded ones with a reason.
+        self.assertEqual(len(result.raw), 106)
+        by_name = {r.raw_name: r for r in result.raw}
+        self.assertEqual(by_name["ブラックボルト（未開封パック）"].category, "パック")
+        self.assertEqual(by_name["ブラックボルト 1カートン"].category, "カートン")
+        self.assertEqual(by_name["遊戯王BOX"].category, "その他")
+        self.assertEqual(by_name["【拡張パックデラックス】 ブラックボルト"].raw_price, "22100")
+        self.assertEqual(by_name["ブラックボルト ※シュリンクなし"].price_group, "second")
         names = {(r.product_name, r.raw_condition) for r in result.records}
         self.assertIn(("ブラックボルト", GRADE), names)
         self.assertIn(("【拡張パックデラックス】 ブラックボルト", GRADE), names)

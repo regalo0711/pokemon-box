@@ -14,7 +14,8 @@ from statistics import median
 import math
 import re
 
-from .models import FetchStatus, PriceGroup, PriceRecord, output_group
+from .models import (FetchStatus, PriceGroup, PriceRecord, comparison_condition,
+                     output_group)
 from .normalize import match_key, normalize_condition, normalize_name
 from .safety import validate_batch
 from .sheet_schema import (COMPARISON_COLUMNS, COMPARISON_SHEET, LOG_SHEET,
@@ -60,6 +61,9 @@ class PublishReport:
     ambiguous: dict[str, list[str]] = field(default_factory=dict)
     excluded: dict[str, list[str]] = field(default_factory=dict)
     store_errors: dict[str, str] = field(default_factory=dict)
+    # One entry per collected record: how it was matched and whether its
+    # price is compared.  Saved as 照合後データ; not printed in the run log.
+    resolution: list[dict] = field(default_factory=list)
 
     def as_dict(self) -> dict:
         return dict(self.__dict__)
@@ -87,13 +91,14 @@ def compare_store_columns(row: list[object], headings: list[str],
                 continue
             raw_condition = cell("raw_condition")
             condition = normalize_condition(raw_condition)
-            if output_group(game, kind, condition, raw_condition) != group:
+            if output_group(game, kind, condition, raw_condition, shop.shop_id) != group:
                 continue
             price = cell("price")
             if type(price) is not int or price <= 0:
                 raise ValueError(f"invalid published price: {shop.label}")
             prices.append(price)
-            conditions.add(condition)
+            conditions.add(comparison_condition(shop.shop_id, game, kind, condition,
+                                                raw_condition))
         high, med = _summary(prices) if len(conditions) <= 1 else ("", "")
         result[f"{prefix}_highest"] = high
         result[f"{prefix}_median"] = med
@@ -202,6 +207,7 @@ class _Resolution:
     resolved: list[PriceRecord]
     unmatched: list[PriceRecord]
     ambiguous: list[PriceRecord]
+    methods: list[str] = field(default_factory=list)  # parallel to ``resolved``
 
 
 def _resolve_records(records: list[PriceRecord], master_by_id: dict,
@@ -223,9 +229,9 @@ def _resolve_records(records: list[PriceRecord], master_by_id: dict,
             master = master_by_id[direct]
             if (master[indexes["game_type"]], master[indexes["product_type"]]) != key[:2]:
                 raise ValueError(f"master product type mismatch: {direct}")
-            pid = direct
+            pid, method = direct, "完全一致（正規化名）"
         elif len(candidates) == 1:
-            pid = next(iter(candidates))
+            pid, method = next(iter(candidates)), "完全一致（商品名・別名）"
         elif len(candidates) > 1:
             raise ValueError(f"ambiguous master title: {record.product_name}")
         else:
@@ -236,12 +242,24 @@ def _resolve_records(records: list[PriceRecord], master_by_id: dict,
             if not fuzzy:
                 out.unmatched.append(record)
                 continue
-            pid = next(iter(fuzzy))
+            pid, method = next(iter(fuzzy)), "表記ゆれ一致"
         canonical = master_by_id[pid][indexes["normalized_name"]]
         if not canonical or product_id(*key[:2], canonical) != pid:
             raise ValueError(f"master identity mismatch: {pid}")
         out.resolved.append(replace(record, product_name=canonical))
+        out.methods.append(method)
     return out
+
+
+def _entry(record: PriceRecord, label: str, *, product_id: str = "", match: str,
+           compared: bool = False, reason: str = "") -> dict:
+    return {"shop_id": record.shop_id, "shop": label, "raw_name": record.raw_name,
+            "product_name": record.product_name, "raw_price": record.price,
+            "raw_condition": record.raw_condition, "condition": record.condition.value,
+            "price_group": record.price_group.value if record.price_group else "",
+            "source_url": record.source_url, "fetched_at": record.fetched_at.isoformat(),
+            "status": record.status.value, "product_id": product_id, "match": match,
+            "compared": compared, "reason": reason}
 
 
 def sort_setting(client) -> str:
@@ -345,7 +363,7 @@ def _failure_prefixes(run: ShopRun) -> dict[str, str]:
     result = {}
     for label, reason in run.failures.items():
         condition = normalize_condition(label)
-        group = output_group("pokemon", "box", condition, label)
+        group = output_group("pokemon", "box", condition, label, run.shop_id)
         if group is None:
             # A failed scope with no output column (e.g. a raw 「未開封」 label
             # for Pokemon BOX) cannot change any cell; it is still logged.
@@ -412,17 +430,24 @@ def publish_prices(client, runs: list[ShopRun]) -> dict:
     candidates: dict[str, dict[str, object]] = {}
     new_by_key: dict[str, set[str]] = defaultdict(set)
     for run, _, _ in prepared:
-        label = SHOP_BY_ID[run.shop_id].label
+        shop_def = SHOP_BY_ID[run.shop_id]
+        label = shop_def.label
         in_scope = [r for r in run.records if r.price_group is not None]
         out_of_scope = [r for r in run.records if r.price_group is None]
         if out_of_scope:
             report.excluded[label] = [f"{r.raw_name}/{r.raw_condition}" for r in out_of_scope]
+            report.resolution += [_entry(r, label, match="対象外",
+                                         reason="比較対象外の商品状態") for r in out_of_scope]
         res = _resolve_records(in_scope, master_by_id, master_names, master_keys, master_indexes)
         if res.ambiguous:
             report.ambiguous[label] = sorted({r.raw_name for r in res.ambiguous})
+            report.resolution += [_entry(r, label, match="曖昧",
+                                         reason="複数の商品に当てはまるため除外")
+                                  for r in res.ambiguous]
         if res.unmatched:
             report.unmatched[label] = sorted({r.raw_name for r in res.unmatched})
         report.matched[label] = len(res.resolved)
+        how = {id(r): m for r, m in zip(res.resolved, res.methods)}
         # A title new to the master that another store already introduced in
         # this run (same match key, exactly one candidate) joins that row.
         unmatched = []
@@ -430,6 +455,14 @@ def publish_prices(client, runs: list[ShopRun]) -> dict:
             pids = new_by_key.get(match_key(r.product_name), set())
             if len(pids) == 1:
                 r = replace(r, product_name=candidates[next(iter(pids))]["normalized_name"])
+                how[id(r)] = "他店舗の新規商品と統合"
+            elif not shop_def.adds_new_products:
+                report.resolution.append(_entry(
+                    r, label, match="未照合",
+                    reason="商品マスタに該当なし（この店舗は新規商品を追加しない）"))
+                continue
+            else:
+                how[id(r)] = "新規（商品マスタへ要確認で追加）"
             unmatched.append(r)
         res.unmatched = unmatched
         accepted = res.resolved + res.unmatched
@@ -443,8 +476,17 @@ def publish_prices(client, runs: list[ShopRun]) -> dict:
                 # of this run instead of picking one.
                 report.ambiguous.setdefault(label, []).extend(
                     sorted(f"{r.raw_name}（同一商品に複数掲載）" for r in items))
+                report.resolution += [_entry(r, label, product_id=pid, match="重複",
+                                             reason="同一商品に複数掲載のため除外")
+                                      for r in items]
                 continue
             grouped[pid][run.shop_id][prefix] = items[0]
+            r = items[0]
+            ok = r.status == FetchStatus.SUCCESS
+            report.resolution.append(_entry(
+                r, label, product_id=pid, match=how[id(r)], compared=ok,
+                reason="" if ok else {"unavailable": "明示的な未掲載", "suspended": "買取停止",
+                                      "error": "価格を採用できない"}[r.status.value]))
         new_unmatched = [r for r in res.unmatched
                          if len(slots[(product_id(r.game_type, r.product_type, r.product_name),
                                        GROUP_PREFIX[r.price_group])]) == 1]

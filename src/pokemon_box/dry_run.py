@@ -81,7 +81,8 @@ def _release_order_ok(rows) -> bool:
     return present == sorted(present, reverse=True) and blanks_last
 
 
-def rehearse(live, *, enable=("masai", "lounge"), factory=None) -> dict:
+def rehearse(live, *, enable=("masai", "lounge"), factory=None, raw_dir=None,
+             run_info=None) -> dict:
     document = create_backup(live)              # the only access to the official sheet
     memory = MemorySheets.from_backup(document["backup"])
     report = {"source_title": document["backup"]["title"],
@@ -121,14 +122,16 @@ def rehearse(live, *, enable=("masai", "lounge"), factory=None) -> dict:
     }
 
     kwargs = {"factory": factory} if factory else {}
-    result = run_all(memory, **kwargs)
+    result = run_all(memory, raw_dir=raw_dir, run_info=run_info, **kwargs)
     publish = result["publish"] or {}
     after_ids = _by_id(memory)
     _, master_after = _rows(memory, MASTER_SHEET)
     old_master = {r["商品ID"]: r for r in before_master}
     homura_prices = [COMPARISON_COLUMNS[shop_key("homura", p, "price")] for p, _, _ in GROUP_PREFIXES]
     samples, wrong = _check_summaries(list(after_ids.values()))
-    lounge_first = COMPARISON_COLUMNS[shop_key("lounge", "first", "price")]
+    def lounge(prefix, field):
+        return COMPARISON_COLUMNS[shop_key("lounge", prefix, field)]
+    lounge_rows = list(after_ids.values())
     report["publish"] = {
         "stores": result["stores"],
         "matched": publish.get("matched"),
@@ -143,8 +146,15 @@ def rehearse(live, *, enable=("masai", "lounge"), factory=None) -> dict:
         "homura_price_updates": _diff(before_ids, after_ids, homura_prices),
         "summary_samples": samples,
         "summary_mismatches": wrong,
-        "lounge_first_prices_published": sum(1 for r in after_ids.values()
-                                             if r.get(lounge_first) not in ("", None)),
+        # Approved rule: plain 「未開封」 → first group, 「シュリンクなし」 → second.
+        "lounge_first_prices_published": sum(1 for r in lounge_rows
+                                             if r.get(lounge("first", "price")) not in ("", None)),
+        "lounge_first_raw_conditions": sorted({str(r.get(lounge("first", "raw_condition")))
+                                               for r in lounge_rows
+                                               if r.get(lounge("first", "status")) == "success"}),
+        "lounge_second_raw_conditions": sorted({str(r.get(lounge("second", "raw_condition")))
+                                                for r in lounge_rows
+                                                if r.get(lounge("second", "status")) == "success"}),
         "release_order_ok": _release_order_ok(_rows(memory, COMPARISON_SHEET)[1]),
         "sort_setting": sort_setting_value(memory),
         "store_rows": store_rows(),

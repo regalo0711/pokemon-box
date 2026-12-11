@@ -15,6 +15,11 @@ class Shop:
     label: str
     collector: str | None = None
     hold_reason: str = ""
+    # False: listings that match no product in 商品マスタ are reported as
+    # 未照合 and never added as new 要確認 products.  ラウンジ lists ~170
+    # vintage BOXes that are not in this comparison; they must not flood the
+    # master.  A product another store adds in the same run is still joined.
+    adds_new_products: bool = True
 
     def load_collector(self, **kwargs):
         if not self.collector:
@@ -34,7 +39,8 @@ SHOPS: tuple[Shop, ...] = (
     Shop("daruma_nagano", "だるま長野", None,
          "公開Web価格表なし（X投稿画像のみ）"),
     Shop("masai", "マサイ", "collectors.masai:MasaiCollector"),
-    Shop("lounge", "ラウンジ", "collectors.lounge:LoungeCollector"),
+    Shop("lounge", "ラウンジ", "collectors.lounge:LoungeCollector",
+         adds_new_products=False),
 )
 SHOP_IDS = tuple(shop.shop_id for shop in SHOPS)
 SHOP_BY_ID = {shop.shop_id: shop for shop in SHOPS}

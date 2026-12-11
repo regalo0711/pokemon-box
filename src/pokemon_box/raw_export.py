@@ -1,0 +1,160 @@
+"""Save what every store published, before and after matching.
+
+Two stages, kept apart:
+
+* ``save_collected`` runs right after collection, before 商品マスタ matching,
+  aggregation or any sheet write.  It stores every listing exactly as the
+  store published it (name and price unchanged), its classification and the
+  collector's judgement, plus scope failures and crashes.  Whatever was
+  collected is saved even when a store or the later publish fails.
+* ``save_matched`` runs after matching and stores, per record, the product
+  ID, how it was matched, whether its price is compared and why not.
+
+CSV files are UTF-8 with BOM so Excel and Google Sheets open them directly.
+No credentials, tokens or spreadsheet IDs are written.
+"""
+import csv
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+
+from collectors.common import TARGET_BOX, RawListing
+
+from .shops import SHOP_BY_ID
+
+GROUP_LABELS = {"first": "第1（有・未開封）", "second": "第2（無・カット）", "": "対象外"}
+CONDITION_LABELS = {"sealed": "シュリンクあり", "unsealed": "シュリンクなし",
+                    "unopened": "未開封", "tape_cut": "テープカット", "opened": "開封済み",
+                    "unknown": "不明", "": ""}
+STATUS_LABELS = {"success": "取得成功", "unavailable": "未掲載（価格なし）",
+                 "suspended": "買取停止", "error": "価格採用不可", "": "比較対象外のため判定なし"}
+
+RAW_COLUMNS = (("shop_id", "店舗ID"), ("shop", "店舗名"), ("raw_name", "元の商品名"),
+               ("product_name", "正規化後の商品名"), ("raw_price", "掲載原価格"),
+               ("raw_condition", "元の商品状態"), ("condition", "判定後の商品状態"),
+               ("category", "商品種別"), ("price_group", "価格区分"),
+               ("source_url", "取得元URL"), ("fetched_at", "取得日時"),
+               ("status", "取得状態"), ("note", "除外・異常理由"))
+MATCH_COLUMNS = (("shop_id", "店舗ID"), ("shop", "店舗名"), ("raw_name", "元の商品名"),
+                 ("product_name", "正規化後の商品名"), ("raw_price", "採用価格"),
+                 ("raw_condition", "元の商品状態"), ("condition", "判定後の商品状態"),
+                 ("price_group", "価格区分"), ("source_url", "取得元URL"),
+                 ("fetched_at", "取得日時"), ("status", "取得状態"),
+                 ("product_id", "商品ID"), ("match", "照合結果"),
+                 ("compared", "比較対象"), ("reason", "除外理由"))
+ERROR_COLUMNS = (("shop_id", "店舗ID"), ("shop", "店舗名"), ("kind", "種別"),
+                 ("raw_name", "元の商品名"), ("raw_price", "掲載原価格"),
+                 ("raw_condition", "元の商品状態"), ("source_url", "取得元URL"),
+                 ("detail", "内容"))
+UNMATCHED = ("未照合", "新規（商品マスタへ要確認で追加）", "他店舗の新規商品と統合", "曖昧", "重複")
+
+
+def _write_csv(path: Path, columns, rows: list[dict]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8-sig", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow([title for _, title in columns])
+        for row in rows:
+            writer.writerow(["" if row.get(key) is None else row.get(key) for key, _ in columns])
+    return path
+
+
+def _listing_row(listing: RawListing) -> dict:
+    return {"shop_id": listing.shop_id, "shop": SHOP_BY_ID[listing.shop_id].label,
+            "raw_name": listing.raw_name, "product_name": listing.product_name,
+            "raw_price": listing.raw_price, "raw_condition": listing.raw_condition,
+            "condition": CONDITION_LABELS.get(listing.condition, listing.condition),
+            "category": listing.category,
+            "price_group": GROUP_LABELS.get(listing.price_group, listing.price_group),
+            "source_url": listing.source_url, "fetched_at": listing.fetched_at.isoformat(),
+            "status": STATUS_LABELS.get(listing.status, listing.status), "note": listing.note}
+
+
+def _json_listing(listing: RawListing) -> dict:
+    return {"shop_id": listing.shop_id, "raw_name": listing.raw_name,
+            "product_name": listing.product_name, "raw_price": listing.raw_price,
+            "raw_condition": listing.raw_condition, "condition": listing.condition,
+            "category": listing.category, "price_group": listing.price_group,
+            "source_url": listing.source_url, "fetched_at": listing.fetched_at.isoformat(),
+            "status": listing.status, "note": listing.note}
+
+
+def save_collected(out_dir: Path, stores: dict[str, dict], run: dict) -> dict:
+    """``stores[shop_id]`` = {"state", "detail", "result" (CollectionResult|None)}."""
+    raw_dir = out_dir / "raw"
+    payload, excluded, errors, summary = {}, [], [], {}
+    for shop_id, info in stores.items():
+        label = SHOP_BY_ID[shop_id].label
+        result = info.get("result")
+        listings = list(result.raw) if result is not None else []
+        rows = [_listing_row(item) for item in listings]
+        if result is not None:
+            _write_csv(raw_dir / f"{shop_id}.csv", RAW_COLUMNS, rows)
+        excluded += [row for item, row in zip(listings, rows)
+                     if item.category != TARGET_BOX or not item.price_group]
+        errors += [{"shop_id": shop_id, "shop": label, "kind": "商品取得異常",
+                    "raw_name": item.raw_name, "raw_price": item.raw_price,
+                    "raw_condition": item.raw_condition, "source_url": item.source_url,
+                    "detail": item.note} for item in listings if item.status == "error"]
+        for scope, reason in (result.failures.items() if result is not None else []):
+            errors.append({"shop_id": shop_id, "shop": label, "kind": "取得範囲の失敗",
+                           "raw_condition": scope, "detail": reason})
+        if info["state"] == "error" and result is None:
+            errors.append({"shop_id": shop_id, "shop": label, "kind": "店舗の取得失敗",
+                           "detail": info.get("detail", "")})
+        categories: dict[str, int] = {}
+        for item in listings:
+            categories[item.category] = categories.get(item.category, 0) + 1
+        summary[shop_id] = {
+            "shop": label, "state": info["state"], "detail": info.get("detail", ""),
+            "listings": len(listings), "categories": categories,
+            "records": len(result.records) if result is not None else 0,
+            "counts": dict(result.counts) if result is not None else {},
+            "failures": dict(result.failures) if result is not None else {},
+            "item_errors": sum(item.status == "error" for item in listings),
+            "fetched_at": result.fetched_at.isoformat() if result is not None else ""}
+        payload[shop_id] = {"shop": label, **summary[shop_id],
+                            "listings": [_json_listing(item) for item in listings]}
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    (raw_dir / "collected.json").write_text(
+        json.dumps({"run": run, "stage": "取得時点の原データ（照合前）", "stores": payload},
+                   ensure_ascii=False, indent=1), encoding="utf-8")
+    _write_csv(out_dir / "excluded.csv", RAW_COLUMNS, excluded)
+    _write_csv(out_dir / "errors.csv", ERROR_COLUMNS, errors)
+    document = {"run": run, "saved_at": datetime.now(timezone.utc).isoformat(),
+                "stores": summary, "excluded": len(excluded), "errors": len(errors),
+                "matching": "未実施（照合前に保存）"}
+    _write_summary(out_dir, document)
+    return document
+
+
+def save_matched(out_dir: Path, resolution: list[dict], document: dict,
+                 publish: dict | None = None, error: str = "") -> None:
+    rows = []
+    for entry in resolution:
+        row = dict(entry)
+        row["condition"] = CONDITION_LABELS.get(row["condition"], row["condition"])
+        row["price_group"] = GROUP_LABELS.get(row["price_group"], row["price_group"])
+        row["status"] = STATUS_LABELS.get(row["status"], row["status"])
+        row["compared"] = "比較対象" if entry["compared"] else "対象外"
+        rows.append(row)
+    _write_csv(out_dir / "matched" / "matched.csv", MATCH_COLUMNS, rows)
+    _write_csv(out_dir / "matched" / "unmatched.csv", MATCH_COLUMNS,
+               [r for r, e in zip(rows, resolution) if e["match"] in UNMATCHED])
+    document = dict(document)
+    counts: dict[str, dict[str, int]] = {}
+    for entry in resolution:
+        shop = counts.setdefault(entry["shop"], {})
+        shop[entry["match"]] = shop.get(entry["match"], 0) + 1
+    document["matching"] = {"by_store": counts,
+                            "compared": sum(e["compared"] for e in resolution),
+                            "publish": {k: v for k, v in (publish or {}).items()
+                                        if k != "resolution"},
+                            "error": error}
+    _write_summary(out_dir, document)
+
+
+def _write_summary(out_dir: Path, document: dict) -> None:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "summary.json").write_text(
+        json.dumps(document, ensure_ascii=False, indent=1, default=str), encoding="utf-8")

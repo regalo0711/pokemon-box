@@ -99,13 +99,30 @@ class CrossStorePublishTests(unittest.TestCase):
 
     def test_unmatched_title_becomes_review_candidate_without_touching_master(self):
         before = [r[:] for r in self.client.grids["商品マスタ"]]
-        report = publish_prices(self.client, [ShopRun("lounge", [
-            rec("lounge", "未登録の新弾", "シュリンクなし", 5000)])])
+        report = publish_prices(self.client, [ShopRun("masai", [
+            rec("masai", "未登録の新弾", "シュリンクなし", 5000)])])
         master = self.client.grids["商品マスタ"]
         self.assertEqual(master[:3], before)
         self.assertEqual(master[3][4], "要確認")
-        self.assertIn("ラウンジ", master[3][5])
-        self.assertEqual(report["unmatched"], {"ラウンジ": ["未登録の新弾"]})
+        self.assertIn("マサイ", master[3][5])
+        self.assertEqual(report["unmatched"], {"マサイ": ["未登録の新弾"]})
+        entry = next(e for e in report["resolution"] if e["raw_name"] == "未登録の新弾")
+        self.assertEqual(entry["match"], "新規（商品マスタへ要確認で追加）")
+
+    def test_lounge_unmatched_titles_are_reported_but_never_added(self):
+        before = [r[:] for r in self.client.grids["商品マスタ"]]
+        report = publish_prices(self.client, [ShopRun("lounge", [
+            rec("lounge", "蒼空の激突", "未開封", 9_000_000),
+            rec("lounge", "ブラックボルト", "未開封", 19500)])])
+        self.assertEqual(self.client.grids["商品マスタ"], before)
+        self.assertFalse(any("蒼空の激突" in map(str, row)
+                             for row in self.client.grids["BOX価格比較"]))
+        self.assertEqual(report["unmatched"], {"ラウンジ": ["蒼空の激突"]})
+        entries = {e["raw_name"]: e for e in report["resolution"]}
+        self.assertEqual(entries["蒼空の激突"]["match"], "未照合")
+        self.assertFalse(entries["蒼空の激突"]["compared"])
+        self.assertTrue(entries["ブラックボルト"]["compared"])
+        self.assertEqual(cells(self.client, "ブラックボルト")["lounge_first_price"], 19500)
 
     def test_fuzzy_title_matching_two_products_is_left_out(self):
         client = workbook(master_row("A版", "a版", "共通"), master_row("B版", "b版", "共通 BOX"))
@@ -126,13 +143,29 @@ class CrossStorePublishTests(unittest.TestCase):
         self.assertEqual(cells(self.client, "ブラックボルト")["masai_first_price"], "")
 
     def test_unknown_condition_is_kept_out_of_comparison(self):
-        report = publish_prices(self.client, [ShopRun("lounge", [
-            rec("lounge", "ブラックボルト", "未開封", 99999),
-            rec("lounge", "ブラックボルト", "シュリンクなし", 16000)])])
+        # The Lounge-only rule does not apply to any other store: a plain
+        # 「未開封」 from マサイ stays out of the comparison.
+        report = publish_prices(self.client, [ShopRun("masai", [
+            rec("masai", "ブラックボルト", "未開封", 99999),
+            rec("masai", "ブラックボルト", "シュリンクなし", 16000)])])
         row = cells(self.client, "ブラックボルト")
         self.assertEqual(row["first_highest"], "")
         self.assertEqual(row["second_highest"], 16000)
-        self.assertEqual(report["excluded"], {"ラウンジ": ["ブラックボルト/未開封"]})
+        self.assertEqual(report["excluded"], {"マサイ": ["ブラックボルト/未開封"]})
+
+    def test_lounge_plain_unopened_is_compared_in_the_first_group(self):
+        publish_prices(self.client, [ShopRun("homura", [
+            rec("homura", "ブラックボルト", "シュリンクあり", 19000),
+            rec("homura", "ブラックボルト", "シュリンクなし", 17000)])])
+        report = publish_prices(self.client, [ShopRun("lounge", [
+            rec("lounge", "ブラックボルト", "未開封", 19500),
+            rec("lounge", "ブラックボルト", "シュリンクなし", 16300)])])
+        row = cells(self.client, "ブラックボルト")
+        self.assertEqual(report["excluded"], {})
+        self.assertEqual((row["lounge_first_price"], row["lounge_second_price"]), (19500, 16300))
+        self.assertEqual(row["lounge_first_raw_condition"], "未開封")  # kept as published
+        self.assertEqual((row["first_highest"], row["first_median"]), (19500, 19250))
+        self.assertEqual((row["second_highest"], row["second_median"]), (17000, 16650))
 
     def test_store_not_run_keeps_its_cells_and_failed_scope_keeps_price(self):
         publish_prices(self.client, [

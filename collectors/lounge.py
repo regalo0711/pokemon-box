@@ -11,7 +11,12 @@ end in 「※シュリンクなし」 (e.g. 「バイオレットex ※シュリ
 with its own price.  Only the explicit 「※シュリンクなし」 suffix is mapped
 to the "シュリンクなし" condition.  No page states that a plain listing means
 shrink-wrapped, so plain listings keep the site's raw grade label 「未開封」
-and are not treated as シュリンクあり.
+and are never relabelled シュリンクあり.
+
+Comparison rule (operator decision, 2026-12-11): a plain 「未開封」 listing of
+a single BOX is compared in the first price group (有・未開封); see
+``pokemon_box.models.SHOP_CONDITION_RULES``.  Special sets, cartons and packs
+are classified and kept in the raw data but never compared.
 """
 
 import json
@@ -22,9 +27,10 @@ from datetime import datetime
 from typing import Callable
 from urllib.parse import urlencode
 
-from collectors.common import (CollectionError, CollectionResult, PoliteFetcher,
-                               ScopeIntegrityError, parse_price,
-                               run_cli, utc_now)
+from collectors.common import (CARTON, OTHER, PACK, SPECIAL_SET, TARGET_BOX,
+                               CollectionError, CollectionResult, PoliteFetcher,
+                               RawListing, ScopeIntegrityError, parse_price,
+                               raw_from_record, run_cli, utc_now)
 from pokemon_box.models import FetchStatus, PriceRecord, make_record
 from pokemon_box.normalize import normalize_name
 from pokemon_box.safety import validate_batch
@@ -45,8 +51,27 @@ _TOTAL = re.compile(r'\["全",(\d+),"件"\]')
 _PRODUCT = re.compile(r'"product":\{"productFormat"')
 _PUBLIC_ID = re.compile(r"[A-Za-z0-9]{10,40}")
 _UNWRAPPED_SUFFIX = re.compile(r"\s*※\s*シュリンク(?:なし|無し)\s*$")
-# Cartons, cases, sets and packs are not a single BOX (same rule as Masai).
-_EXCLUDED_NAME = re.compile(r"カートン|ケース|セット|未開封パック|[(（]\s*\d*\s*パック\s*[)）]")
+# Listings that are not a single regular BOX.  Checked in this order.
+_PACK_NAME = re.compile(r"未開封パック|[(（]\s*\d*\s*パック\s*[)）]")
+_SET_NAME = re.compile(r"セット|デッキ|スペシャル\s*BOX|GOLDEN\s*BOX|FUTURISTIC\s*BOX|"
+                       r"コレクターボックス|切手", re.I)
+_CARTON_NAME = re.compile(r"カートン|ケース")
+
+
+def classify(raw_name: str) -> str:
+    value = unicodedata.normalize("NFKC", raw_name)
+    if _PACK_NAME.search(value):
+        return PACK
+    if _SET_NAME.search(value):
+        return SPECIAL_SET
+    if _CARTON_NAME.search(value):
+        return CARTON
+    return TARGET_BOX
+
+
+EXCLUDED_NOTES = {PACK: "パック（BOX単位ではない）", SPECIAL_SET: "スペシャルセット・デッキ等（BOX比較の対象外）",
+                  CARTON: "カートン・ケース（BOX単位ではない）",
+                  OTHER: "ポケモンカードのBOX以外"}
 
 
 def list_url(page: int) -> str:
@@ -108,6 +133,14 @@ def split_name(raw_name: str) -> tuple[str, str]:
     return normalize_name(value), GRADE
 
 
+def _raw_price(grades: object) -> object:
+    if not isinstance(grades, list):
+        return grades
+    matching = [g.get("buyPrice") for g in grades if isinstance(g, dict) and g.get("grade") == GRADE]
+    return matching[0] if len(matching) == 1 else (json.dumps(grades, ensure_ascii=False)
+                                                   if grades else "")
+
+
 def _price(grades: list) -> tuple[int | None, FetchStatus]:
     if not grades:
         return None, FetchStatus.UNAVAILABLE  # the site renders "-"
@@ -133,6 +166,7 @@ class LoungeCollector:
         self.fetcher = fetcher or PoliteFetcher(accept="text/html")
         self.now = now
         self.excluded: dict[str, int] = {}
+        self.raw: list[RawListing] = []
 
     def _exclude(self, reason: str) -> None:
         self.excluded[reason] = self.excluded.get(reason, 0) + 1
@@ -141,6 +175,7 @@ class LoungeCollector:
         fetched_at = self.now()
         records: list[PriceRecord] = []
         self.excluded = {}
+        self.raw = []
         failures: dict[str, str] = {}
         seen_ids: set[str] = set()
         seen_keys: set[tuple[str, str]] = set()
@@ -179,7 +214,7 @@ class LoungeCollector:
         counts = {label: sum(r.raw_condition == label for r in records) for label in LABELS}
         if records:
             validate_batch(records)
-        return CollectionResult(records, counts, fetched_at, failures)
+        return CollectionResult(records, counts, fetched_at, failures, list(self.raw))
 
     def _record(self, product: object, fetched_at: datetime,
                 seen_ids: set[str], seen_keys: set[tuple[str, str]]) -> PriceRecord | None:
@@ -194,11 +229,14 @@ class LoungeCollector:
         if public_id in seen_ids:
             raise ScopeIntegrityError(f"duplicate product id {public_id}")
         seen_ids.add(public_id)
-        if product.get("brand") != "POKEMON" or product.get("productFormat") != "BOX":
-            self._exclude("not_pokemon_box")
-            return None
-        if _EXCLUDED_NAME.search(unicodedata.normalize("NFKC", raw_name)):
-            self._exclude("pack_or_carton")
+        source_url = f"{BASE_URL}/product/{public_id}"
+        raw_price = _raw_price(grades)
+        category = (classify(raw_name) if product.get("brand") == "POKEMON"
+                    and product.get("productFormat") == "BOX" else OTHER)
+        if category != TARGET_BOX:
+            self._exclude(category)
+            self.raw.append(RawListing(SHOP_ID, raw_name, raw_price, GRADE, source_url,
+                                       fetched_at, category, note=EXCLUDED_NOTES[category]))
             return None
         product_name, raw_condition = split_name(raw_name)
         key = (product_name, raw_condition)
@@ -206,11 +244,12 @@ class LoungeCollector:
             raise ScopeIntegrityError(f"duplicate product {product_name!r} ({raw_condition})")
         seen_keys.add(key)
         price, status = _price(grades)
-        return make_record(
+        record = make_record(
             shop_id=SHOP_ID, raw_name=raw_name, product_name=product_name,
             game_type="pokemon", product_type="box", raw_condition=raw_condition,
-            price=price, fetched_at=fetched_at,
-            source_url=f"{BASE_URL}/product/{public_id}", status=status)
+            price=price, fetched_at=fetched_at, source_url=source_url, status=status)
+        self.raw.append(raw_from_record(record, raw_price))
+        return record
 
     def collect(self) -> list[PriceRecord]:
         result = self.collect_with_report()

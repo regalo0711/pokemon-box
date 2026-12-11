@@ -225,3 +225,6 @@ __marimo__/
 # Local Pokemon BOX configuration
 config/settings.json
 work/
+
+# Collected raw data (saved as GitHub Actions artifacts, never committed)
+collected-data/

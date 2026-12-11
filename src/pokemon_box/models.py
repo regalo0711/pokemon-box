@@ -47,8 +47,39 @@ OUTPUT_CONDITIONS: dict[tuple[str, str], dict[Condition, PriceGroup]] = {
 }
 
 
+# Store-specific comparison rules approved by the operator.  The raw label is
+# stored unchanged; the rule only decides which price column it is compared in.
+#
+# ラウンジ (approved 2026-12-11): a plain 「未開封」 Pokemon BOX listing is
+# compared in the first group (有・未開封).  This does not claim that the store
+# states the box is shrink-wrapped; explicit 「※シュリンクなし」 listings stay
+# in the second group.  No other store is affected.
+SHOP_CONDITION_RULES: dict[tuple[str, str, str, str], PriceGroup] = {
+    ("lounge", "pokemon", "box", "未開封"): PriceGroup.FIRST,
+}
+
+
+def shop_rule_group(shop_id: str | None, game_type: str, product_type: str,
+                    condition: "Condition", raw_condition: str) -> PriceGroup | None:
+    if shop_id is None or condition != Condition.UNOPENED:
+        return None
+    return SHOP_CONDITION_RULES.get((shop_id, game_type, product_type, raw_condition))
+
+
+def comparison_condition(shop_id: str | None, game_type: str, product_type: str,
+                         condition: "Condition", raw_condition: str) -> "Condition":
+    """Condition used only to check that one column compares like with like."""
+    if shop_rule_group(shop_id, game_type, product_type, condition, raw_condition):
+        return Condition.SEALED
+    return condition
+
+
 def output_group(game_type: str, product_type: str,
-                 condition: Condition, raw_condition: str) -> PriceGroup | None:
+                 condition: Condition, raw_condition: str,
+                 shop_id: str | None = None) -> PriceGroup | None:
+    rule = shop_rule_group(shop_id, game_type, product_type, condition, raw_condition)
+    if rule is not None:
+        return rule
     group = OUTPUT_CONDITIONS.get((game_type, product_type), {}).get(condition)
     if (game_type, product_type, condition) == ("one_piece", "box", Condition.UNOPENED):
         # "Unopened" alone does not prove that the box tape is uncut.
@@ -89,7 +120,8 @@ class PriceRecord:
         if (self.game_type, self.product_type) not in OUTPUT_CONDITIONS:
             raise ValueError("unsupported game_type/product_type")
         if self.price_group != output_group(self.game_type, self.product_type,
-                                             self.condition, self.raw_condition):
+                                             self.condition, self.raw_condition,
+                                             self.shop_id):
             raise ValueError("price_group must match condition")
         if self.status == FetchStatus.SUCCESS:
             if type(self.price) is not int or self.price <= 0:
@@ -119,7 +151,7 @@ def make_record(*, shop_id: str, raw_name: str, game_type: str,
         game_type=game_type, product_type=product_type,
         raw_condition=raw_condition, condition=condition,
         price_group=output_group(game_type, product_type, condition,
-                                 raw_condition), price=price,
+                                 raw_condition, shop_id), price=price,
         fetched_at=fetched_at, source_url=source_url, status=status,
     )
 

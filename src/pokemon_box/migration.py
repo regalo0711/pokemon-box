@@ -16,7 +16,7 @@ changed.  Running it again on a migrated workbook does nothing.
 import re
 
 from .sheet_schema import (COMPARISON_COLUMNS, COMPARISON_HEADERS, COMPARISON_SHEET,
-                           LEGACY_SETTINGS_HEADERS, LOG_HEADERS, LOG_SHEET,
+                           LEGACY_SETTINGS_HEADERS, LOG_HEADERS, LOG_SHEET, MIN_COLUMN_WIDTHS,
                            SETTINGS_HEADERS, VISIBLE_COMPARISON_COUNT, column_letter,
                            shop_key)
 from .shops import GROUP_PREFIXES, SHOPS
@@ -198,6 +198,12 @@ def migrate(client, *, enable_stores: tuple[str, ...] = ()) -> dict:
                 "range": {"sheetId": cid, "dimension": "COLUMNS",
                           "startIndex": visible, "endIndex": len(COMPARISON_HEADERS)},
                 "properties": {"hiddenByUser": True}, "fields": "hiddenByUser"}},
+            *[{"updateDimensionProperties": {
+                "range": {"sheetId": cid, "dimension": "COLUMNS",
+                          "startIndex": COMPARISON_HEADERS.index(heading),
+                          "endIndex": COMPARISON_HEADERS.index(heading) + 1},
+                "properties": {"pixelSize": width}, "fields": "pixelSize"}}
+              for heading, width in MIN_COLUMN_WIDTHS.items()],
             *_conditional_rules(cid, highlight)])
 
     if steps["settings_columns"]:

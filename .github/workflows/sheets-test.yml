@@ -153,6 +153,15 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
+      - name: Keep the collected raw data (store listings only, no credentials)
+        if: ${{ always() && (inputs.store_mode == 'dry-run' || inputs.store_mode == 'publish-all') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: collected-data
+          path: collected-data/
+          if-no-files-found: ignore
+          retention-days: 90
+
       - name: Keep the pre-restore state (values and layout only, no credentials)
         if: ${{ always() && inputs.store_mode == 'restore' }}
         uses: actions/upload-artifact@v4

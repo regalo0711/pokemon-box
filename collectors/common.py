@@ -6,7 +6,7 @@ never write to Sheets; publishing is handled by ``pokemon_box`` export code.
 
 import json
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from typing import Callable
 from urllib.error import HTTPError, URLError
@@ -29,6 +29,65 @@ class ScopeIntegrityError(CollectionError):
     """Identity corruption makes every record in the affected scope unsafe."""
 
 
+# Classification of every listing a store published (raw data export).
+TARGET_BOX = "対象BOX"
+SPECIAL_SET = "スペシャルセット"
+CARTON = "カートン"
+PACK = "パック"
+OTHER = "その他"
+CATEGORIES = (TARGET_BOX, SPECIAL_SET, CARTON, PACK, OTHER)
+
+
+@dataclass(frozen=True)
+class RawListing:
+    """One listing exactly as the store published it, before any matching.
+
+    ``raw_price`` is the published value unchanged (number or text).  The
+    judged fields (``product_name``, ``condition``, ``price_group``,
+    ``status``) are filled only for listings that became a PriceRecord;
+    ``note`` says why a listing was excluded or why its price was not used.
+    """
+    shop_id: str
+    raw_name: str
+    raw_price: object
+    raw_condition: str
+    source_url: str
+    fetched_at: datetime
+    category: str
+    product_name: str = ""
+    condition: str = ""
+    price_group: str = ""
+    status: str = ""
+    note: str = ""
+
+    def __post_init__(self) -> None:
+        if self.category not in CATEGORIES:
+            raise ValueError(f"unknown listing category: {self.category}")
+
+
+def raw_from_record(record: PriceRecord, raw_price: object, note: str = "") -> RawListing:
+    if not note and record.status.value == "error":
+        note = price_error_note(raw_price)
+    if not note and record.price_group is None:
+        note = "比較対象外の商品状態"
+    return RawListing(record.shop_id, record.raw_name, raw_price, record.raw_condition,
+                      record.source_url, record.fetched_at, TARGET_BOX,
+                      record.product_name, record.condition.value,
+                      record.price_group.value if record.price_group else "",
+                      record.status.value, note)
+
+
+def price_error_note(raw_price: object) -> str:
+    """Why a published price was not used (the value itself is kept as is)."""
+    import re
+    import unicodedata
+    text = unicodedata.normalize("NFKC", str(raw_price)).replace(",", "").strip()
+    text = re.sub(r"^[¥\\]\s*|\s*円$", "", text)
+    if re.fullmatch(r"\d+", text) and int(text) >= MAX_PRICE:
+        return f"掲載価格が安全上限（{MAX_PRICE:,}円未満）を超えるため未採用"
+    return "価格の形式を読み取れないため未採用"
+
+
 @dataclass(frozen=True)
 class CollectionResult:
     """Records plus per-condition counts and failures.
@@ -42,6 +101,7 @@ class CollectionResult:
     counts: dict[str, int]
     fetched_at: datetime
     failures: dict[str, str]
+    raw: list[RawListing] = field(default_factory=list)
 
 
 def utc_now() -> datetime:

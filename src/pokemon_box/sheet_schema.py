@@ -52,6 +52,14 @@ def shop_key(shop_id: str, prefix: str, field: str) -> str:
 
 
 COMPARISON_HEADERS = list(COMPARISON_COLUMNS.values())
+
+# Column widths set by the operator in BOX価格比較 (2026-12-11: F..Q = the
+# price columns of 北斎..ラウンジ at 210px).  Collection, publish, sorting and
+# restore never send a width; migration only applies these minimums to the
+# columns it creates.  Keys are headings, so the rule follows the columns.
+MIN_COLUMN_WIDTHS = {
+    COMPARISON_COLUMNS[f"{shop.shop_id}_{prefix}_price"]: 210
+    for shop in SHOPS[1:] for prefix, _, _ in GROUP_PREFIXES}
 MASTER_COLUMNS = {
     "display_name": "商品名", "product_label": "商品種別",
     "release_date": "発売日", "aliases": "別名・表記揺れ",
