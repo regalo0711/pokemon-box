@@ -144,7 +144,8 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
                        for label, o in outcomes.items()}}
 
 
-MODES = ("dry-run", "publish", "migrate-dry-run", "migrate", "restore-dry-run", "restore")
+MODES = ("dry-run", "publish", "migrate-dry-run", "backup", "migrate", "restore-dry-run",
+         "restore")
 
 
 def migrate_with_backup(client, backup_dir: Path, *, now=None) -> dict:
@@ -152,14 +153,43 @@ def migrate_with_backup(client, backup_dir: Path, *, now=None) -> dict:
     from .backup import create_backup, save_backup
     from .migration import migrate, plan
 
-    steps = plan(client)  # refuse an unknown layout before reading everything
+    document = create_backup(client, now=now)  # any read failure stops here
+    steps = plan(client)  # refuse an unknown layout before any change
     if not (steps["comparison"] or steps["settings_columns"] or steps["insert_rows"]
             or steps["new_store_rows"]):
         return {"migrated": False, "reason": "already in the multi-store layout"}
     stamp = (now or datetime.now(timezone.utc)).strftime("%Y%m%dT%H%M%SZ")
-    path = save_backup(create_backup(client, now=now), backup_dir / f"pre-migration-{stamp}.json")
+    path = save_backup(document, backup_dir / f"pre-migration-{stamp}.json")
     print(f"backup saved and verified: {path}", file=sys.stderr)
     return {"migrated": True, "backup": str(path), "steps": migrate(client)}
+
+
+def save_pre_migration_backup(client, backup_dir: Path, *, now=None, source=None) -> Path:
+    """Step 1 of a live migration: save a verified backup and stop.
+
+    The workflow uploads the file as an artifact before step 2 runs, so the
+    backup is kept outside the runner before the sheet is changed."""
+    from .backup import create_backup, save_backup
+    from .migration import plan
+
+    plan(client)  # refuse an unknown layout before anything else
+    stamp = (now or datetime.now(timezone.utc)).strftime("%Y%m%dT%H%M%SZ")
+    return save_backup(create_backup(client, now=now, source=source),
+                       backup_dir / f"pre-migration-{stamp}.json")
+
+
+def migrate_from_backup(client, path: Path) -> dict:
+    """Step 2: migrate only if the saved backup still equals the sheet."""
+    from .backup import BackupError, create_backup, load_backup
+    from .migration import migrate
+    from .restore import compare
+
+    backup = load_backup(path)
+    changed = compare(backup, create_backup(client)["backup"])
+    if changed:
+        raise BackupError(f"sheet changed after the backup ({changed[:3]}); take a new backup")
+    return {"migrated": True, "backup": str(path), "source": backup.get("source", {}),
+            "steps": migrate(client)}
 
 
 def _print_restore_plan(steps: dict) -> None:
@@ -179,6 +209,9 @@ def main() -> int:
     parser.add_argument("--backup", type=Path, help="backup file for restore modes")
     parser.add_argument("--discard-changes", action="store_true",
                         help="restore even though cells changed after the backup")
+    parser.add_argument("--enable", default="masai,lounge",
+                        help="dry-run: stores switched ON in the in-memory copy only")
+    parser.add_argument("--report", type=Path, default=Path("dry-run-report/report.json"))
     args = parser.parse_args()
     from .backup import BackupError, load_backup
     from .memory_sheets import MemorySheets
@@ -200,23 +233,44 @@ def main() -> int:
                          pre_restore_dir=args.backup_dir)
         print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
         return 0
-    if args.mode == "migrate":
+    if args.mode == "backup":
+        from .backup import run_source
         try:
-            result = migrate_with_backup(live, args.backup_dir)
+            path = save_pre_migration_backup(live, args.backup_dir, source=run_source())
         except BackupError as exc:
-            print(f"backup failed; migration not started: {exc}", file=sys.stderr)
+            print(f"backup failed; migration must not start: {exc}", file=sys.stderr)
+            return 2
+        print(f"backup saved and verified: {path}")
+        return 0
+    if args.mode == "migrate":
+        if not args.backup:
+            parser.error("--backup (from --mode backup, already uploaded) is required")
+        try:
+            result = migrate_from_backup(live, args.backup)
+        except BackupError as exc:
+            print(f"migration not started: {exc}", file=sys.stderr)
             return 2
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
     if args.mode == "publish":
         print(json.dumps(run_all(live, only=only), ensure_ascii=False, indent=2, default=str))
         return 0
+    if args.mode == "dry-run":
+        from .dry_run import rehearse
+        enable = tuple(x for x in args.enable.split(",") if x)
+        report = rehearse(live, enable=enable)  # reads the live sheet once, writes nothing
+        args.report.parent.mkdir(parents=True, exist_ok=True)
+        args.report.write_text(json.dumps(report, ensure_ascii=False, indent=2, default=str),
+                               encoding="utf-8")
+        brief = {k: v for k, v in report.items() if k not in ("after_migration", "publish")}
+        brief["after_migration"] = {k: v for k, v in report["after_migration"].items()
+                                    if k != "all_headings"}
+        brief["publish"] = report["publish"]
+        print(json.dumps(brief, ensure_ascii=False, indent=2, default=str))
+        return 0
     memory = MemorySheets.from_client(live)  # nothing below writes to the live sheet
     print("migration plan:", json.dumps(plan(memory), ensure_ascii=False))
     migrate(memory)
-    if args.mode == "dry-run":
-        result = run_all(memory, only=only)
-        print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
     return 0
 
 

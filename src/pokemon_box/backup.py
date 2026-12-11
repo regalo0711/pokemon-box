@@ -32,6 +32,8 @@ def _digest(body: dict) -> str:
 
 def _protected(item: dict) -> dict:
     item = dict(item)
+    if "editors" not in item and "editor_counts" in item:
+        return item  # already normalised (an in-memory copy of a backup)
     editors = item.pop("editors", None) or {}
     item["editor_counts"] = {k: len(v) for k, v in editors.items() if isinstance(v, list)}
     return item
@@ -68,7 +70,15 @@ def _normalize_sheet(sheet: dict, values: list, formulas: list) -> dict:
     }
 
 
-def create_backup(client, *, now: datetime | None = None) -> dict:
+def run_source() -> dict:
+    """Which workflow run and commit made a backup (no secrets)."""
+    import os
+    return {key: os.environ[env] for key, env in (
+        ("run_id", "GITHUB_RUN_ID"), ("commit", "GITHUB_SHA"), ("ref", "GITHUB_REF_NAME"))
+        if os.environ.get(env)}
+
+
+def create_backup(client, *, now: datetime | None = None, source: dict | None = None) -> dict:
     """Read everything needed to restore the three sheets (read-only)."""
     try:
         structure = client.get_structure(list(SHEETS))
@@ -79,6 +89,7 @@ def create_backup(client, *, now: datetime | None = None) -> dict:
         body = {"format": FORMAT_VERSION,
                 "created_at": (now or datetime.now(timezone.utc)).isoformat(),
                 "title": structure.get("properties", {}).get("title", ""),
+                "source": source or {},
                 "sheets": {}}
         for name in SHEETS:
             grid = sheets[name]["properties"]["gridProperties"]

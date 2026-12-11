@@ -411,7 +411,7 @@ class MigrationAdversarialTests(unittest.TestCase):
         cases = []
         a = legacy_workbook()
         h = a.grids["BOX価格比較"][0]
-        h[3], h[4] = h[4], h[3]                       # reordered legacy headings
+        h[3] = "ホムラ価格"                            # renamed legacy heading
         cases.append(a)
         b = legacy_workbook()
         b.grids["設定・ログ"][0][2] = "件数"             # settings heading renamed

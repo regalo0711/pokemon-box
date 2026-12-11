@@ -12,7 +12,7 @@ on:
         type: boolean
         default: false
       store_mode:
-        description: 'Multi-store: dry-run / migrate-dry-run (read-only) / migrate (backup first) / publish-all / restore-dry-run (read-only) / restore'
+        description: 'Multi-store: dry-run / migrate-dry-run (read-only) / migrate (backup uploaded first) / publish-all / restore-dry-run (read-only) / restore'
         type: choice
         default: none
         options: [none, dry-run, migrate-dry-run, migrate, publish-all, restore-dry-run, restore]
@@ -33,7 +33,7 @@ permissions:
 jobs:
   sheets-test:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -96,6 +96,23 @@ jobs:
           PYTHONPATH: src:.
         run: python3 -m pokemon_box.pipeline --mode publish --only homura
 
+      - name: Back up the three sheets before migration
+        if: ${{ inputs.store_mode == 'migrate' && !inputs.publish_homura }}
+        env:
+          ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+          SPREADSHEET_ID: ${{ vars.SPREADSHEET_ID }}
+          PYTHONPATH: src:.
+        run: python3 -m pokemon_box.pipeline --mode backup --backup-dir backups
+
+      - name: Keep the pre-migration backup before changing the sheet
+        if: ${{ inputs.store_mode == 'migrate' && !inputs.publish_homura }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheets-backup
+          path: backups/pre-migration-*.json
+          if-no-files-found: error
+          retention-days: 90
+
       - name: Download backup for restore
         if: ${{ startsWith(inputs.store_mode, 'restore') }}
         uses: actions/download-artifact@v4
@@ -116,7 +133,9 @@ jobs:
         run: |
           case "$STORE_MODE" in
             publish-all) python3 -m pokemon_box.pipeline --mode publish ;;
-            migrate) python3 -m pokemon_box.pipeline --mode migrate --backup-dir backups ;;
+            migrate)
+              python3 -m pokemon_box.pipeline --mode migrate \
+                --backup "$(ls backups/pre-migration-*.json | tail -n 1)" ;;
             restore-dry-run|restore)
               set -- --mode "$STORE_MODE" --backup-dir backups \
                 --backup "$(ls restore-source/pre-migration-*.json | tail -n 1)"
@@ -125,11 +144,20 @@ jobs:
             *) python3 -m pokemon_box.pipeline --mode "$STORE_MODE" ;;
           esac
 
-      - name: Keep sheet backups (values and layout only, no credentials)
-        if: ${{ always() && (inputs.store_mode == 'migrate' || inputs.store_mode == 'restore') }}
+      - name: Keep the dry-run report (no credentials)
+        if: ${{ always() && inputs.store_mode == 'dry-run' }}
         uses: actions/upload-artifact@v4
         with:
-          name: sheets-backup
+          name: dry-run-report
+          path: dry-run-report/
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Keep the pre-restore state (values and layout only, no credentials)
+        if: ${{ always() && inputs.store_mode == 'restore' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheets-pre-restore
           path: backups/
           if-no-files-found: ignore
           retention-days: 90

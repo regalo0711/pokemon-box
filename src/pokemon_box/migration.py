@@ -1,27 +1,40 @@
 """One-time, verified move from the ホムラ-only layout to the multi-store layout.
 
-BOX価格比較: two price columns per new store are inserted right after the
-ホムラ columns (Sheets shifts existing cells, formulas and conditional
-formats); the new stores' provenance columns are appended on the right and
-hidden.  設定・ログ: 件数急減警告 / エラー詳細 columns are inserted before 備考,
+BOX価格比較: the 28 existing columns are accepted in any order (they are found
+by heading).  The 96 new columns are appended, then every column is moved
+(``moveDimension`` carries values, formats and validation with it) into the
+order of ``COMPARISON_HEADERS``: A 商品名, B·C 最高値, D..Q two price columns
+per store, R·S 中央値, T 商品種別, U 発売日, V 更新日時, W.. hidden internal
+columns.  The status colours (stale yellow, error red) and the 最高値 highlight
+are recognised, removed and rebuilt for the new positions; any other
+conditional format makes the plan refuse.  設定・ログ: 件数急減警告 / エラー詳細 columns are inserted before 備考,
 rows are inserted above the run log so every store has a row, and the run
 log and 表示順 move intact.  Every step is planned from headings, refused on
 any unexpected layout, and verified by reading back that no existing value
 changed.  Running it again on a migrated workbook does nothing.
 """
+import re
+
 from .sheet_schema import (COMPARISON_COLUMNS, COMPARISON_HEADERS, COMPARISON_SHEET,
                            LEGACY_SETTINGS_HEADERS, LOG_HEADERS, LOG_SHEET,
                            SETTINGS_HEADERS, VISIBLE_COMPARISON_COUNT, column_letter,
                            shop_key)
 from .shops import GROUP_PREFIXES, SHOPS
 
-LEGACY_COMPARISON_HEADERS = [label for key, label in COMPARISON_COLUMNS.items()
-                             if not any(key.startswith(s.shop_id + "_")
-                                        for s in SHOPS if s.shop_id != "homura")]
+# The ホムラ-only layout as it is on the official sheet (2026-12-11).  Any order
+# of these 28 headings is accepted.
+LEGACY_COMPARISON_HEADERS = [
+    "商品名", "最高値（有・未開封）", "最高値（無・カット）", "ホムラ（有・未開封）",
+    "ホムラ（無・カット）", "中央値（有・未開封）", "中央値（無・カット）", "商品種別",
+    "発売日", "更新日時", "商品ID", "正規化名", "ゲーム種別（内部）", "商品区分（内部）",
+] + [h for h in COMPARISON_HEADERS if h.startswith("ホムラ・")]
 SPARE_STORE_ROWS = 8
 DEFAULT_THRESHOLD = 0.3
 STALE_COLOR = {"red": 1, "green": 0.94509804, "blue": 0.7019608}
 ERROR_COLOR = {"red": 0.95686275, "green": 0.8, "blue": 0.8}
+HIGHLIGHT_FORMAT = {"backgroundColor": {"red": 1, "green": 0.95686275, "blue": 0.7764706},
+                    "textFormat": {"bold": True}}
+_STATUS_RULE = re.compile(r'^=\$[A-Z]+2="(stale|error)"$')
 
 
 def _tabs(client) -> dict:
@@ -52,6 +65,34 @@ def _filled(row: list[object]) -> bool:
     return any(value not in ("", None) for value in row[:len(SETTINGS_HEADERS)])
 
 
+def _comparison_rules(client) -> list[dict]:
+    """Current rules; refuses any rule this migration does not know how to rebuild."""
+    sheet = client.get_structure([COMPARISON_SHEET])["sheets"][0]
+    rules = sheet.get("conditionalFormats", [])
+    for rule in rules:
+        condition = rule.get("booleanRule", {}).get("condition", {})
+        values = [v.get("userEnteredValue", "") for v in condition.get("values", [])]
+        if condition.get("type") == "CUSTOM_FORMULA" and len(values) == 1 \
+                and _STATUS_RULE.match(values[0]):
+            continue
+        if condition.get("type") == "NUMBER_GREATER" and values == ["0"]:
+            continue
+        raise ValueError(f"unknown conditional format on BOX価格比較: {condition}")
+    return rules
+
+
+def _moves(current: list[str], target: list[str]) -> list[tuple[int, int]]:
+    """(from, to) single-column moves that turn ``current + appended`` into ``target``."""
+    order = list(current) + [h for h in target if h not in current]
+    moves = []
+    for i, heading in enumerate(target):
+        j = order.index(heading)
+        if j != i:
+            moves.append((j, i))
+            order.insert(i, order.pop(j))
+    return moves
+
+
 def plan(client) -> dict:
     """Describe what ``migrate`` would change; raises on an unknown layout."""
     tabs = _tabs(client)
@@ -60,12 +101,15 @@ def plan(client) -> dict:
     header = comparison[0] if comparison else []
     if header == COMPARISON_HEADERS:
         comparison_step = None
-    elif header == LEGACY_COMPARISON_HEADERS:
-        insert_at = header.index(COMPARISON_COLUMNS["homura_second_price"]) + 1
-        new_visible = COMPARISON_HEADERS[insert_at:VISIBLE_COMPARISON_COUNT - 1]
-        new_hidden = COMPARISON_HEADERS[len(header) + len(new_visible):]
-        comparison_step = {"insert_at": insert_at, "visible": new_visible,
-                           "hidden": new_hidden}
+    elif len(header) == len(LEGACY_COMPARISON_HEADERS) == len(set(header)) \
+            and set(header) == set(LEGACY_COMPARISON_HEADERS):
+        width = tabs[COMPARISON_SHEET]["gridProperties"]["columnCount"]
+        if width != len(header):
+            raise ValueError(f"BOX価格比較 has {width} columns; expected {len(header)}")
+        rules = _comparison_rules(client)
+        comparison_step = {"append": [h for h in COMPARISON_HEADERS if h not in header],
+                           "moves": _moves(header, COMPARISON_HEADERS),
+                           "rules_replaced": len(rules)}
     else:
         raise ValueError("BOX価格比較 headings match neither the old nor the new layout")
 
@@ -94,23 +138,27 @@ def plan(client) -> dict:
             "products": len(comparison) - 1}
 
 
-def _conditional_rules(sheet_id: int) -> list[dict]:
-    """Yellow for stale and red for error on each new store's price cells."""
-    requests = []
+def _conditional_rules(sheet_id: int, highlight: dict | None = None) -> list[dict]:
+    """最高値 highlight, then yellow (stale) / red (error) for every store price cell."""
+    def rule(columns, condition, fmt):
+        return {"addConditionalFormatRule": {"index": 0, "rule": {
+            "ranges": [{"sheetId": sheet_id, "startRowIndex": 1, "endRowIndex": 1000,
+                        "startColumnIndex": columns[0], "endColumnIndex": columns[-1] + 1}],
+            "booleanRule": {"condition": condition, "format": fmt}}}}
+
+    highest = [COMPARISON_HEADERS.index(COMPARISON_COLUMNS[k])
+               for k in ("first_highest", "second_highest")]
+    requests = [rule(highest, {"type": "NUMBER_GREATER", "values": [{"userEnteredValue": "0"}]},
+                     highlight or HIGHLIGHT_FORMAT)]
     for shop in SHOPS:
-        if shop.shop_id == "homura":
-            continue
         for prefix, _, _ in GROUP_PREFIXES:
             price_col = COMPARISON_HEADERS.index(COMPARISON_COLUMNS[shop_key(shop.shop_id, prefix, "price")])
             status_col = column_letter(COMPARISON_HEADERS.index(
                 COMPARISON_COLUMNS[shop_key(shop.shop_id, prefix, "status")]))
             for value, color in (("stale", STALE_COLOR), ("error", ERROR_COLOR)):
-                requests.append({"addConditionalFormatRule": {"index": 0, "rule": {
-                    "ranges": [{"sheetId": sheet_id, "startRowIndex": 1, "endRowIndex": 1000,
-                                "startColumnIndex": price_col, "endColumnIndex": price_col + 1}],
-                    "booleanRule": {"condition": {"type": "CUSTOM_FORMULA", "values": [
-                        {"userEnteredValue": f'=${status_col}2="{value}"'}]},
-                        "format": {"backgroundColor": color}}}}})
+                requests.append(rule([price_col], {"type": "CUSTOM_FORMULA", "values": [
+                    {"userEnteredValue": f'=${status_col}2="{value}"'}]},
+                    {"backgroundColor": color}))
     return requests
 
 
@@ -125,35 +173,32 @@ def migrate(client, *, enable_stores: tuple[str, ...] = ()) -> dict:
 
     step = steps["comparison"]
     if step:
-        width = tabs[COMPARISON_SHEET]["gridProperties"]["columnCount"]
+        old_rules = _comparison_rules(client)
+        highlight = next((r["booleanRule"]["format"] for r in old_rules
+                          if r["booleanRule"]["condition"]["type"] == "NUMBER_GREATER"), None)
         used = len(LEGACY_COMPARISON_HEADERS)
-        if width != used:
-            raise ValueError(f"BOX価格比較 has {width} columns; expected {used}")
-        requests = [
-            {"insertDimension": {"range": {"sheetId": cid, "dimension": "COLUMNS",
-                                           "startIndex": step["insert_at"],
-                                           "endIndex": step["insert_at"] + len(step["visible"])},
-                                 "inheritFromBefore": True}},
-            {"appendDimension": {"sheetId": cid, "dimension": "COLUMNS",
-                                 "length": len(step["hidden"])}},
-        ]
+        requests = [{"deleteConditionalFormatRule": {"sheetId": cid, "index": i}}
+                    for i in reversed(range(len(old_rules)))]
+        requests.append({"appendDimension": {"sheetId": cid, "dimension": "COLUMNS",
+                                             "length": len(step["append"])}})
         client.batch_update(requests)
-        hidden_start = used + len(step["visible"])
-        client.batch_update_values([
-            {"range": f"'{COMPARISON_SHEET}'!{column_letter(step['insert_at'])}1:"
-                      f"{column_letter(step['insert_at'] + len(step['visible']) - 1)}1",
-             "values": [step["visible"]]},
-            {"range": f"'{COMPARISON_SHEET}'!{column_letter(hidden_start)}1:"
-                      f"{column_letter(hidden_start + len(step['hidden']) - 1)}1",
-             "values": [step["hidden"]]},
-        ])
+        client.batch_update_values([{
+            "range": f"'{COMPARISON_SHEET}'!{column_letter(used)}1:"
+                     f"{column_letter(used + len(step['append']) - 1)}1",
+            "values": [step["append"]]}])
+        client.batch_update([{"moveDimension": {
+            "source": {"sheetId": cid, "dimension": "COLUMNS", "startIndex": j, "endIndex": j + 1},
+            "destinationIndex": i}} for j, i in step["moves"]])
+        visible = VISIBLE_COMPARISON_COUNT
         client.batch_update([
             {"updateDimensionProperties": {
+                "range": {"sheetId": cid, "dimension": "COLUMNS", "startIndex": 0, "endIndex": visible},
+                "properties": {"hiddenByUser": False}, "fields": "hiddenByUser"}},
+            {"updateDimensionProperties": {
                 "range": {"sheetId": cid, "dimension": "COLUMNS",
-                          "startIndex": hidden_start,
-                          "endIndex": hidden_start + len(step["hidden"])},
+                          "startIndex": visible, "endIndex": len(COMPARISON_HEADERS)},
                 "properties": {"hiddenByUser": True}, "fields": "hiddenByUser"}},
-            *_conditional_rules(cid)])
+            *_conditional_rules(cid, highlight)])
 
     if steps["settings_columns"]:
         sc = steps["settings_columns"]

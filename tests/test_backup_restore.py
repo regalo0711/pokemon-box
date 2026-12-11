@@ -283,5 +283,149 @@ class CountByConditionTests(unittest.TestCase):
         self.assertEqual(len(log), 1)
 
 
+class ColumnOrderTests(unittest.TestCase):
+    EXPECTED = {"A": "商品名", "B": "最高値（有・未開封）", "C": "最高値（無・カット）",
+                "D": "ホムラ（有・未開封）", "E": "ホムラ（無・カット）",
+                "F": "北斎（有・未開封）", "H": "メゾン（有・未開封）", "J": "番長（有・未開封）",
+                "L": "だるま長野（有・未開封）", "N": "マサイ（有・未開封）",
+                "P": "ラウンジ（有・未開封）", "Q": "ラウンジ（無・カット）",
+                "R": "中央値（有・未開封）", "S": "中央値（無・カット）", "T": "商品種別",
+                "U": "発売日", "V": "更新日時", "W": "商品ID", "DT": "ラウンジ・第2異常理由"}
+
+    def check_layout(self, client):
+        from pokemon_box.sheet_schema import COMPARISON_HEADERS, column_letter
+        header = client.grids[COMPARISON_SHEET][0]
+        self.assertEqual(header, COMPARISON_HEADERS)
+        self.assertEqual(len(header), 124)
+        letters = {column_letter(i): h for i, h in enumerate(header)}
+        for letter, heading in self.EXPECTED.items():
+            self.assertEqual(letters[letter], heading, letter)
+        self.assertEqual(client.meta[COMPARISON_SHEET]["hidden_columns"], set(range(22, 124)))
+        rules = client.meta[COMPARISON_SHEET]["rules"]
+        self.assertEqual(len(rules), 1 + 7 * 2 * 2)
+        highlight = [r for r in rules if r["booleanRule"]["condition"]["type"] == "NUMBER_GREATER"]
+        self.assertEqual([(r["ranges"][0]["startColumnIndex"], r["ranges"][0]["endColumnIndex"])
+                          for r in highlight], [(1, 3)])
+        for rule in rules:
+            if rule["booleanRule"]["condition"]["type"] != "CUSTOM_FORMULA":
+                continue
+            price = header[rule["ranges"][0]["startColumnIndex"]]
+            formula = rule["booleanRule"]["condition"]["values"][0]["userEnteredValue"]
+            status_letter = formula[2:formula.index("2=")]
+            shop = price.split("（")[0]
+            ordinal = "第1" if "有・未開封" in price else "第2"
+            self.assertEqual(letters[status_letter], f"{shop}・{ordinal}取得状態", formula)
+
+    def test_live_order_migrates_to_specified_order_with_values_and_rules(self):
+        client = decorated_legacy()
+
+        def by_heading():
+            header, row = client.grids[COMPARISON_SHEET][0], client.grids[COMPARISON_SHEET][1]
+            return {h: (row[i] if i < len(row) else "") for i, h in enumerate(header)}
+        before = by_heading()
+        migrate(client)
+        self.check_layout(client)
+        after = by_heading()
+        for heading, value in before.items():
+            self.assertEqual(after[heading], value, heading)
+        self.assertEqual(after["発売日"], 45000)  # kept, now column U
+
+    def test_any_order_of_the_legacy_headings_is_accepted(self):
+        client = legacy_workbook()
+        grid = client.grids[COMPARISON_SHEET]
+        order = list(reversed(range(len(grid[0]))))
+        for i, row in enumerate(grid):
+            row += [""] * (28 - len(row))
+            grid[i] = [row[j] for j in order]
+        migrate(client)
+        self.check_layout(client)
+        self.assertEqual(cells(client, "ブラックボルト")["homura_first_price"], 19000)
+
+    def test_unknown_conditional_format_is_refused_before_any_change(self):
+        client = decorated_legacy()
+        client.meta[COMPARISON_SHEET]["rules"].append({
+            "ranges": [{"sheetId": client.ids[COMPARISON_SHEET], "startColumnIndex": 0,
+                        "endColumnIndex": 1}],
+            "booleanRule": {"condition": {"type": "TEXT_CONTAINS",
+                                          "values": [{"userEnteredValue": "x"}]}, "format": {}}})
+        before = client.snapshot()
+        with self.assertRaises(ValueError):
+            migrate(client)
+        self.assertEqual(client.snapshot(), before)
+
+    def test_restore_moves_columns_back_and_release_order_sort_still_works(self):
+        from pokemon_box.export import sort_comparison
+        client = decorated_legacy()
+        document = create_backup(client, now=NOW)
+        migrate(client)
+        sort_comparison(client)
+        restore(client, document, discard_changes=True)
+        self.assertEqual(compare(document["backup"], create_backup(client)["backup"]), [])
+        migrate(client)
+        self.check_layout(client)
+
+
+class BackupBeforeMigrationTests(unittest.TestCase):
+    def test_backup_records_source_and_migration_refuses_if_sheet_changed(self):
+        import os
+        from unittest import mock
+        from pokemon_box.backup import run_source
+        from pokemon_box.pipeline import migrate_from_backup, save_pre_migration_backup
+        client = decorated_legacy()
+        env = {"GITHUB_RUN_ID": "123", "GITHUB_SHA": "abc", "GITHUB_REF_NAME": "main"}
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, env):
+            path = save_pre_migration_backup(client, Path(tmp), now=NOW, source=run_source())
+            self.assertEqual(load_backup(path)["source"],
+                             {"run_id": "123", "commit": "abc", "ref": "main"})
+            self.assertEqual(client.writes, [])
+            client.grids[LOG_SHEET][1][7] = "バックアップ後の編集"
+            with self.assertRaises(BackupError):
+                migrate_from_backup(client, path)
+            self.assertEqual(len(client.grids[COMPARISON_SHEET][0]), 28)
+            path = save_pre_migration_backup(client, Path(tmp), now=NOW)
+            result = migrate_from_backup(client, path)
+            self.assertTrue(result["migrated"])
+            self.assertEqual(len(client.grids[COMPARISON_SHEET][0]), 124)
+
+
+class RehearsalTests(unittest.TestCase):
+    def test_dry_run_never_writes_and_reports_everything(self):
+        from pokemon_box.dry_run import rehearse
+        live = decorated_legacy()
+        before = live.snapshot()
+        results = {
+            "homura": CollectionResult([rec("homura", "ブラックボルト", "シュリンクあり", 19500)],
+                                       {"シュリンクあり": 1, "シュリンクなし": 0}, T1, {}),
+            "masai": CollectionResult([rec("masai", "ブラックボルト", "シュリンクあり", 20000),
+                                       rec("masai", "イーブイヒーローズ", "シュリンクあり", 90000)],
+                                      {"シュリンクあり": 2, "シュリンクなし": 0}, T1, {}),
+            "lounge": CollectionResult([rec("lounge", "ブラックボルト", "未開封", 30000),
+                                        rec("lounge", "ブラックボルト", "シュリンクなし", 17000)],
+                                       {"未開封": 1, "シュリンクなし": 1}, T1, {})}
+
+        class Replay:
+            def __init__(self, result):
+                self.result = result
+
+            def collect_with_report(self):
+                return self.result
+        report = rehearse(live, factory=lambda shop: Replay(results[shop.shop_id]))
+        self.assertEqual(live.snapshot(), before)
+        self.assertEqual((live.writes, live.requests), ([], []))
+        self.assertTrue(report["after_migration"]["headings_match_spec"])
+        self.assertEqual(report["after_migration"]["existing_value_changes"], [])
+        self.assertTrue(report["after_migration"]["master_unchanged"])
+        self.assertTrue(report["after_migration"]["run_log_kept"])
+        self.assertEqual(report["publish"]["matched"], {"ホムラ": 1, "マサイ": 1, "ラウンジ": 1})
+        self.assertEqual(report["publish"]["new_master_rows"], ["イーブイヒーローズ"])
+        self.assertEqual(report["publish"]["existing_master_rows_changed"], [])
+        self.assertEqual(report["publish"]["lounge_first_prices_published"], 0)
+        self.assertEqual(report["publish"]["summary_mismatches"], [])
+        self.assertTrue(report["publish"]["release_order_ok"])
+        self.assertEqual(report["restore"]["differences_after_restore"], [])
+        self.assertEqual(report["restore"]["refused_without_discard"], "RestoreError")
+        self.assertTrue(report["restore"]["remigrated_headings_match_spec"])
+
+
 if __name__ == "__main__":
     unittest.main()

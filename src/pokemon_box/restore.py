@@ -98,7 +98,16 @@ def _diff(name: str, current: dict, backup: dict) -> SheetPlan:
     original, rows = backup["values"], current["values"]
     header = [_cell(original, 0, c) for c in range(backup["column_count"])]
     current_header = [_cell(rows, 0, c) for c in range(current["column_count"])]
-    kept_cols = _align(current_header, header)
+    if all(not _blank(h) for h in header) and len(set(map(str, header))) == len(header):
+        # Unique headings (BOX価格比較, 商品マスタ): columns may also have moved.
+        positions = {}
+        for c, h in enumerate(current_header):
+            positions.setdefault(str(h), []).append(c)
+        if any(len(positions.get(str(h), [])) != 1 for h in header):
+            raise RestoreError(f"{name}: backed-up headings missing or duplicated")
+        kept_cols = [positions[str(h)][0] for h in header]
+    else:
+        kept_cols = _align(current_header, header)  # insertions only (設定・ログ)
     delete_cols = [c for c in range(current["column_count"]) if c not in kept_cols]
 
     delete_rows: list[int] = []
@@ -152,6 +161,7 @@ def plan_restore(client, document: dict) -> dict:
         plans[name] = _diff(name, current["sheets"][name], backup["sheets"][name])
     return {
         "backup_created_at": backup["created_at"],
+        "backup_source": backup.get("source", {}),
         "delete_columns": {n: [column_letter(c) for c in p.delete_columns] for n, p in plans.items()},
         "delete_rows": {n: [r + 1 for r in p.delete_rows] for n, p in plans.items()},
         "migration_cells": sum(len(p.migration) for p in plans.values()),
@@ -195,6 +205,28 @@ def restore(client, document: dict, *, discard_changes: bool = False,
                     "sheetId": sid, "dimension": dimension, "startIndex": start, "endIndex": end}}})
         if requests:
             client.batch_update(requests)
+
+    # 1b. Columns moved by the migration go back to the backed-up order.
+    for name in SHEETS:
+        header = [str(h) for h in backup["sheets"][name]["values"][0]]
+        if len(header) != backup["sheets"][name]["column_count"] or len(set(header)) != len(header):
+            continue
+        sid = backup["sheets"][name]["sheet_id"]
+        width = {t["properties"]["title"]: t["properties"]["gridProperties"]["columnCount"]
+                 for t in client.metadata()["sheets"]}[name]
+        current = [str(h) for h in (client.get_values(
+            f"'{name}'!A1:{column_letter(width - 1)}1") or [[]])[0]]
+        current += [""] * (len(header) - len(current))
+        moves = []
+        for i, heading in enumerate(header):
+            j = current.index(heading)
+            if j != i:
+                moves.append({"moveDimension": {"source": {
+                    "sheetId": sid, "dimension": "COLUMNS", "startIndex": j, "endIndex": j + 1},
+                    "destinationIndex": i}})
+                current.insert(i, current.pop(j))
+        if moves:
+            client.batch_update(moves)
 
     meta = {s["properties"]["title"]: s["properties"] for s in client.metadata()["sheets"]}
     for name in SHEETS:

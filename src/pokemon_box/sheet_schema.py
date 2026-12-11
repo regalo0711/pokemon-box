@@ -10,25 +10,25 @@ COMPARISON_SHEET = "BOX価格比較"
 MASTER_SHEET = "商品マスタ"
 LOG_SHEET = "設定・ログ"
 
-# Visible: names, summaries, two adjacent price columns per store, update time.
-# Everything from product_id onward is retained for matching and provenance and
-# hidden in the sheet UI.  Store columns are generated from ``shops.SHOPS`` so
-# adding a store never needs hand-written headings; existing ホムラ headings are
-# unchanged because they follow the same pattern.
+# Visible (A..V): 商品名, 最高値 ×2, two adjacent price columns per store in
+# registry order, 中央値 ×2, 商品種別, 発売日, 更新日時.  Everything from
+# product_id onward (W..) is retained for matching and provenance and hidden.
+# Store columns are generated from ``shops.SHOPS`` so adding a store never
+# needs hand-written headings; ホムラ headings follow the same pattern.
 def _build_comparison_columns() -> dict[str, str]:
     columns = {
         "display_name": "商品名",
-        "product_label": "商品種別",
-        "release_date": "発売日",
         "first_highest": "最高値（有・未開封）",
-        "first_median": "中央値（有・未開封）",
         "second_highest": "最高値（無・カット）",
-        "second_median": "中央値（無・カット）",
     }
     for shop in SHOPS:
         for prefix, _, visible in GROUP_PREFIXES:
             columns[f"{shop.shop_id}_{prefix}_price"] = f"{shop.label}（{visible}）"
     columns.update({
+        "first_median": "中央値（有・未開封）",
+        "second_median": "中央値（無・カット）",
+        "product_label": "商品種別",
+        "release_date": "発売日",
         "updated_at": "更新日時",
         "product_id": "商品ID",
         "normalized_name": "正規化名",
