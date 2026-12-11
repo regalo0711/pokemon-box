@@ -1,0 +1,288 @@
+"""Read the public price list of 買取北斎 (kaitori-hokusai.com) as raw data only.
+
+The top page server-renders a static HTML price list (``#public-pricelist``):
+one ``h4.pricelist-category-title`` per section, then cells holding
+``span.name-main`` (product name), ``span.name-suffix`` (series code such as
+``[M7]``) and ``span.item-price-display`` (price text).  This module reads
+that HTML only; it calls no API and never signs in.
+
+Condition evidence (checked 2026-12-11, see
+docs/store_research_hokusai_2026-12-11.md): about half of the Pokemon BOX
+rows show two prices such as 「6,800円 / 6,100円」, the rest one price.  The
+only published note is 「※上記は美品の買取価格です」.  Neither the site
+(price list, 買取時の注意事項, 利用規約, images) nor any reachable official
+post says what the two prices mean.  Therefore nothing is mapped to
+シュリンクあり / シュリンクなし and **no PriceRecord is produced**: every
+listing is kept in ``CollectionResult.raw`` with the published price text
+unchanged, the left/right values in ``note``, and no ``price_group``, so it
+never enters the comparison.  Once the store states the meaning, the mapping
+can be added in ``_target_note`` / a record builder without changing parsing.
+"""
+
+import json
+import re
+import sys
+import unicodedata
+from collections import Counter
+from datetime import datetime
+from html.parser import HTMLParser
+from typing import Callable
+
+from collectors.common import (CARTON, OTHER, PACK, SPECIAL_SET, TARGET_BOX,
+                               CollectionError, CollectionResult, PoliteFetcher,
+                               RawListing, ScopeIntegrityError, is_over_limit, utc_now)
+
+
+SHOP_ID = "hokusai"
+LIST_URL = "https://kaitori-hokusai.com/"
+POKEMON_SECTION = "ポケモンカード"
+OTHER_SECTION = "その他"
+# Store-wide note under the list; used as the raw condition label when present.
+CONDITION_NOTE = "上記は美品の買取価格です"
+RAW_CONDITION = "美品"
+LABELS = (RAW_CONDITION,)
+
+_PRICE_TEXT = re.compile(r"^\s*(\d[\d,]*円)\s*(?:/\s*(\d[\d,]*円)\s*)?$")
+_UPDATED = re.compile(r"(\d{4})/(\d{1,2})/(\d{1,2})\s*更新")
+_NON_POKEMON = re.compile(r"ワンピース|ルフィ|遊戯王|ONE\s*PIECE", re.I)
+_PACK_NAME = re.compile(r"パック")
+_SET_NAME = re.compile(r"セット|デッキ")
+_CARTON_NAME = re.compile(r"カートン|ケース")
+
+UNCONFIRMED = "2価格の区分（シュリンク有無等）が店舗から公表されていないため比較対象外"
+EXCLUDED_NOTES = {SPECIAL_SET: "スペシャルセット・デッキ等（BOX比較の対象外）",
+                  CARTON: "カートン・ケース（BOX単位ではない）",
+                  PACK: "パック・プロモ（BOX単位ではない）",
+                  OTHER: "「その他」欄の商品（BOX比較の対象外）"}
+
+
+def classify_other(raw_name: str) -> str:
+    """Category for a row of the 「その他」 section (never TARGET_BOX)."""
+    value = unicodedata.normalize("NFKC", raw_name)
+    if _NON_POKEMON.search(value):
+        return OTHER
+    if _CARTON_NAME.search(value):
+        return CARTON
+    if _SET_NAME.search(value):
+        return SPECIAL_SET
+    if _PACK_NAME.search(value):
+        return PACK
+    return OTHER
+
+
+def split_prices(text: str) -> list[str] | None:
+    """Return the published price pieces (["6,800円", "6,100円"]) or None."""
+    match = _PRICE_TEXT.match(unicodedata.normalize("NFKC", text))
+    if not match:
+        return None
+    return [piece for piece in match.groups() if piece]
+
+
+def _target_note(prices: list[str] | None) -> str:
+    if prices is None:
+        return "価格の形式を読み取れないため未採用（原文のまま保存）"
+    over = [p for p in prices if is_over_limit(p)]
+    suffix = f"。安全上限以上の価格を含む（{'、'.join(over)}）" if over else ""
+    if len(prices) == 2:
+        return f"2価格掲載（左{prices[0]}／右{prices[1]}）。{UNCONFIRMED}{suffix}"
+    return f"1価格掲載（{prices[0]}）。{UNCONFIRMED}{suffix}"
+
+
+class _PriceListParser(HTMLParser):
+    """Collect sections, cells, update date and notes inside #public-pricelist."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.found = 0
+        self.depth = 0            # element depth inside the section (0 = outside)
+        self.section: str | None = None
+        self.sections: list[str] = []
+        self.cells: list[dict] = []
+        self.cell: dict | None = None
+        self.capture: str | None = None   # which text we are reading now
+        self.buffer: list[str] = []
+        self.updated: list[str] = []
+        self.notes: list[str] = []
+        self.loose_text: list[str] = []   # section text outside cells/headings
+
+    _VOID = {"img", "br", "hr", "input", "meta", "link", "source", "wbr"}
+
+    def handle_starttag(self, tag, attrs):
+        attr = dict(attrs)
+        classes = (attr.get("class") or "").split()
+        if not self.depth:
+            if attr.get("id") == "public-pricelist":
+                self.found += 1
+                self.depth = 1
+            return
+        if tag not in self._VOID:
+            self.depth += 1
+        if tag == "h4" and "pricelist-category-title" in classes:
+            self._begin("section")
+        elif tag == "td" and "item-cell" in classes:
+            self.cell = {"section": self.section, "name": None, "suffix": None, "price": None}
+        elif tag == "span" and self.cell is not None and self.capture is None:
+            for cls, key in (("name-main", "name"), ("name-suffix", "suffix"),
+                             ("item-price-display", "price")):
+                if cls in classes:
+                    if self.cell[key] is not None:
+                        raise ScopeIntegrityError(f"cell has two {cls} values")
+                    self._begin(key)
+        elif tag == "span" and "date-display" in classes:
+            self._begin("date")
+        elif tag == "p" and self.cell is None:
+            self._begin("note")
+
+    def handle_endtag(self, tag):
+        if not self.depth:
+            return
+        if self.capture is not None and tag in ("h4", "span", "p"):
+            self._finish()
+        if tag == "td" and self.cell is not None:
+            self.cells.append(self.cell)
+            self.cell = None
+        self.depth -= 1
+
+    def handle_data(self, data):
+        if not self.depth:
+            return
+        if self.capture is not None:
+            self.buffer.append(data)
+        elif data.strip():
+            self.loose_text.append(data.strip())
+
+    def _begin(self, what: str) -> None:
+        self.capture, self.buffer = what, []
+
+    def _finish(self) -> None:
+        text = " ".join("".join(self.buffer).split())
+        what, self.capture, self.buffer = self.capture, None, []
+        if what == "section":
+            self.section = text
+            self.sections.append(text)
+        elif what == "date":
+            self.updated.append(text)
+        elif what == "note":
+            if text:
+                self.notes.append(text)
+        else:
+            self.cell[what] = text
+
+
+def parse_price_list(html: str) -> dict:
+    """Return {"updated": "2026-12-11", "sections": [...], "cells": [...], "notes": [...]}."""
+    parser = _PriceListParser()
+    parser.feed(html)
+    parser.close()
+    if parser.found != 1:
+        raise CollectionError(f"price list section found {parser.found} times")
+    dates = {m.groups() for text in parser.updated for m in [_UPDATED.search(text)] if m}
+    if len(dates) != 1:
+        raise CollectionError(f"update date not found or ambiguous: {parser.updated}")
+    y, m, d = dates.pop()
+    if POKEMON_SECTION not in parser.sections:
+        raise CollectionError(f"section {POKEMON_SECTION!r} not found: {parser.sections}")
+    if parser.sections.count(POKEMON_SECTION) != 1:
+        raise ScopeIntegrityError(f"section {POKEMON_SECTION!r} appears more than once")
+    cells = []
+    for cell in parser.cells:
+        if cell["name"] is None and cell["suffix"] is None and cell["price"] is None:
+            continue  # empty filler cell when a section has an odd number of rows
+        if not cell["name"] or cell["price"] is None:
+            raise ScopeIntegrityError(f"price list cell without name or price: {cell}")
+        cells.append(cell)
+    return {"updated": f"{int(y):04d}-{int(m):02d}-{int(d):02d}", "sections": parser.sections,
+            "cells": cells, "notes": parser.notes, "loose_text": parser.loose_text}
+
+
+def raw_name(cell: dict) -> str:
+    return f"{cell['name']} {cell['suffix']}" if cell["suffix"] else cell["name"]
+
+
+class HokusaiCollector:
+    """Raw-only collector: ``records`` is always empty (see module docstring)."""
+
+    def __init__(self, fetcher: PoliteFetcher | None = None, *,
+                 now: Callable[[], datetime] = utc_now) -> None:
+        self.fetcher = fetcher or PoliteFetcher(accept="text/html")
+        self.now = now
+        self.updated: str | None = None
+        self.notes: list[str] = []
+        self.skipped_sections: dict[str, int] = {}
+        self.excluded: dict[str, int] = {}
+
+    def collect_with_report(self) -> CollectionResult:
+        fetched_at = self.now()
+        self.updated, self.notes = None, []
+        self.skipped_sections, self.excluded = {}, {}
+        raw: list[RawListing] = []
+        failures: dict[str, str] = {}
+        try:
+            page = parse_price_list(self.fetcher.get_text(LIST_URL))
+            self.updated, self.notes = page["updated"], page["notes"]
+            condition = RAW_CONDITION if any(CONDITION_NOTE in n for n in self.notes) else ""
+            seen: set[str] = set()
+            for cell in page["cells"]:
+                section = cell["section"]
+                name = raw_name(cell)
+                if section == POKEMON_SECTION:
+                    if name in seen:
+                        raise ScopeIntegrityError(f"duplicate listing {name!r}")
+                    seen.add(name)
+                    raw.append(RawListing(SHOP_ID, name, cell["price"], condition, LIST_URL,
+                                          fetched_at, TARGET_BOX,
+                                          note=_target_note(split_prices(cell["price"]))))
+                elif section == OTHER_SECTION:
+                    category = classify_other(cell["name"])
+                    self.excluded[category] = self.excluded.get(category, 0) + 1
+                    raw.append(RawListing(SHOP_ID, name, cell["price"], condition, LIST_URL,
+                                          fetched_at, category, note=EXCLUDED_NOTES[category]))
+                else:
+                    # ワンピースカード / シングルカード etc.: not Pokemon BOX, not exported.
+                    key = section or "(見出しなし)"
+                    self.skipped_sections[key] = self.skipped_sections.get(key, 0) + 1
+            if not seen:
+                raise CollectionError(f"section {POKEMON_SECTION!r} has no listings")
+        except CollectionError as exc:
+            raw = []
+            failures = {label: str(exc) for label in LABELS}
+        return CollectionResult([], {label: 0 for label in LABELS}, fetched_at, failures, raw)
+
+    def collect(self) -> list:
+        result = self.collect_with_report()
+        if result.failures:
+            raise CollectionError("; ".join(sorted(set(result.failures.values()))))
+        return result.records
+
+
+def summarize(raw: list[RawListing]) -> dict:
+    """Counts by category and, for target BOX rows, by number of published prices."""
+    by_prices = Counter()
+    for item in raw:
+        if item.category == TARGET_BOX:
+            prices = split_prices(str(item.raw_price))
+            by_prices["読取不可" if prices is None else f"{len(prices)}価格"] += 1
+    return {"category": dict(Counter(item.category for item in raw)),
+            "target_box_by_price_count": dict(by_prices)}
+
+
+def main() -> int:
+    """Read-only: print every raw listing as JSON (no Sheets, no records)."""
+    collector = HokusaiCollector()
+    result = collector.collect_with_report()
+    if result.failures:
+        print(f"collection failed: {result.failures}", file=sys.stderr)
+        return 1
+    rows = [{"raw_name": r.raw_name, "raw_price": r.raw_price, "raw_condition": r.raw_condition,
+             "category": r.category, "note": r.note, "source_url": r.source_url,
+             "fetched_at": r.fetched_at.isoformat()} for r in result.raw]
+    json.dump(rows, sys.stdout, ensure_ascii=False, indent=2)
+    sys.stdout.write("\n")
+    print(f"updated {collector.updated}; {summarize(result.raw)}; "
+          f"skipped sections: {collector.skipped_sections}; records: 0 (2価格の区分未確定)",
+          file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
