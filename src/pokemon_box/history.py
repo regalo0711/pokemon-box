@@ -337,11 +337,13 @@ def _ensure_sheet(client, metadata: dict, name: str, header: list[str]) -> int:
         if width != len(header) or not found or [str(v) for v in found[0]] != header:
             raise HistoryStructureError(f"{name}: the columns are not the history columns")
         return 0
+    # Sheets refuses to freeze every row of a sheet, so the new sheet has the
+    # heading row plus one empty row (appends fill it first).
     client.batch_update([{"addSheet": {"properties": {
-        "title": name, "gridProperties": {"rowCount": 1, "columnCount": len(header),
+        "title": name, "gridProperties": {"rowCount": 2, "columnCount": len(header),
                                           "frozenRowCount": 1}}}}])
     client.update_values(f"'{name}'!A1", [header])
-    return len(header)
+    return 2 * len(header)
 
 
 def _present(client, name: str, run_id: str, attempt: int) -> set[str]:

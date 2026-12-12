@@ -51,6 +51,9 @@ class FakeHistorySheet:
         for request in requests:
             props = request["addSheet"]["properties"]
             grid = props["gridProperties"]
+            if grid.get("frozenRowCount", 0) >= grid["rowCount"]:
+                # Real API: "You can't freeze all visible rows on the sheet."
+                raise RuntimeError("Sheets API HTTP 400: can't freeze all visible rows")
             self.sheets[props["title"]] = []
             self.grid[props["title"]] = (grid["rowCount"], grid["columnCount"])
         return {}
@@ -236,8 +239,9 @@ class AppendTests(unittest.TestCase):
         result = history.append(sheet, *one_run(), expected_title=sheet.title, month="2026-12")
         self.assertEqual((result.appended, result.already_present, result.run_rows_appended),
                          (4, 0, 2))
-        self.assertEqual(sheet.grid["観測_2026-12"], (5, len(history.OBS_HEADER)))
-        self.assertEqual(sheet.grid["実行記録_2026-12"], (3, len(history.RUN_HEADER)))
+        # Heading + one spare row (Sheets cannot freeze every row) + appended rows.
+        self.assertEqual(sheet.grid["観測_2026-12"], (6, len(history.OBS_HEADER)))
+        self.assertEqual(sheet.grid["実行記録_2026-12"], (4, len(history.RUN_HEADER)))
         self.assertEqual(sheet.sheets["観測_2026-12"][0], history.OBS_HEADER)
 
     def test_writing_the_same_run_again_adds_nothing(self):
