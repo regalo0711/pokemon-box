@@ -55,7 +55,9 @@ _UNWRAPPED_SUFFIX = re.compile(r"\s*※\s*シュリンク(?:なし|無し)\s*$")
 _PACK_NAME = re.compile(r"未開封パック|[(（]\s*\d*\s*パック\s*[)）]")
 _SET_NAME = re.compile(r"セット|デッキ|スペシャル\s*BOX|GOLDEN\s*BOX|FUTURISTIC\s*BOX|"
                        r"コレクターボックス|切手", re.I)
-_CARTON_NAME = re.compile(r"カートン|ケース")
+# 「ケース」 alone is a carton/case of BOXes; アタッシュケース(セット) is a
+# sealed set product, not a carton (a substring match misread it before).
+_CARTON_NAME = re.compile(r"カートン|(?<!アタッシュ)ケース(?!\s*セット)")
 
 
 def classify(raw_name: str) -> str:

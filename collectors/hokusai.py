@@ -51,8 +51,10 @@ _PRICE_TEXT = re.compile(r"^\s*(\d[\d,]*円)\s*(?:/\s*(\d[\d,]*円)\s*)?$")
 _UPDATED = re.compile(r"(\d{4})/(\d{1,2})/(\d{1,2})\s*更新")
 _NON_POKEMON = re.compile(r"ワンピース|ルフィ|遊戯王|ONE\s*PIECE", re.I)
 _PACK_NAME = re.compile(r"パック")
-_SET_NAME = re.compile(r"セット|デッキ")
-_CARTON_NAME = re.compile(r"カートン|ケース")
+_SET_NAME = re.compile(r"セット|デッキ|アタッシュケース")
+# 「ケース」 alone is a carton/case of BOXes; アタッシュケース(セット) is a
+# sealed set product, not a carton (a substring match misread it before).
+_CARTON_NAME = re.compile(r"カートン|(?<!アタッシュ)ケース(?!\s*セット)")
 
 RULE = "ユーザー承認ルール（左・1価格=シュリンクあり、右=シュリンクなし。店舗の明示ではない）"
 EXCLUDED_NOTES = {SPECIAL_SET: "スペシャルセット・デッキ等（BOX比較の対象外）",
