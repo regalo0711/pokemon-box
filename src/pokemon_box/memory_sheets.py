@@ -103,7 +103,9 @@ class MemorySheets:
         meta = client.metadata()
         tabs = {s["properties"]["title"]: s["properties"] for s in meta["sheets"]}
         sheets, widths = {}, {}
-        for name in SHEETS:
+        from .sheet_schema import CATEGORY_SPECS
+        extra = tuple(spec.sheet for spec in CATEGORY_SPECS if spec.sheet in tabs)
+        for name in SHEETS + extra:
             grid = tabs[name]["gridProperties"]
             widths[name] = grid["columnCount"]
             last = column_letter(grid["columnCount"] - 1)
@@ -250,6 +252,22 @@ class MemorySheets:
                                              grid.get("frozenColumnCount", cols))
                 if "columnCount" in grid:
                     self.column_counts[name] = grid["columnCount"]
+            elif kind == "addSheet":
+                props = body["properties"]
+                name, grid = props["title"], props.get("gridProperties", {})
+                if name in self.grids:
+                    raise ValueError(f"sheet already exists: {name}")
+                self.grids[name] = []
+                self.ids[name] = max(self.ids.values(), default=0) + 1
+                self.row_counts[name] = grid.get("rowCount", 1000)
+                self.column_counts[name] = grid.get("columnCount", 26)
+                self.meta[name] = {"hidden_columns": set(), "hidden_rows": set(),
+                                   "frozen": (grid.get("frozenRowCount", 0),
+                                              grid.get("frozenColumnCount", 0)),
+                                   "rules": [], "validation": {}, "protected": [],
+                                   "merges": [], "widths": {}}
+            elif kind == "repeatCell":
+                continue  # cell formats are not modelled
             elif kind == "setDataValidation":
                 rng = body["range"]
                 validation = self.meta[names[rng["sheetId"]]]["validation"]

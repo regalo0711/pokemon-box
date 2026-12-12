@@ -12,10 +12,14 @@ on:
         type: boolean
         default: false
       store_mode:
-        description: 'Multi-store: dry-run / migrate-dry-run (read-only) / migrate (backup uploaded first) / publish-all / restore-dry-run (read-only) / restore'
+        description: 'Multi-store: dry-run / migrate-dry-run (read-only) / migrate (backup uploaded first) / publish-all / restore-dry-run (read-only) / restore / add-category-sheets (backup uploaded first)'
         type: choice
         default: none
-        options: [none, dry-run, migrate-dry-run, migrate, publish-all, restore-dry-run, restore]
+        options: [none, dry-run, migrate-dry-run, migrate, publish-all, restore-dry-run, restore, add-category-sheets]
+      categories:
+        description: 'dry-run / publish-all: added sheets to collect and publish (pokemon_sets,one_piece_box). Empty = BOX only'
+        type: string
+        default: ''
       backup_run_id:
         description: 'restore modes: ID of the workflow run whose sheets-backup artifact to use'
         type: string
@@ -107,7 +111,7 @@ jobs:
         run: python3 -m pokemon_box.pipeline --mode publish --only homura
 
       - name: Back up the three sheets before migration
-        if: ${{ env.STORE_MODE == 'migrate' && !inputs.publish_homura }}
+        if: ${{ (env.STORE_MODE == 'migrate' || env.STORE_MODE == 'add-category-sheets') && !inputs.publish_homura }}
         env:
           ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
           SPREADSHEET_ID: ${{ vars.SPREADSHEET_ID }}
@@ -115,7 +119,7 @@ jobs:
         run: python3 -m pokemon_box.pipeline --mode backup --backup-dir backups
 
       - name: Keep the pre-migration backup before changing the sheet
-        if: ${{ env.STORE_MODE == 'migrate' && !inputs.publish_homura }}
+        if: ${{ (env.STORE_MODE == 'migrate' || env.STORE_MODE == 'add-category-sheets') && !inputs.publish_homura }}
         uses: actions/upload-artifact@v4
         with:
           name: sheets-backup
@@ -141,6 +145,8 @@ jobs:
           HISTORY_SPREADSHEETS: ${{ vars.HISTORY_SPREADSHEETS }}
           PYTHONPATH: src:.
           DISCARD: ${{ inputs.discard_changes }}
+          # 追加カテゴリ（手動実行で指定したときだけ。定期実行では空 = BOXのみ）
+          CATEGORIES: ${{ inputs.categories }}
         run: |
           case "$STORE_MODE" in
             publish-all)
@@ -150,6 +156,9 @@ jobs:
               else
                 python3 -m pokemon_box.pipeline --mode publish
               fi ;;
+            add-category-sheets)
+              python3 -m pokemon_box.pipeline --mode add-category-sheets \
+                --backup "$(ls backups/pre-migration-*.json | tail -n 1)" ;;
             migrate)
               python3 -m pokemon_box.pipeline --mode migrate \
                 --backup "$(ls backups/pre-migration-*.json | tail -n 1)" ;;

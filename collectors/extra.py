@@ -378,3 +378,33 @@ class LoungeExtra:
 
     def collect_with_report(self) -> CollectionResult:
         return lounge_sets(self.collector.collect_with_report())
+
+
+# --- shared pipeline ------------------------------------------------------------
+def category_collector(shop_id: str, box_result: CollectionResult | None):
+    """Collector of the added categories for one store (None if it has none).
+
+    ラウンジ's sets come from the BOX list already fetched for 対象BOX, so a
+    failed BOX list is a failed set scope (nothing is fetched again)."""
+    if shop_id == "homura":
+        return HomuraExtra()
+    if shop_id == "masai":
+        return MasaiExtra()
+    if shop_id == "hokusai":
+        return HokusaiExtra()
+    if shop_id == "lounge":
+        class _FromBox:
+            def collect_with_report(self_inner) -> CollectionResult:
+                if box_result is None:
+                    raise CollectionError("BOX一覧の取得に失敗したためセットも取得できない")
+                return lounge_sets(box_result)
+        return _FromBox()
+    return None
+
+
+def merge_raw(box_raw: list[RawListing], extra_raw: list[RawListing]) -> list[RawListing]:
+    """One listing per published row: a row read by both collectors (北斎's
+    「その他」, ラウンジ's sets) keeps the category collector's reading."""
+    seen = {(x.raw_name, x.source_url, str(x.raw_price)) for x in extra_raw}
+    return [x for x in box_raw if (x.raw_name, x.source_url, str(x.raw_price)) not in seen] \
+        + list(extra_raw)
