@@ -167,7 +167,8 @@ def _check_formats(client, spec: ComparisonSpec, header: list[str]) -> list[str]
             continue
         formula = condition["values"][0]["userEnteredValue"]
         for rng in rule["ranges"]:
-            for c in range(rng["startColumnIndex"], rng["endColumnIndex"]):
+            # The API leaves out zero values (a range starting at column A).
+            for c in range(rng.get("startColumnIndex", 0), rng.get("endColumnIndex", len(header))):
                 if c in owner and f"${owner[c]}2" not in formula:
                     problems.append(f"{header[c]}: {formula}")
     return problems
@@ -206,7 +207,7 @@ def apply_store_order(client, spec: ComparisonSpec, order: tuple[str, ...]) -> d
         problems.append("values moved apart from their headings")
     problems += _check_formats(client, spec, after_header)
     if problems:
-        raise StoreOrderError(f"{spec.sheet}: store order check failed: {problems[:5]}")
+        raise StoreOrderError(f"{spec.sheet}: 列は移動済みですが確認に失敗しました: {problems[:5]}")
     return {"sheet": spec.sheet, "changed": True, "moves": len(requests),
             "from": list(current), "to": list(order)}
 
@@ -216,7 +217,11 @@ def apply_configured_order(client, specs=SPECS) -> dict:
 
     Never raises for a bad setting: it returns the warnings and moves nothing.
     A sheet that cannot be reordered is reported and the others still are."""
-    setting = read_store_order(client)
+    try:
+        setting = read_store_order(client)
+    except Exception as exc:  # e.g. the heading written twice
+        setting = {"configured": True, "order": None, "values": {},
+                   "warnings": [f"店舗表示順を読めません: {exc}"]}
     result = {"configured": setting["configured"], "warnings": setting["warnings"],
               "order": list(setting["order"] or []), "sheets": {}, "errors": {}}
     if setting["order"] is None:

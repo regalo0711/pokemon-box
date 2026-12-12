@@ -248,8 +248,8 @@ def _apply_store_order(client) -> dict:
         append_run_log(client, "店舗表示順", "warning", 0,
                        f"{warning}（前回の表示順を維持）", shop="全店舗")
     for sheet, error in result["errors"].items():
-        append_run_log(client, "店舗表示順", "error", 0,
-                       f"{sheet}: {error}（前回の表示順を維持）", shop="全店舗")
+        kept = "" if "移動済み" in error else "（前回の表示順を維持）"
+        append_run_log(client, "店舗表示順", "error", 0, f"{sheet}: {error}{kept}", shop="全店舗")
     changed = [sheet for sheet, r in result["sheets"].items() if r["changed"]]
     if changed:
         append_run_log(client, "店舗表示順", "success", len(changed),
@@ -692,6 +692,10 @@ def main() -> int:
     if args.mode == "apply-display-order":
         from .store_order import apply_display_settings
         result = apply_display_settings(live)
+        for warning in result["stores"]["warnings"]:
+            append_run_log(live, "店舗表示順", "warning", 0,
+                           f"{warning}（前回の表示順を維持）", shop="全店舗")
+            print(f"::warning::店舗表示順: {warning}")
         print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
         stores = result["stores"]
         return 1 if stores["errors"] else 0

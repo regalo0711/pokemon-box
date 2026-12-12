@@ -268,3 +268,46 @@ class HighPriceTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReviewFixTests(unittest.TestCase):
+    def test_backup_taken_before_the_setting_can_still_be_restored(self):
+        client = five_sheets()
+        document = create_backup(client)
+        add_store_order_setting(client)
+        set_numbers(client, {s: n for n, s in enumerate(REQUESTED_ORDER, start=1)})
+        apply_configured_order(client)
+        steps = plan_restore(client, document)
+        self.assertFalse([c for c in steps["changes"] if c["sheet"] == LOG_SHEET], steps["changes"])
+        restore(client, document)
+        self.assertEqual(compare(document["backup"], create_backup(client)["backup"]), [])
+        self.assertNotIn(STORE_ORDER_HEADER, client.grids[LOG_SHEET][0])
+
+    def test_migration_and_rehearsal_accept_a_reordered_sheet(self):
+        client = five_sheets()
+        add_store_order_setting(client)
+        set_numbers(client, {s: n for n, s in enumerate(REQUESTED_ORDER, start=1)})
+        apply_configured_order(client)
+        migrate(client)  # already current: must not raise
+        self.assertEqual(client.grids["BOX価格比較"][0], BOX_SPEC.headers_for(REQUESTED_ORDER))
+
+    def test_heading_written_twice_is_a_warning_and_products_are_still_sorted(self):
+        client = five_sheets()
+        add_store_order_setting(client)
+        client.grids[LOG_SHEET][0] += [""] * (14 - len(client.grids[LOG_SHEET][0]))
+        client.grids[LOG_SHEET][0][13] = STORE_ORDER_HEADER
+        result = apply_display_settings(client)
+        self.assertTrue(result["stores"]["warnings"])
+        self.assertEqual(set(result["products"]), {s.sheet for s in SPECS})
+
+    def test_a_rule_starting_at_column_a_is_read_like_the_real_api_sends_it(self):
+        client = five_sheets()
+        add_store_order_setting(client)
+        client.meta["BOX価格比較"]["rules"].append({"ranges": [{"sheetId": client.ids["BOX価格比較"],
+                                                                "endColumnIndex": 1}],
+                                                     "booleanRule": {"condition": {
+                                                         "type": "CUSTOM_FORMULA",
+                                                         "values": [{"userEnteredValue": "=$A2=\"\""}]},
+                                                         "format": {}}})
+        set_numbers(client, {s: n for n, s in enumerate(REQUESTED_ORDER, start=1)})
+        self.assertEqual(apply_configured_order(client)["errors"], {})

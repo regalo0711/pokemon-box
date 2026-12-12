@@ -16,7 +16,7 @@ from .pipeline import run_all
 from .restore import compare, plan_restore, restore
 from .export import sort_setting as sort_setting_value
 from .sheet_logging import _log_header_row, read_layout
-from .sheet_schema import (COMPARISON_COLUMNS, COMPARISON_HEADERS, COMPARISON_SHEET, LOG_SHEET,
+from .sheet_schema import (BOX_SPEC, COMPARISON_COLUMNS, COMPARISON_HEADERS, COMPARISON_SHEET, LOG_SHEET,
                            MASTER_SHEET, VISIBLE_COMPARISON_COUNT, column_letter, shop_key)
 from .shops import GROUP_PREFIXES, SHOPS
 
@@ -134,7 +134,7 @@ def rehearse(live, *, enable=("masai", "lounge"), factory=None, raw_dir=None,
     migrate(memory, enable_stores=tuple(enable))
     header = memory.grids[COMPARISON_SHEET][0]
     report["after_migration"] = {
-        "headings_match_spec": header == COMPARISON_HEADERS,
+        "headings_match_spec": BOX_SPEC.store_order_of(header) is not None,
         "columns": len(header),
         "visible": {column_letter(i): h for i, h in enumerate(header[:VISIBLE_COMPARISON_COUNT])},
         "hidden": f"{column_letter(VISIBLE_COMPARISON_COUNT)}..{column_letter(len(header) - 1)}",
@@ -213,6 +213,6 @@ def rehearse(live, *, enable=("masai", "lounge"), factory=None, raw_dir=None,
         document["backup"], create_backup(memory)["backup"])
     migrate(memory)
     report["restore"]["remigrated_headings_match_spec"] = (
-        memory.grids[COMPARISON_SHEET][0] == COMPARISON_HEADERS)
+        BOX_SPEC.store_order_of(memory.grids[COMPARISON_SHEET][0]) is not None)
     report["official_sheet_writes"] = 0  # the live client is only read above
     return report

@@ -241,7 +241,7 @@ def migrate(client, *, enable_stores: tuple[str, ...] = ()) -> dict:
     # the run log is intact, and the new layout is recognised.
     tabs = _tabs(client)
     after_rows = _grid(client, tabs, COMPARISON_SHEET)
-    if after_rows[0] != COMPARISON_HEADERS:
+    if BOX_SPEC.store_order_of(after_rows[0]) is None:
         raise RuntimeError("BOX価格比較 headings differ after migration")
     after = _by_heading(after_rows)
     if len(after) != len(before_comparison):
@@ -258,7 +258,7 @@ def migrate(client, *, enable_stores: tuple[str, ...] = ()) -> dict:
         after_settings[:_log_row(after_settings) - 1]) if r.get("店舗")}
     for old in old_stores:
         if old.get("店舗") and any(new_stores[old["店舗"]].get(h, "") != v
-                                   for h, v in old.items()):
+                                   for h, v in old.items() if h in SETTINGS_HEADERS):
             raise RuntimeError(f"store settings changed: {old['店舗']}")
     if "表示順" not in [str(v) for v in client.get_values(f"'{LOG_SHEET}'!A1:Z1")[0]]:
         raise RuntimeError("表示順 setting lost")
