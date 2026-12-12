@@ -34,11 +34,15 @@ class WorkflowScheduleTests(unittest.TestCase):
         self.assertIn("options: [none, dry-run, migrate-dry-run, migrate, publish-all, "
                       "restore-dry-run, restore, add-category-sheets, add-store-order]", WORKFLOW)
 
-    def test_scheduled_runs_publish_the_box_sheet_only(self):
-        # categories is a manual input: empty on schedule, so scheduled runs
-        # keep publishing BOX価格比較 only until another approval.
-        self.assertIn("CATEGORIES: ${{ inputs.categories }}", WORKFLOW)
-        self.assertNotIn("--categories", WORKFLOW)
+    def test_scheduled_runs_publish_every_category_in_one_job(self):
+        # Scheduled: BOX + both category sheets in the same publish-all job.
+        # Manual: only the categories typed in (empty = BOX only).
+        self.assertIn("CATEGORIES: ${{ github.event_name == 'schedule' && "
+                      "'pokemon_sets,one_piece_box' || inputs.categories }}", WORKFLOW)
+        self.assertEqual(WORKFLOW.count("CATEGORIES:"), 1)
+        self.assertNotIn("--categories", WORKFLOW)  # the pipeline reads CATEGORIES itself
+        self.assertEqual(WORKFLOW.count("cron:"), 1)  # no extra trigger
+        self.assertNotIn("push:", WORKFLOW)
 
     def test_runs_never_overlap_and_a_running_one_is_never_cancelled(self):
         block = WORKFLOW[WORKFLOW.index("concurrency:"):WORKFLOW.index("permissions:")]

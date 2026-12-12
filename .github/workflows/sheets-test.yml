@@ -150,8 +150,9 @@ jobs:
           HISTORY_SPREADSHEETS: ${{ vars.HISTORY_SPREADSHEETS }}
           PYTHONPATH: src:.
           DISCARD: ${{ inputs.discard_changes }}
-          # 追加カテゴリ（手動実行で指定したときだけ。定期実行では空 = BOXのみ）
-          CATEGORIES: ${{ inputs.categories }}
+          # 追加カテゴリ：定期実行ではBOX・ポケカセット・ワンピBOXを1ジョブで反映。
+          # 手動実行では指定したときだけ（空 = BOXのみ）
+          CATEGORIES: ${{ github.event_name == 'schedule' && 'pokemon_sets,one_piece_box' || inputs.categories }}
         run: |
           case "$STORE_MODE" in
             publish-all)
