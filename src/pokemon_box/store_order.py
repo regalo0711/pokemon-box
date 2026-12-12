@@ -1,0 +1,243 @@
+"""Store display order (店舗表示順) shared by the three comparison sheets.
+
+The operator sets an integer per store in the 店舗表示順 column of 設定・ログ
+(column K, right of 備考; the product order setting 表示順 in L1:M1 is a
+different setting and is not touched).  ON/OFF and the display order are
+independent: a store that is OFF keeps its columns.
+
+Applying an order moves only the visible store price columns of BOX価格比較,
+ポケカセット価格比較 and ワンピBOX価格比較.  A store's price groups move as one
+block (有・未開封 / 無・カット, or テープ未カット / テープカット stay next to
+each other).  Internal columns (取得日時, 取得元URL, 状態, エラー …) are
+hidden on the right and never move, and every program reads columns by their
+heading, so prices and their internal information cannot drift apart.
+
+Columns are moved whole (moveDimension): no value is rewritten.  Before and
+after, every column is compared by heading; the conditional formats are
+checked so that each store price cell is still coloured by its own store's
+状態 column.
+
+An invalid setting (blank, not a whole number ≥ 1, duplicated, missing store
+row) is reported as a warning and the sheets keep their current order, which
+is the last valid order applied.
+"""
+from __future__ import annotations
+
+import re
+
+from .sheet_logging import read_layout
+from .sheet_schema import LOG_SHEET, SPECS, ComparisonSpec, column_letter, shop_key
+from .shops import SHOPS
+
+STORE_ORDER_HEADER = "店舗表示順"
+STORE_ORDER_COLUMN = 10  # K: first free column after 備考 (J)
+# The order the sheets have today (SHOPS order).  Used as the initial values
+# so that adding the setting changes nothing on screen.
+CURRENT_ORDER = tuple(shop.shop_id for shop in SHOPS)
+# The order the operator asked for; one edit of the numbers applies it.
+REQUESTED_ORDER = ("homura", "hokusai", "masai", "lounge", "maison", "bancho", "daruma_nagano")
+
+
+class StoreOrderError(RuntimeError):
+    """The sheet cannot be reordered safely; nothing was moved."""
+
+
+def _setting_column(row1: list) -> int | None:
+    hits = [n for n, v in enumerate(row1) if str(v).strip() == STORE_ORDER_HEADER]
+    if len(hits) > 1:
+        raise ValueError("店舗表示順 heading appears more than once")
+    return hits[0] if hits else None
+
+
+def _as_order_number(value) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 1 else None
+    if isinstance(value, float) and value.is_integer() and value >= 1:
+        return int(value)
+    if isinstance(value, str) and re.fullmatch(r"\s*[1-9][0-9]*\s*", value):
+        return int(value)
+    return None
+
+
+def read_store_order(client) -> dict:
+    """{"configured", "order" (shop IDs or None), "warnings", "values"}.
+
+    ``order`` is None when the setting is absent or invalid: the caller then
+    leaves every sheet in its current order."""
+    layout = read_layout(client)
+    last = layout["log_row"] - 1
+    rows = client.get_values(f"'{LOG_SHEET}'!A1:Z{last}")
+    column = _setting_column(rows[0] if rows else [])
+    if column is None:
+        return {"configured": False, "order": None, "warnings": [], "values": {}}
+    warnings, values, numbers = [], {}, {}
+    for shop in SHOPS:
+        if shop.label not in layout["stores"]:
+            warnings.append(f"{shop.label}: 設定・ログに店舗の行がありません")
+            continue
+        row_number, _ = layout["stores"][shop.label]
+        row = rows[row_number - 1] if row_number - 1 < len(rows) else []
+        raw = row[column] if column < len(row) else ""
+        values[shop.label] = raw
+        number = _as_order_number(raw)
+        if raw in ("", None):
+            warnings.append(f"{shop.label}: 店舗表示順が空欄です")
+        elif number is None:
+            warnings.append(f"{shop.label}: 店舗表示順「{raw}」は1以上の整数ではありません")
+        else:
+            numbers[shop.shop_id] = number
+    seen: dict[int, list[str]] = {}
+    for shop in SHOPS:
+        if shop.shop_id in numbers:
+            seen.setdefault(numbers[shop.shop_id], []).append(shop.label)
+    for number, labels in sorted(seen.items()):
+        if len(labels) > 1:
+            warnings.append(f"店舗表示順 {number} が重複しています: {'・'.join(labels)}")
+    if warnings:
+        return {"configured": True, "order": None, "warnings": warnings, "values": values}
+    order = tuple(sorted(numbers, key=numbers.get))
+    return {"configured": True, "order": order, "warnings": [], "values": values}
+
+
+def add_store_order_setting(client, order=CURRENT_ORDER) -> dict:
+    """Write the 店舗表示順 heading and one number per store into column K.
+
+    Only empty cells are written; an existing setting is left as it is."""
+    layout = read_layout(client)
+    last = layout["log_row"] - 1
+    rows = client.get_values(f"'{LOG_SHEET}'!A1:Z{last}")
+    existing = _setting_column(rows[0] if rows else [])
+    if existing is not None:
+        return {"added": False, "column": column_letter(existing)}
+    col = column_letter(STORE_ORDER_COLUMN)
+    for n, row in enumerate(rows[:last], start=1):
+        if STORE_ORDER_COLUMN < len(row) and row[STORE_ORDER_COLUMN] not in ("", None):
+            raise ValueError(f"{LOG_SHEET}!{col}{n} is not empty; 店舗表示順 not added")
+    missing = [s.label for s in SHOPS if s.label not in layout["stores"]]
+    if missing:
+        raise ValueError(f"store rows missing in {LOG_SHEET}: {missing}")
+    rank = {shop_id: n for n, shop_id in enumerate(order, start=1)}
+    data = [{"range": f"'{LOG_SHEET}'!{col}1", "values": [[STORE_ORDER_HEADER]]}]
+    for shop in SHOPS:
+        row_number, _ = layout["stores"][shop.label]
+        data.append({"range": f"'{LOG_SHEET}'!{col}{row_number}",
+                     "values": [[rank[shop.shop_id]]]})
+    client.batch_update_values(data)
+    check = read_store_order(client)
+    if check["order"] != tuple(order):
+        raise RuntimeError(f"店舗表示順 read-back differs: {check}")
+    return {"added": True, "column": col, "order": list(order)}
+
+
+def _grid(client, spec: ComparisonSpec) -> tuple[dict, list[list]]:
+    props = {s["properties"]["title"]: s["properties"] for s in client.metadata()["sheets"]}
+    grid = props[spec.sheet]["gridProperties"]
+    rows = client.get_values(f"'{spec.sheet}'!A1:{column_letter(grid['columnCount'] - 1)}"
+                             f"{grid['rowCount']}")
+    return props[spec.sheet], rows
+
+
+def _columns_by_heading(rows: list[list]) -> dict[str, list]:
+    header = [str(h) for h in rows[0]]
+    out = {}
+    for c, heading in enumerate(header):
+        column = [row[c] if c < len(row) else "" for row in rows[1:]]
+        while column and column[-1] in ("", None):
+            column.pop()
+        out[heading] = column
+    return out
+
+
+def _check_formats(client, spec: ComparisonSpec, header: list[str]) -> list[str]:
+    """Each stale/error rule on a store price cell must read that store's own
+    状態 column for the same price group."""
+    sheet = client.get_structure([spec.sheet])["sheets"][0]
+    owner = {}
+    for shop in SHOPS:
+        for prefix in spec.prefixes:
+            price = spec.columns[shop_key(shop.shop_id, prefix, "price")]
+            status = spec.columns[shop_key(shop.shop_id, prefix, "status")]
+            owner[header.index(price)] = column_letter(header.index(status))
+    problems = []
+    for rule in sheet.get("conditionalFormats", []):
+        condition = rule.get("booleanRule", {}).get("condition", {})
+        if condition.get("type") != "CUSTOM_FORMULA":
+            continue
+        formula = condition["values"][0]["userEnteredValue"]
+        for rng in rule["ranges"]:
+            for c in range(rng["startColumnIndex"], rng["endColumnIndex"]):
+                if c in owner and f"${owner[c]}2" not in formula:
+                    problems.append(f"{header[c]}: {formula}")
+    return problems
+
+
+def apply_store_order(client, spec: ComparisonSpec, order: tuple[str, ...]) -> dict:
+    """Move the visible store blocks of one sheet into ``order``."""
+    props, rows = _grid(client, spec)
+    if not rows:
+        raise StoreOrderError(f"{spec.sheet} is empty")
+    header = [str(h) for h in rows[0]]
+    current = spec.store_order_of(header)
+    if current is None:
+        raise StoreOrderError(f"{spec.sheet}: headings are not the expected layout")
+    if current == tuple(order):
+        return {"sheet": spec.sheet, "changed": False, "moves": 0}
+    before = _columns_by_heading(rows)
+    first, width = spec.store_block
+    requests, cur = [], list(current)
+    for i, shop_id in enumerate(order):
+        j = cur.index(shop_id)
+        if j == i:
+            continue
+        requests.append({"moveDimension": {
+            "source": {"sheetId": props["sheetId"], "dimension": "COLUMNS",
+                       "startIndex": first + j * width, "endIndex": first + (j + 1) * width},
+            "destinationIndex": first + i * width}})
+        cur.insert(i, cur.pop(j))
+    client.batch_update(requests)
+    _, after_rows = _grid(client, spec)
+    after_header = [str(h) for h in after_rows[0]]
+    problems = []
+    if after_header != spec.headers_for(order):
+        problems.append("headings")
+    if _columns_by_heading(after_rows) != before:
+        problems.append("values moved apart from their headings")
+    problems += _check_formats(client, spec, after_header)
+    if problems:
+        raise StoreOrderError(f"{spec.sheet}: store order check failed: {problems[:5]}")
+    return {"sheet": spec.sheet, "changed": True, "moves": len(requests),
+            "from": list(current), "to": list(order)}
+
+
+def apply_configured_order(client, specs=SPECS) -> dict:
+    """Read 店舗表示順 and apply it to every comparison sheet that exists.
+
+    Never raises for a bad setting: it returns the warnings and moves nothing.
+    A sheet that cannot be reordered is reported and the others still are."""
+    setting = read_store_order(client)
+    result = {"configured": setting["configured"], "warnings": setting["warnings"],
+              "order": list(setting["order"] or []), "sheets": {}, "errors": {}}
+    if setting["order"] is None:
+        return result
+    titles = {s["properties"]["title"] for s in client.metadata()["sheets"]}
+    for spec in specs:
+        if spec.sheet not in titles:
+            continue
+        try:
+            result["sheets"][spec.sheet] = apply_store_order(client, spec, setting["order"])
+        except Exception as exc:
+            result["errors"][spec.sheet] = f"{type(exc).__name__}: {exc}"
+    return result
+
+
+def apply_display_settings(client, specs=SPECS) -> dict:
+    """Manual run without collecting prices: store order, then product order
+    (表示順) on every comparison sheet that exists."""
+    from .export import sort_comparison
+
+    stores = apply_configured_order(client, specs)
+    titles = {s["properties"]["title"] for s in client.metadata()["sheets"]}
+    products = {spec.sheet: sort_comparison(client, spec) for spec in specs if spec.sheet in titles}
+    return {"stores": stores, "products": products}

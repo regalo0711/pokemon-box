@@ -15,7 +15,7 @@ changed.  Running it again on a migrated workbook does nothing.
 """
 import re
 
-from .sheet_schema import (COMPARISON_COLUMNS, COMPARISON_HEADERS, COMPARISON_SHEET,
+from .sheet_schema import (BOX_SPEC, COMPARISON_COLUMNS, COMPARISON_HEADERS, COMPARISON_SHEET,
                            LEGACY_SETTINGS_HEADERS, LOG_HEADERS, LOG_SHEET, MIN_COLUMN_WIDTHS,
                            SETTINGS_HEADERS, VISIBLE_COMPARISON_COUNT, column_letter,
                            shop_key)
@@ -99,7 +99,8 @@ def plan(client) -> dict:
     comparison = _grid(client, tabs, COMPARISON_SHEET)
     settings = _grid(client, tabs, LOG_SHEET)
     header = comparison[0] if comparison else []
-    if header == COMPARISON_HEADERS:
+    if BOX_SPEC.store_order_of(header) is not None:
+        # Current layout; the store blocks may be in the operator's 店舗表示順.
         comparison_step = None
     elif len(header) == len(LEGACY_COMPARISON_HEADERS) == len(set(header)) \
             and set(header) == set(LEGACY_COMPARISON_HEADERS):

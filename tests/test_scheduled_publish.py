@@ -30,9 +30,9 @@ class WorkflowScheduleTests(unittest.TestCase):
         for name in ("publish_homura", "sort_only", "store_mode", "backup_run_id",
                      "discard_changes"):
             self.assertIn(f"      {name}:", WORKFLOW)
-        # Every earlier option is kept; add-category-sheets is the only addition.
+        # Every earlier option is kept; add-category-sheets and add-store-order are added.
         self.assertIn("options: [none, dry-run, migrate-dry-run, migrate, publish-all, "
-                      "restore-dry-run, restore, add-category-sheets]", WORKFLOW)
+                      "restore-dry-run, restore, add-category-sheets, add-store-order]", WORKFLOW)
 
     def test_scheduled_runs_publish_the_box_sheet_only(self):
         # categories is a manual input: empty on schedule, so scheduled runs

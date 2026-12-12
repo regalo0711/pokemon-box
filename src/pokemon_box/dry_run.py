@@ -94,7 +94,7 @@ def _category_report(memory, result) -> dict:
         if spec.sheet in memory.grids:
             header, rows = _rows(memory, spec.sheet)
             entry["columns"] = len(header)
-            entry["headings_ok"] = header == spec.headers
+            entry["headings_ok"] = spec.store_order_of(header) is not None
             entry["rows"] = len(rows)
             entry["hidden_from"] = min(memory.meta[spec.sheet]["hidden_columns"], default=None)
             prices = {}

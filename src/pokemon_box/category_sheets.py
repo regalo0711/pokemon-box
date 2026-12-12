@@ -48,7 +48,7 @@ def plan(client, specs=CATEGORY_SPECS) -> dict:
             continue
         width = tabs[spec.sheet]["gridProperties"]["columnCount"]
         header = client.get_values(f"'{spec.sheet}'!A1:{column_letter(width - 1)}1")
-        if not header or [str(h) for h in header[0]] != spec.headers:
+        if not header or spec.store_order_of(header[0]) is None:
             raise ValueError(f"{spec.sheet} exists with other headings; not changed")
         present.append(spec.sheet)
     return {"create": create, "present": present}

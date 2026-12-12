@@ -69,10 +69,11 @@ class MemorySheets:
     def from_backup(cls, body: dict) -> "MemorySheets":
         """A full in-memory copy (values, formulas, layout, formats) of a backup."""
         sheets = body["sheets"]
-        client = cls({name: copy.deepcopy(sheets[name]["values"]) for name in SHEETS},
-                     column_counts={name: sheets[name]["column_count"] for name in SHEETS})
+        names = list(sheets)  # the three sheets and any backed-up category sheet
+        client = cls({name: copy.deepcopy(sheets[name]["values"]) for name in names},
+                     column_counts={name: sheets[name]["column_count"] for name in names})
         client.title = body.get("title", "dry-run")
-        for name in SHEETS:
+        for name in names:
             sheet = sheets[name]
             client.ids[name] = sheet["sheet_id"]
             client.row_counts[name] = sheet["row_count"]

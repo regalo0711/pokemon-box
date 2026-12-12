@@ -78,6 +78,45 @@ class ComparisonSpec:
         return tuple(prefix for prefix, _, _ in self.groups)
 
     @property
+    def store_block(self) -> tuple[int, int]:
+        """(first column, width per store) of the visible store price columns."""
+        first = self.headers.index(self.columns[shop_key(SHOPS[0].shop_id, self.prefixes[0], "price")])
+        return first, len(self.prefixes)
+
+    def store_headings(self, shop) -> list[str]:
+        return [self.columns[shop_key(shop.shop_id, p, "price")] for p in self.prefixes]
+
+    def headers_for(self, order) -> list[str]:
+        """Headings with the visible store blocks in ``order`` (shop IDs).
+
+        Only the visible price columns move; each store keeps its price
+        groups next to each other.  Hidden internal columns never move."""
+        first, width = self.store_block
+        by_id = {shop.shop_id: shop for shop in SHOPS}
+        if sorted(order) != sorted(by_id):
+            raise ValueError(f"store order must list every store once: {order}")
+        blocks = [h for shop_id in order for h in self.store_headings(by_id[shop_id])]
+        headers = self.headers
+        return headers[:first] + blocks + headers[first + width * len(SHOPS):]
+
+    def store_order_of(self, header) -> tuple[str, ...] | None:
+        """The store order of a sheet header, or None if it is not this
+        sheet's layout with the store blocks in some order."""
+        first, width = self.store_block
+        header = [str(h) for h in header]
+        by_heading = {tuple(self.store_headings(shop)): shop.shop_id for shop in SHOPS}
+        order = []
+        for n in range(len(SHOPS)):
+            block = tuple(header[first + n * width:first + (n + 1) * width])
+            if block not in by_heading:
+                return None
+            order.append(by_heading[block])
+        order = tuple(order)
+        if len(set(order)) != len(SHOPS) or header != self.headers_for(order):
+            return None
+        return order
+
+    @property
     def price_fields(self) -> list[str]:
         return ([f"{p}_{kind}" for p in self.prefixes for kind in ("highest", "median")] +
                 [shop_key(s.shop_id, p, "price") for s in SHOPS for p in self.prefixes])

@@ -79,12 +79,22 @@ def run_source() -> dict:
         if os.environ.get(env)}
 
 
+def backup_sheet_names(client) -> list[str]:
+    """The three operational sheets plus every added comparison sheet present
+    (ポケカセット価格比較, ワンピBOX価格比較): up to all five sheets."""
+    from .sheet_schema import CATEGORY_SPECS
+    titles = {s["properties"]["title"] for s in client.metadata()["sheets"]}
+    return list(SHEETS) + [spec.sheet for spec in CATEGORY_SPECS if spec.sheet in titles]
+
+
 def create_backup(client, *, now: datetime | None = None, source: dict | None = None) -> dict:
-    """Read everything needed to restore the three sheets (read-only)."""
+    """Read everything needed to restore the sheets (read-only): the three
+    operational sheets and the added comparison sheets that exist."""
     try:
-        structure = client.get_structure(list(SHEETS))
+        names = backup_sheet_names(client)
+        structure = client.get_structure(names)
         sheets = {s["properties"]["title"]: s for s in structure["sheets"]}
-        missing = set(SHEETS) - set(sheets)
+        missing = set(names) - set(sheets)
         if missing:
             raise BackupError(f"sheets missing from backup: {sorted(missing)}")
         body = {"format": FORMAT_VERSION,
@@ -92,7 +102,7 @@ def create_backup(client, *, now: datetime | None = None, source: dict | None = 
                 "title": structure.get("properties", {}).get("title", ""),
                 "source": source or {},
                 "sheets": {}}
-        for name in SHEETS:
+        for name in names:
             grid = sheets[name]["properties"]["gridProperties"]
             a1 = f"'{name}'!A1:{column_letter(grid['columnCount'] - 1)}{grid['rowCount']}"
             values = client.get_values(a1)

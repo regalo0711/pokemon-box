@@ -22,7 +22,7 @@ from .sheet_logging import (COUNT_HEADINGS, LABEL_COUNT_KIND, append_run_log,
                             check_count_drop, previous_label_counts, read_layout,
                             store_settings, update_store_status)
 from .shops import SHOPS, Shop
-from .sheet_schema import SPEC_BY_KEY, ComparisonSpec
+from .sheet_schema import LOG_SHEET, SPEC_BY_KEY, ComparisonSpec
 
 
 @dataclass
@@ -223,7 +223,8 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
         elif "skipped" in result:
             append_run_log(client, "カテゴリ未設定", "info", 0,
                            f"{spec.sheet}: {result['skipped']}", shop="全店舗")
-    return {"publish": summary, "categories": category_summaries,
+    store_order = _apply_store_order(client) if (summary is not None or category_summaries) else None
+    return {"publish": summary, "categories": category_summaries, "store_order": store_order,
             "stores": {label: {"state": o.state, "detail": o.detail, "counts": o.counts,
                                "failures": o.failures,
                                "warnings": [w.detail for w in o.warnings],
@@ -232,6 +233,28 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
                                "category_counts": o.category_counts,
                                "category_failures": o.category_failures}
                        for label, o in outcomes.items()}}
+
+
+def _apply_store_order(client) -> dict:
+    """Apply 店舗表示順 after publishing.  Never stops the run: a bad setting
+    or a sheet that cannot be reordered is logged and the order is kept."""
+    from .store_order import apply_configured_order
+    try:
+        result = apply_configured_order(client)
+    except Exception as exc:
+        result = {"configured": None, "warnings": [], "sheets": {},
+                  "errors": {LOG_SHEET: f"{type(exc).__name__}: {exc}"}}
+    for warning in result["warnings"]:
+        append_run_log(client, "店舗表示順", "warning", 0,
+                       f"{warning}（前回の表示順を維持）", shop="全店舗")
+    for sheet, error in result["errors"].items():
+        append_run_log(client, "店舗表示順", "error", 0,
+                       f"{sheet}: {error}（前回の表示順を維持）", shop="全店舗")
+    changed = [sheet for sheet, r in result["sheets"].items() if r["changed"]]
+    if changed:
+        append_run_log(client, "店舗表示順", "success", len(changed),
+                       f"{'・'.join(changed)} に反映: {result['order']}", shop="全店舗")
+    return result
 
 
 def _merged_listings(box_raw, categories) -> list:
@@ -493,7 +516,7 @@ def _shop_id(label: str) -> str:
 
 
 MODES = ("dry-run", "publish", "migrate-dry-run", "backup", "migrate", "restore-dry-run",
-         "restore", "add-category-sheets")
+         "restore", "add-category-sheets", "add-store-order", "apply-display-order")
 
 
 def migrate_with_backup(client, backup_dir: Path, *, now=None) -> dict:
@@ -541,6 +564,34 @@ def add_category_sheets_from_backup(client, path: Path) -> dict:
     result = add_category_sheets(client)
     if compare(backup, create_backup(client)["backup"]):
         raise RuntimeError("the three existing sheets changed while adding category sheets")
+    return {"backup": str(path), **result}
+
+
+def add_store_order_from_backup(client, path: Path) -> dict:
+    """Add the 店舗表示順 column (K of 設定・ログ) with the current order, only
+    if the saved backup still equals the sheets.  Nothing else changes."""
+    from .backup import BackupError, create_backup, load_backup
+    from .restore import compare
+    from .store_order import add_store_order_setting
+
+    backup = load_backup(path)
+    changed = compare(backup, create_backup(client)["backup"])
+    if changed:
+        raise BackupError(f"sheet changed after the backup ({changed[:3]}); take a new backup")
+    result = add_store_order_setting(client)
+    after = create_backup(client)["backup"]
+    other = [p for p in compare(backup, after) if p != f"{LOG_SHEET}: values"]
+    from .store_order import STORE_ORDER_COLUMN
+
+    def without_k(rows):
+        return [[v for c, v in enumerate(row) if c != STORE_ORDER_COLUMN] for row in rows]
+    if compare({"sheets": {LOG_SHEET: {**backup["sheets"][LOG_SHEET],
+                                       "values": without_k(backup["sheets"][LOG_SHEET]["values"])}}},
+               {"sheets": {LOG_SHEET: {**after["sheets"][LOG_SHEET],
+                                       "values": without_k(after["sheets"][LOG_SHEET]["values"])}}}):
+        other.append(f"{LOG_SHEET}: cells outside 店舗表示順")
+    if other:
+        raise RuntimeError(f"unexpected change while adding 店舗表示順: {other}")
     return {"backup": str(path), **result}
 
 
@@ -628,6 +679,22 @@ def main() -> int:
             return 2
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
+    if args.mode == "add-store-order":
+        if not args.backup:
+            parser.error("--backup (from --mode backup, already uploaded) is required")
+        try:
+            result = add_store_order_from_backup(live, args.backup)
+        except BackupError as exc:
+            print(f"店舗表示順 not added: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    if args.mode == "apply-display-order":
+        from .store_order import apply_display_settings
+        result = apply_display_settings(live)
+        print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
+        stores = result["stores"]
+        return 1 if stores["errors"] else 0
     if args.mode == "migrate":
         if not args.backup:
             parser.error("--backup (from --mode backup, already uploaded) is required")
