@@ -16,7 +16,7 @@ import re
 
 from .models import (FetchStatus, PriceGroup, PriceRecord, comparison_condition,
                      output_group)
-from .normalize import match_key, normalize_condition, normalize_name
+from .normalize import loose_match_key, normalize_condition, normalize_name
 from .safety import validate_batch
 from .sheet_schema import (BOX_SPEC, COMPARISON_COLUMNS, COMPARISON_SHEET, LOG_SHEET,
                            MASTER_COLUMNS, MASTER_SHEET, SORT_OPTIONS,
@@ -177,7 +177,10 @@ def _append_updates(updates: list[dict], sheet: str, row_number: int,
 
 
 def _master_lookup(master_rows: list[list[object]], indexes: dict[str, int]):
-    """Exact names and looser match keys from typed master names/aliases."""
+    """Exact names and looser match keys from typed master names/aliases.
+
+    A name whose match key is generic (see ``normalize.loose_match_key``)
+    is registered for exact matching only."""
     by_id = {}
     by_name = defaultdict(set)
     by_key = defaultdict(set)
@@ -201,7 +204,8 @@ def _master_lookup(master_rows: list[list[object]], indexes: dict[str, int]):
         for name in names:
             if isinstance(name, str) and name.strip():
                 by_name[(game, kind, normalize_name(name))].add(pid)
-                key = match_key(name)
+                # A generic key (empty, or only 第N弾) is exact-match only.
+                key = loose_match_key(name)
                 if key:
                     by_key[(game, kind, key)].add(pid)
     return by_id, by_name, by_key
@@ -240,7 +244,7 @@ def _resolve_records(records: list[PriceRecord], master_by_id: dict,
         elif len(candidates) > 1:
             raise ValueError(f"ambiguous master title: {record.product_name}")
         else:
-            fuzzy = keys.get((*key[:2], match_key(record.product_name)), set())
+            fuzzy = keys.get((*key[:2], loose_match_key(record.product_name)), set())
             if len(fuzzy) > 1:
                 out.ambiguous.append(record)
                 continue
@@ -467,9 +471,9 @@ def publish_prices(client, runs: list[ShopRun], spec: ComparisonSpec = BOX_SPEC)
         # this run (same match key, exactly one candidate) joins that row.
         unmatched = []
         for r in res.unmatched:
-            # An empty match key (a name made only of generic words, e.g.
-            # サン&ムーン) never joins anything.
-            key = match_key(r.product_name)
+            # An empty or generic match key (a name made only of generic
+            # words, e.g. サン&ムーン, or only 第N弾) never joins anything.
+            key = loose_match_key(r.product_name)
             pids = new_by_key.get((r.game_type, r.product_type, key), set()) if key else set()
             if len(pids) == 1:
                 r = replace(r, product_name=candidates[next(iter(pids))]["normalized_name"])
@@ -512,7 +516,7 @@ def publish_prices(client, runs: list[ShopRun], spec: ComparisonSpec = BOX_SPEC)
         if new_unmatched:
             for pid, row in snapshot_rows(new_unmatched, spec).items():
                 candidates.setdefault(pid, row)
-                key = match_key(row["normalized_name"])
+                key = loose_match_key(row["normalized_name"])
                 if key:
                     new_by_key[(row["game_type"], row["product_type"], key)].add(pid)
 

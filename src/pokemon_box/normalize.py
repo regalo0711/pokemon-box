@@ -68,3 +68,18 @@ def match_key(name: str) -> str:
     if "dx" in value:  # edition marker in any position -> one trailing "dx"
         value = value.replace("dx", "") + "dx"
     return value
+
+
+# A match key made only of a set ordinal (第1弾, 第2弾 ...) names no product
+# by itself: 旧裏, ADV, e and ジム all have a 「第1弾」.  Such names are
+# matched exactly (normalize_name) and never by key.
+_GENERIC_KEY = re.compile(r"(?:第\d+弾)?")
+
+
+def loose_match_key(name: str) -> str:
+    """``match_key`` for loose matching, or "" when the key is too generic.
+
+    Empty keys (names made only of series/pack words, e.g. サン&ムーン) and
+    ordinal-only keys (第1弾 拡張パック -> 第1弾) are exact-match only."""
+    key = match_key(name)
+    return "" if _GENERIC_KEY.fullmatch(key) else key
