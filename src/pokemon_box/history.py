@@ -96,10 +96,29 @@ def jst(value: datetime | str) -> str:
     return value.astimezone(JST).isoformat(timespec="seconds")
 
 
+PERIOD = re.compile(r"(\d{4})(上期|下期|Q[1-4])")
+
+
 def period_of(month: str) -> str:
-    """'2027-03' → '2027上期', '2027-07' → '2027下期'."""
+    """Default half-year period: '2027-03' → '2027上期', '2027-07' → '2027下期'."""
     year, mon = month.split("-")
     return f"{year}{'上期' if int(mon) <= 6 else '下期'}"
+
+
+def months_of(period: str) -> set[str]:
+    """Months a period covers: 2027上期 = 01-06, 2027下期 = 07-12, 2027Q2 = 04-06."""
+    match = PERIOD.fullmatch(period)
+    if not match:
+        raise HistoryDestinationError(f"unknown period {period!r} (例: 2027上期、2027Q1)")
+    year, part = match.groups()
+    first = {"上期": 1, "下期": 7}.get(part) or 3 * int(part[1]) - 2
+    length = 3 if part.startswith("Q") else 6
+    return {f"{year}-{m:02d}" for m in range(first, first + length)}
+
+
+def period_for(table: dict[str, str], month: str) -> str | None:
+    """The configured period (half year or quarter) that covers ``month``."""
+    return next((p for p in table if month in months_of(p)), None)
 
 
 def _key(shop_id: str, raw_name: str, raw_condition: str, group: str, status: str,
@@ -247,17 +266,23 @@ def load_csv(folder: Path) -> tuple[list[dict], list[dict]]:
 
 # --- destination -----------------------------------------------------------
 def destinations(text: str, *, official_id: str) -> dict[str, str]:
-    """GitHub variable HISTORY_SPREADSHEETS: {"2026下期": "<ID>", ...}."""
+    """GitHub variable HISTORY_SPREADSHEETS: {"2026下期": "<ID>", "2027Q1": "<ID>", ...}.
+
+    Half years and quarters can be mixed (no month in two periods), so the
+    file can be switched to quarters by settings alone."""
     try:
         table = json.loads(text)
     except json.JSONDecodeError as exc:
         raise HistoryDestinationError(f"HISTORY_SPREADSHEETS is not JSON: {exc}") from exc
     if not isinstance(table, dict) or not table:
         raise HistoryDestinationError("HISTORY_SPREADSHEETS must map 期 to a spreadsheet ID")
-    out = {}
+    out, covered = {}, {}
     for period, sheet_id in table.items():
-        if not re.fullmatch(r"\d{4}(上期|下期)", str(period)):
-            raise HistoryDestinationError(f"unknown period {period!r} (例: 2027上期)")
+        for month in months_of(str(period)):
+            if month in covered:
+                raise HistoryDestinationError(
+                    f"{covered[month]} と {period} が同じ月（{month}）を含んでいます")
+            covered[month] = period
         if not isinstance(sheet_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{20,}", sheet_id):
             raise HistoryDestinationError(f"{period}: not a spreadsheet ID")
         if sheet_id == official_id:
@@ -269,14 +294,14 @@ def destinations(text: str, *, official_id: str) -> dict[str, str]:
 
 
 def next_period_warning(table: dict[str, str], month: str, today: datetime) -> str:
-    """Warn two weeks ahead when the next half year has no file yet."""
-    year, mon = int(month[:4]), int(month[5:])
-    start = datetime(year + (mon > 6), 7 if mon <= 6 else 1, 1, tzinfo=JST)
-    upcoming = period_of(start.strftime("%Y-%m"))
-    if start - today <= timedelta(days=14) and upcoming not in table:
-        return (f"{upcoming}の履歴ファイルが未設定です（{start:%Y-%m-%d}から必要）。"
-                f"「{TITLE_PREFIX}{upcoming}」を作成・共有し、HISTORY_SPREADSHEETSに追加してください")
-    return ""
+    """Warn two weeks ahead when the coming month has no file yet."""
+    ahead = (today + timedelta(days=14)).astimezone(JST).strftime("%Y-%m")
+    if ahead <= month or period_for(table, ahead):
+        return ""
+    upcoming = period_of(ahead)
+    return (f"{ahead}以降の履歴ファイルが未設定です（{ahead}-01から必要）。"
+            f"「{TITLE_PREFIX}{upcoming}」（四半期なら「{TITLE_PREFIX}{ahead[:4]}Q"
+            f"{(int(ahead[5:]) + 2) // 3}」）を作成・共有し、HISTORY_SPREADSHEETSに追加してください")
 
 
 @dataclass
@@ -379,10 +404,10 @@ def publish(folder: Path, *, config: str, official_id: str, client_for, today=No
     observations, runs = load_csv(folder)
     month = month_of(runs, observations)
     table = destinations(config, official_id=official_id)
-    period = period_of(month)
-    if period not in table:
+    period = period_for(table, month)
+    if period is None:
         raise HistoryDestinationError(
-            f"{period}の履歴ファイルがHISTORY_SPREADSHEETSに設定されていません")
+            f"{month}（{period_of(month)}）の履歴ファイルがHISTORY_SPREADSHEETSに設定されていません")
     result = append(client_for(table[period]), observations, runs,
                     expected_title=f"{TITLE_PREFIX}{period}", month=month).as_dict()
     warning = next_period_warning(table, month, today or datetime.now(JST))

@@ -2,7 +2,7 @@
 
 Sources, in the order given:
 
-* a collected-data folder (artifact, unzipped, or a local copy): raw/collected.json
+* a collected-data folder or its artifact zip (work/artifacts/<run ID>/collected-data.zip): raw/collected.json
   and, when present, matched/matched.csv — the matching done at that time is
   kept as it was (記録区分 「取込（取得時の照合）」);
 * a folder of collector CLI output (<store>.json, PriceRecord lists) — these
@@ -58,7 +58,23 @@ def _run_id(run: dict, fetched: list[str]) -> str:
     return "local-" + first.strftime("%Y%m%dT%H%M%SZ")
 
 
-def from_collected(folder: Path) -> tuple[dict, list[dict], list[dict] | None, str]:
+def _run_hint(path: Path) -> str:
+    """A GitHub run ID taken from the folder names (work/artifacts/<run ID>/…)."""
+    return next((part for part in reversed(path.parts) if part.isdigit() and len(part) >= 8), "")
+
+
+def _unzip(archive: Path, target: Path) -> Path:
+    """Extract an artifact zip (only plain relative paths) into ``target``."""
+    import zipfile
+    with zipfile.ZipFile(archive) as zf:
+        for name in zf.namelist():
+            if name.startswith(("/", "\\")) or ".." in Path(name).parts:
+                raise ValueError(f"unsafe path in {archive.name}: {name}")
+        zf.extractall(target)
+    return target
+
+
+def from_collected(folder: Path, hint: str = "") -> tuple[dict, list[dict], list[dict] | None, str]:
     document = json.loads((folder / "raw" / "collected.json").read_text(encoding="utf-8"))
     stores = []
     for shop in SHOPS:
@@ -73,6 +89,8 @@ def from_collected(folder: Path) -> tuple[dict, list[dict], list[dict] | None, s
                        "store_updated_at": info.get("store_updated_at", ""),
                        "store_updated_text": info.get("store_updated_text", "")})
     run = dict(document.get("run") or {})
+    if not run.get("run_id") and hint:
+        run["run_id"] = hint
     run["run_id"] = _run_id(run, [s["fetched_at"] for s in stores if s["fetched_at"]])
     run.setdefault("mode", "")
     resolution = _read_matched(folder / "matched" / "matched.csv")
@@ -122,10 +140,15 @@ def import_runs(sources: list[Path], out_dir: Path, *, reference: Path | None = 
     """Write history/ folders under ``out_dir/<run_id>/``; return a report."""
     seen: set[tuple[str, str]] = set()
     report = {"imported": [], "skipped": []}
-    for source in sources:
+    import tempfile
+    scratch = tempfile.TemporaryDirectory()
+    for number, source in enumerate(sources):
+        hint, origin = _run_hint(source), source
         try:
+            if source.suffix == ".zip":
+                source = _unzip(source, Path(scratch.name) / str(number))
             if (source / "raw" / "collected.json").exists():
-                run, stores, resolution, kind = from_collected(source)
+                run, stores, resolution, kind = from_collected(source, hint)
             elif reference is not None and any(source.glob("*.json")):
                 run, stores, resolution, kind = from_records(source, reference)
                 found = {s["shop_id"] for s in stores}
@@ -136,14 +159,14 @@ def import_runs(sources: list[Path], out_dir: Path, *, reference: Path | None = 
             else:
                 report["skipped"].append({"source": str(source), "reason": "対応する形式のデータなし"})
                 continue
-        except (OSError, ValueError, KeyError) as exc:
-            report["skipped"].append({"source": str(source), "reason": f"{type(exc).__name__}: {exc}"})
+        except (OSError, ValueError, KeyError, __import__("zipfile").BadZipFile) as exc:
+            report["skipped"].append({"source": str(origin), "reason": f"{type(exc).__name__}: {exc}"})
             continue
         fresh = []
         for store in stores:
             key = (store["shop_id"], store["fetched_at"])
             if store["fetched_at"] and key in seen:
-                report["skipped"].append({"source": str(source), "store": store["shop_id"],
+                report["skipped"].append({"source": str(origin), "store": store["shop_id"],
                                           "reason": "同じ取得結果を取込済み（同一の取得日時）"})
                 continue
             seen.add(key)
@@ -152,9 +175,10 @@ def import_runs(sources: list[Path], out_dir: Path, *, reference: Path | None = 
             continue
         observations, runs = history.build(run, fresh, resolution, source_kind=kind)
         folder = history.save_csv(out_dir / run["run_id"], observations, runs)
-        report["imported"].append({"source": str(source), "run_id": run["run_id"],
+        report["imported"].append({"source": str(origin), "run_id": run["run_id"],
                                    "kind": kind, "stores": [s["shop_id"] for s in fresh],
                                    "rows": len(observations), "folder": str(folder)})
+    scratch.cleanup()
     return report
 
 

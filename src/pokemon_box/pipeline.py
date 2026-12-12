@@ -202,7 +202,8 @@ def _save_history(raw_dir: Path, run_info: dict | None, outcomes: dict, collecte
     from . import history
     try:
         info = dict(run_info or {})
-        info.setdefault("run_id", "local-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
+        if not info.get("run_id"):
+            info["run_id"] = "local-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         stores = []
         for shop in SHOPS:
             outcome = outcomes.get(shop.label)

@@ -330,6 +330,24 @@ class AppendTests(unittest.TestCase):
                           "観測_2026-11", "観測_2026-12"])
         self.assertEqual(sorted(files[H2027].sheets), ["シート1", "実行記録_2027-01", "観測_2027-01"])
 
+    def test_quarters_can_replace_half_years_by_settings_only(self):
+        table = history.destinations(json.dumps({"2026下期": H2026, "2027Q1": H2027,
+                                                 "2027Q2": "HISTORY_2027Q2_ID_0123456789abcd"}),
+                                     official_id=OFFICIAL)
+        self.assertEqual([history.period_for(table, m) for m in ("2026-12", "2027-03", "2027-04")],
+                         ["2026下期", "2027Q1", "2027Q2"])
+        with self.assertRaisesRegex(history.HistoryDestinationError, "同じ月"):
+            history.destinations(json.dumps({"2027上期": H2026, "2027Q2": H2027}),
+                                 official_id=OFFICIAL)
+        files = {H2027: FakeHistorySheet("BOX買取価格履歴_2027Q1")}
+        client = workbook(master_row("ブラックボルト", "ブラックボルト"))
+        at = datetime(2027, 2, 1, 0, 7, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            run_stores(client, {"homura": homura_listing_result(at)}, tmp)
+            result = history.publish(Path(tmp) / "history", config=json.dumps(
+                {"2027Q1": H2027}), official_id=OFFICIAL, client_for=files.__getitem__, today=at)
+        self.assertEqual(result["file"], "BOX買取価格履歴_2027Q1")
+
     def test_a_missing_next_half_year_is_warned_two_weeks_ahead(self):
         table = {"2026下期": H2026}
         self.assertIn("2027上期", history.next_period_warning(
@@ -404,6 +422,23 @@ class ImportTests(unittest.TestCase):
         strip = lambda rows: [{k: v for k, v in r.items() if k != "source_kind"} for r in rows]  # noqa
         self.assertEqual(strip(observations), strip(live))
         self.assertEqual(observations[0]["observed_at"], "2026-12-11T09:00:00+09:00")
+
+    def test_an_artifact_zip_is_read_with_the_run_id_of_its_folder(self):
+        import shutil
+        client = workbook(master_row("ブラックボルト", "ブラックボルト"))
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp, "collected-data")
+            run_stores(client, {"homura": homura_listing_result()}, data, run_id="")
+            document = json.loads((data / "raw/collected.json").read_text(encoding="utf-8"))
+            document["run"].pop("run_id", None)  # older artifacts may not carry it
+            (data / "raw/collected.json").write_text(json.dumps(document), encoding="utf-8")
+            folder = Path(tmp, "artifacts", "48741062611")
+            folder.mkdir(parents=True)
+            shutil.make_archive(str(folder / "collected-data"), "zip", data)
+            report = history_import.import_runs([folder / "collected-data.zip"], Path(tmp, "out"))
+            observations, _ = history.load_csv(Path(tmp, "out", "48741062611", "history"))
+        self.assertEqual(report["imported"][0]["run_id"], "48741062611")
+        self.assertEqual(observations[0]["source_kind"], history_import.AT_THE_TIME)
 
     def test_rows_without_a_fetch_time_are_not_imported(self):
         with tempfile.TemporaryDirectory() as tmp:
