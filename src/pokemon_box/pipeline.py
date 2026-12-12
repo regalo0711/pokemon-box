@@ -721,20 +721,31 @@ def main() -> int:
     if args.mode == "publish":
         from .backup import run_source
         info = {**run_source(), "mode": "publish"}
+        token = os.environ["ACCESS_TOKEN"]
+
+        def keep_history():
+            # The run's history CSV is written before the 設定・ログ entries, so
+            # it is saved even when a later sheet write stops the run.
+            state, detail, saved = save_history(
+                args.raw_dir, config=os.environ.get("HISTORY_SPREADSHEETS", ""),
+                official_id=live.spreadsheet_id, required=args.require_history,
+                client_for=lambda sheet_id: SheetsClient(sheet_id, token))
+            try:
+                report_history(state, detail, saved, live)
+            except Exception as exc:
+                print(f"::warning title=価格履歴の記録未完了::{state}: {detail} ({type(exc).__name__})")
+            return state
+
         try:
             result = run_all(live, only=only, raw_dir=args.raw_dir, run_info=info,
                              categories=categories)
         except Exception as exc:  # the sheet write stopped: the job fails
             report_to_actions(None, error=f"{type(exc).__name__}: {exc}")
+            keep_history()
             raise
         print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
         failed = report_to_actions(result)
-        token = os.environ["ACCESS_TOKEN"]
-        state, detail, saved = save_history(
-            args.raw_dir, config=os.environ.get("HISTORY_SPREADSHEETS", ""),
-            official_id=live.spreadsheet_id, required=args.require_history,
-            client_for=lambda sheet_id: SheetsClient(sheet_id, token))
-        report_history(state, detail, saved, live)
+        state = keep_history()
         code = 0
         if args.fail_on_store_error and failed:
             print(f"::error title=店舗・カテゴリの取得失敗::{'、'.join(failed)}（他店舗は反映済み）")
