@@ -29,7 +29,7 @@ from pathlib import Path
 
 from .export import _master_lookup
 from .models import FetchStatus, PriceRecord, make_record
-from .normalize import match_key, normalize_name
+from .normalize import loose_match_key, normalize_name
 from .sheet_schema import MASTER_COLUMNS, header_index
 
 # 確認状態
@@ -157,7 +157,7 @@ def match_listings(listings: list[SnsListing], master_rows: list[list[object]],
     for item in listings:
         ids = by_name.get((game_type, product_type, normalize_name(item.raw_name)), set())
         if not ids:
-            ids = by_key.get((game_type, product_type, match_key(item.raw_name)), set())
+            ids = by_key.get((game_type, product_type, loose_match_key(item.raw_name)), set())
         if len(ids) == 1:
             pid = next(iter(ids))
             out.append(replace(item, match=MATCHED,
