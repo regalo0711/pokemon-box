@@ -78,6 +78,11 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
                 warnings += check_count_drop(
                     {scope(k): v for k, v in previous.items() if k in extra},
                     {scope(k): v for k, v in extra.items()}, settings["threshold"])
+            if shop.raw_only_reason:
+                # Raw data only: nothing is compared, counted or written.
+                result = CollectionResult([], {}, result.fetched_at, result.failures,
+                                          result.raw)
+                warnings = []
             item_errors = [r for r in result.records if r.status == FetchStatus.ERROR]
             over_limit = [r for r in result.records if r.status == FetchStatus.OVER_LIMIT]
         except Exception as exc:  # one store's crash never stops the others
@@ -91,8 +96,10 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
                                                    "シュリンクなし": reason}, started))
             continue
         state = "warning" if warnings or result.failures or item_errors else "success"
-        collected[shop.shop_id] = {"state": state, "detail": "", "result": result}
-        outcomes[shop.label] = StoreOutcome(shop.label, state, counts=result.counts,
+        detail = (f"原データのみ保存（{len(result.raw)}件）: {shop.raw_only_reason}"
+                  if shop.raw_only_reason else "")
+        collected[shop.shop_id] = {"state": state, "detail": detail, "result": result}
+        outcomes[shop.label] = StoreOutcome(shop.label, state, detail, counts=result.counts,
                                             failures=result.failures, warnings=warnings,
                                             item_errors=item_errors, over_limit=over_limit)
         context[shop.label] = (settings, result.fetched_at)
@@ -144,8 +151,11 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
             append_run_log(client, "取得失敗", "error", 0, outcome.detail, shop=label)
             continue
         total = sum(outcome.counts.values())
-        append_run_log(client, "全件取得", outcome.state, total,
-                       f"件数 {outcome.counts}", shop=label)
+        if outcome.detail:  # raw-only store
+            append_run_log(client, "原データのみ", outcome.state, 0, outcome.detail, shop=label)
+        else:
+            append_run_log(client, "全件取得", outcome.state, total,
+                           f"件数 {outcome.counts}", shop=label)
         for category, count in outcome.counts.items():
             if category not in COUNT_HEADINGS.values() and category not in outcome.failures:
                 append_run_log(client, LABEL_COUNT_KIND, "info", count, category, shop=label)

@@ -78,9 +78,9 @@ def _matches_migration_row(values: list[str]) -> bool:
         threshold = float(values[6])
     except ValueError:
         return False
-    note = f"保留: {shop.hold_reason}" if not shop.collector else "手動実行のみ。ONで取得対象"
     return (values[1] in ("ON", "OFF") and values[5] == "未取得"
-            and threshold == DEFAULT_THRESHOLD and values[9] == note)
+            and threshold == DEFAULT_THRESHOLD
+            and values[9] in (shop.settings_note, *shop.legacy_notes))
 
 
 @dataclass

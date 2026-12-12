@@ -230,8 +230,7 @@ def migrate(client, *, enable_stores: tuple[str, ...] = ()) -> dict:
         data = []
         for n, label in zip(free, steps["new_store_rows"]):
             shop = next(s for s in SHOPS if s.label == label)
-            note = (f"保留: {shop.hold_reason}" if not shop.collector
-                    else "手動実行のみ。ONで取得対象")
+            note = shop.settings_note
             row = [label, "ON" if shop.shop_id in enable_stores else "OFF", "", "", "",
                    "未取得", DEFAULT_THRESHOLD, "", "", note]
             data.append({"range": f"'{LOG_SHEET}'!A{n}:J{n}", "values": [row]})

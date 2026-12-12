@@ -35,7 +35,7 @@ def master_row(display, normalized, alias="", official=""):
 def workbook(*masters):
     settings = [SETTINGS_HEADERS + ["", "表示順", "発売日が新しい順"]]
     for shop in SHOPS:
-        settings.append([shop.label, "ON" if shop.collector else "OFF", "", "", "", "",
+        settings.append([shop.label, "ON" if shop.collector and not shop.raw_only_reason else "OFF", "", "", "", "",
                          0.3, "", "", ""])
     settings += [[], [], LOG_HEADERS[:]]
     return MemorySheets({"BOX価格比較": [COMPARISON_HEADERS[:]],

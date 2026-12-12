@@ -20,6 +20,22 @@ class Shop:
     # vintage BOXes that are not in this comparison; they must not flood the
     # master.  A product another store adds in the same run is still joined.
     adds_new_products: bool = True
+    # Non-empty: the collector runs (when ON) and its raw data is saved, but no
+    # price is compared or written, because the price grouping is not
+    # confirmed.  Records a collector returns anyway are dropped.
+    raw_only_reason: str = ""
+    # Notes earlier versions wrote in this store's 設定・ログ row (restore
+    # still recognises such a row as created by migration).
+    legacy_notes: tuple[str, ...] = ()
+
+    @property
+    def settings_note(self) -> str:
+        """The 備考 written into a new 設定・ログ store row by migration."""
+        if not self.collector:
+            return f"保留: {self.hold_reason}"
+        if self.raw_only_reason:
+            return f"原データのみ: {self.raw_only_reason}"
+        return "手動実行のみ。ONで取得対象"
 
     def load_collector(self, **kwargs):
         if not self.collector:
@@ -30,8 +46,10 @@ class Shop:
 
 SHOPS: tuple[Shop, ...] = (
     Shop("homura", "ホムラ", "collectors.homura:HomuraCollector"),
-    Shop("hokusai", "北斎", None,
-         "公開価格表の2価格（例: 6,600円 / 6,000円）の意味がサイトに明記されていない"),
+    Shop("hokusai", "北斎", "collectors.hokusai:HokusaiCollector",
+         raw_only_reason="公開価格表の2価格（例: 6,800円 / 6,100円）の意味が店舗から公表されて"
+                         "いないため、原データ保存のみ（比較・最高値・中央値の対象外）",
+         legacy_notes=("保留: 公開価格表の2価格（例: 6,600円 / 6,000円）の意味がサイトに明記されていない",)),
     Shop("maison", "メゾン", None,
          "公開Web価格表なし（X投稿・LINEのみ）。プレオープン中"),
     Shop("bancho", "番長", None,
