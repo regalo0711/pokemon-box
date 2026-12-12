@@ -244,16 +244,18 @@ def _apply_store_order(client) -> dict:
     except Exception as exc:
         result = {"configured": None, "warnings": [], "sheets": {},
                   "errors": {LOG_SHEET: f"{type(exc).__name__}: {exc}"}}
-    for warning in result["warnings"]:
-        append_run_log(client, "店舗表示順", "warning", 0,
-                       f"{warning}（前回の表示順を維持）", shop="全店舗")
+    entries = [("warning", 0, f"{w}（前回の表示順を維持）") for w in result["warnings"]]
     for sheet, error in result["errors"].items():
         kept = "" if "移動済み" in error else "（前回の表示順を維持）"
-        append_run_log(client, "店舗表示順", "error", 0, f"{sheet}: {error}{kept}", shop="全店舗")
+        entries.append(("error", 0, f"{sheet}: {error}{kept}"))
     changed = [sheet for sheet, r in result["sheets"].items() if r["changed"]]
     if changed:
-        append_run_log(client, "店舗表示順", "success", len(changed),
-                       f"{'・'.join(changed)} に反映: {result['order']}", shop="全店舗")
+        entries.append(("success", len(changed), f"{'・'.join(changed)} に反映: {result['order']}"))
+    for status, count, detail in entries:
+        try:
+            append_run_log(client, "店舗表示順", status, count, detail, shop="全店舗")
+        except Exception as exc:  # the prices are already published
+            print(f"::warning title=店舗表示順のログ未記録::{detail[:200]} ({type(exc).__name__})")
     return result
 
 
@@ -435,11 +437,16 @@ def actions_report(result: dict | None, *, error: str = "") -> tuple[str, list[s
         if "error" in category:
             lines.append(f"- {sheet}：**反映停止** {category['error']}（BOX価格比較は影響なし）")
             notes.append(f"::error title={sheet} 反映停止::{category['error']}")
+            failed.append(sheet)  # the scheduled run fails so the operator is notified
         elif "skipped" in category:
             lines.append(f"- {sheet}：未実施（{category['skipped']}）")
         else:
             lines.append(f"- {sheet}：{category.get('records', 0)}件、"
                          f"商品 {category.get('products', 0)}、新規商品 {category.get('new_products', 0)}")
+    order = result.get("store_order") or {}
+    for sheet, error in (order.get("errors") or {}).items():
+        lines.append(f"- 店舗表示順：{sheet} {error}")
+        notes.append(f"::warning title=店舗表示順 未反映::{sheet}: {error}")
     return "\n".join(lines) + "\n", notes, failed
 
 
@@ -730,7 +737,7 @@ def main() -> int:
         report_history(state, detail, saved, live)
         code = 0
         if args.fail_on_store_error and failed:
-            print(f"::error title=店舗の取得失敗::{'、'.join(failed)}（他店舗は反映済み）")
+            print(f"::error title=店舗・カテゴリの取得失敗::{'、'.join(failed)}（他店舗は反映済み）")
             code = 1
         return 1 if state == "error" else code
     if args.mode == "dry-run":

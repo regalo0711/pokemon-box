@@ -1,12 +1,19 @@
 """Small Sheets REST adapter. All writes are explicit."""
 import json
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
 
 class SheetsClient:
+    # Sheets allows 60 read and 60 write requests per minute.  A 429 means the
+    # request was not carried out, so it is sent again after a wait that lets
+    # the per-minute window pass.  Other errors are raised at once.
+    RATE_LIMIT_WAITS = (15, 30, 60)
+    sleep = staticmethod(time.sleep)
+
     def __init__(self, spreadsheet_id: str, access_token: str) -> None:
         if not re.fullmatch(r"[A-Za-z0-9_-]+", spreadsheet_id):
             raise ValueError("spreadsheet_id must be an ID, not a URL")
@@ -23,12 +30,17 @@ class SheetsClient:
             headers={"Authorization": f"Bearer {self.access_token}",
                      "Content-Type": "application/json"},
         )
-        try:
-            with urllib.request.urlopen(request, timeout=30) as response:
-                return json.load(response)
-        except urllib.error.HTTPError as error:
-            detail = error.read().decode("utf-8", errors="replace")
-            raise RuntimeError(f"Sheets API HTTP {error.code}: {detail}") from error
+        for wait in (*self.RATE_LIMIT_WAITS, None):
+            try:
+                with urllib.request.urlopen(request, timeout=30) as response:
+                    return json.load(response)
+            except urllib.error.HTTPError as error:
+                detail = error.read().decode("utf-8", errors="replace")
+                if error.code == 429 and wait is not None:
+                    print(f"::notice::Sheets API の毎分上限に達したため {wait}秒待って再送します")
+                    self.sleep(wait)
+                    continue
+                raise RuntimeError(f"Sheets API HTTP {error.code}: {detail}") from error
 
     def metadata(self) -> dict:
         return self._request("?fields=spreadsheetId,properties(title),sheets(properties)")
