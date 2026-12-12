@@ -1,6 +1,11 @@
 name: Google Sheets Connection Test
 
 on:
+  # 定期自動更新：日本時間 09:07・12:07・15:07・19:07 の1日4回（cron はUTCで指定）。
+  # 0時台・4時台・21時台は実行しない。約4週間分の価格履歴をもとに見直す。
+  # 定期実行は main ブランチのこのファイルだけが動き、常に publish-all を行う。
+  schedule:
+    - cron: '7 0,3,6,10 * * *'
   workflow_dispatch:
     inputs:
       publish_homura:
