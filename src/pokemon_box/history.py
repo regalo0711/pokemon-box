@@ -59,7 +59,15 @@ RUN_COLUMNS = (
 OBS_HEADER = [title for _, title in OBS_COLUMNS]
 RUN_HEADER = [title for _, title in RUN_COLUMNS]
 
-GROUP_LABELS = {"first": "シュリンクあり", "second": "シュリンクなし"}
+GROUP_LABELS = {"first": "シュリンクあり", "second": "シュリンクなし"}  # ポケカBOX
+# The price groups mean different things per category (商品種別).
+_SET_GROUPS = {"first": "未開封"}
+GROUP_LABELS_BY_CATEGORY = {
+    "対象BOX": GROUP_LABELS,
+    "スペシャルセット": _SET_GROUPS, "スペシャルBOX": _SET_GROUPS,
+    "スタートデッキ": _SET_GROUPS, "スターターセット": _SET_GROUPS,
+    "ワンピースBOX": {"first": "テープ未カット", "second": "テープカット"}}
+COMPARED_CATEGORIES = set(GROUP_LABELS_BY_CATEGORY)
 CONDITION_LABELS = {"sealed": "シュリンクあり", "unsealed": "シュリンクなし",
                     "unopened": "未開封", "tape_cut": "テープカット", "opened": "開封済み",
                     "unknown": "不明"}
@@ -67,7 +75,7 @@ STATUS_LABELS = {"success": "取得成功", "unavailable": "未掲載（価格�
                  "suspended": "買取停止", "over_limit": "安全上限による除外",
                  "error": "取得失敗（価格の形式不正）", "": "判定なし"}
 UNMATCHED = ("未照合", "新規（商品マスタへ要確認で追加）", "他店舗の新規商品と統合", "曖昧", "重複")
-NOT_TARGET = "対象外（BOX以外の掲載）"
+NOT_TARGET = "対象外（BOX以外の掲載）"  # kept as written in earlier history (packs, cartons, others)
 NOT_RESOLVED = "照合なし（取得範囲の異常などで不採用）"
 NOT_JUDGED = "対象外（比較しない状態・価格未判定）"
 NOT_MATCHED_YET = "照合未実施（反映停止）"
@@ -165,7 +173,7 @@ def build(run: dict, stores: list[dict], resolution: list[dict] | None, *,
                 comparable, product_id = False, ""
                 name = item.get("product_name") or ""
                 price = None
-                if item.get("category") != "対象BOX":
+                if item.get("category") not in COMPARED_CATEGORIES:
                     match = NOT_TARGET
                 elif not status:
                     match = NOT_JUDGED
@@ -182,7 +190,8 @@ def build(run: dict, stores: list[dict], resolution: list[dict] | None, *,
                 "raw_name": item["raw_name"], "store_item_id": item.get("store_item_id") or "",
                 "category": item.get("category") or "",
                 "raw_condition": item.get("raw_condition") or "",
-                "group": GROUP_LABELS.get(group) or CONDITION_LABELS.get(
+                "group": GROUP_LABELS_BY_CATEGORY.get(item.get("category"), {}).get(group)
+                or CONDITION_LABELS.get(
                     item.get("condition") or "", ""),
                 "raw_price": "" if raw_price is None else raw_price,
                 "price": price if type(price) is int and price > 0 else "",
