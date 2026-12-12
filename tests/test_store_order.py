@@ -236,6 +236,7 @@ class FiveSheetBackupTests(unittest.TestCase):
             path = save_backup(create_backup(client), Path(tmp) / "pre-migration-x.json")
             result = add_store_order_from_backup(client, path)
         self.assertEqual(result["column"], "K")
+        self.assertEqual(read_store_order(client)["order"], REQUESTED_ORDER)
         self.assertEqual(client.grids[LOG_SHEET][0][10], STORE_ORDER_HEADER)
 
 

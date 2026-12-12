@@ -572,13 +572,15 @@ def add_store_order_from_backup(client, path: Path) -> dict:
     if the saved backup still equals the sheets.  Nothing else changes."""
     from .backup import BackupError, create_backup, load_backup
     from .restore import compare
-    from .store_order import add_store_order_setting
+    from .store_order import REQUESTED_ORDER, add_store_order_setting
 
     backup = load_backup(path)
     changed = compare(backup, create_backup(client)["backup"])
     if changed:
         raise BackupError(f"sheet changed after the backup ({changed[:3]}); take a new backup")
-    result = add_store_order_setting(client)
+    # Initial values approved by the operator: ホムラ1 北斎2 マサイ3 ラウンジ4
+    # メゾン5 番長6 だるま長野7.  Columns move at the next publish or sort_only.
+    result = add_store_order_setting(client, REQUESTED_ORDER)
     after = create_backup(client)["backup"]
     other = [p for p in compare(backup, after) if p != f"{LOG_SHEET}: values"]
     from .store_order import STORE_ORDER_COLUMN
