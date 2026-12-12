@@ -92,6 +92,8 @@ class ClassificationTests(unittest.TestCase):
         self.assertEqual(set_state("30th カードセット 段ボール開封済み"), "輸送箱開封済み")
         self.assertEqual(set_state("M1L&M1S セット", "ペリペリ無し"), "シュリンクなし")
         self.assertEqual(set_state("スペシャルBOX ヒロシマ", "未開封/シュリンク有りのみ"), "")
+        self.assertEqual(set_state("【プロモセット】30th CELEBRATIONプロモ9種セット(未開封)"),
+                         "店舗独自の組合せ")
 
     def test_series_codes(self):
         self.assertEqual(series_code("【BOX】OP-18 神の支配"), "OP-18")
@@ -124,7 +126,7 @@ class ClassificationTests(unittest.TestCase):
 class StoreTests(unittest.TestCase):
     def test_homura_sets_and_one_piece(self):
         result = homura_pages().collect_with_report()
-        self.assertEqual((result.counts, result.failures), ({SETS: 26, ONE_PIECE: 25}, {}))
+        self.assertEqual((result.counts, result.failures), ({SETS: 25, ONE_PIECE: 25}, {}))
         kinds = {r.raw_name: r for r in result.raw}
         bara = next(r for r in result.raw if r.raw_name.startswith("【バラセット】"))
         self.assertEqual((bara.status, bara.price_group), ("", ""))
@@ -139,7 +141,7 @@ class StoreTests(unittest.TestCase):
 
     def test_one_failing_homura_category_keeps_the_other(self):
         result = homura_pages(fail_sub=132).collect_with_report()
-        self.assertEqual(result.counts, {SETS: 26, ONE_PIECE: 0})
+        self.assertEqual(result.counts, {SETS: 25, ONE_PIECE: 0})
         self.assertIn(ONE_PIECE, result.failures)
 
     def test_masai_tape_labels_and_codes_from_names(self):

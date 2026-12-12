@@ -467,7 +467,10 @@ def publish_prices(client, runs: list[ShopRun], spec: ComparisonSpec = BOX_SPEC)
         # this run (same match key, exactly one candidate) joins that row.
         unmatched = []
         for r in res.unmatched:
-            pids = new_by_key.get((r.game_type, r.product_type, match_key(r.product_name)), set())
+            # An empty match key (a name made only of generic words, e.g.
+            # サン&ムーン) never joins anything.
+            key = match_key(r.product_name)
+            pids = new_by_key.get((r.game_type, r.product_type, key), set()) if key else set()
             if len(pids) == 1:
                 r = replace(r, product_name=candidates[next(iter(pids))]["normalized_name"])
                 how[id(r)] = "他店舗の新規商品と統合"
@@ -509,8 +512,9 @@ def publish_prices(client, runs: list[ShopRun], spec: ComparisonSpec = BOX_SPEC)
         if new_unmatched:
             for pid, row in snapshot_rows(new_unmatched, spec).items():
                 candidates.setdefault(pid, row)
-                new_by_key[(row["game_type"], row["product_type"],
-                            match_key(row["normalized_name"]))].add(pid)
+                key = match_key(row["normalized_name"])
+                if key:
+                    new_by_key[(row["game_type"], row["product_type"], key)].add(pid)
 
     existing: dict[str, tuple[int, list[object]]] = {}
     for row_number, current in enumerate(rows[1:], start=2):

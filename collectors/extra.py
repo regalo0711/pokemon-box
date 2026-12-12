@@ -56,6 +56,9 @@ STATE_TERMS = (
     ("外装開封", re.compile(r"外装開封|外箱開封")),
     ("内容物未開封", re.compile(r"内容物未開封|中身未開封")),
     ("シュリンクなし", re.compile(r"シュリンク(?:なし|無し|無)(?!.*有)|ペリペリ無し")),
+    # A store's own bundle of separately sold items (e.g. ホムラ【プロモセット】
+    # 30th プロモ9種セット): no official product to compare with.
+    ("店舗独自の組合せ", re.compile(r"【プロモセット】|プロモ\s*\d+\s*種\s*セット")),
 )
 _SERIES = re.compile(r"(?<![A-Z0-9])(OP|EB|PRB)-?(\d{1,2})(?!\d)")
 

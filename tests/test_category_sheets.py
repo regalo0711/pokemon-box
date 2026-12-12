@@ -290,6 +290,16 @@ class PipelineTests(unittest.TestCase):
 
 
 class FixedBugTests(unittest.TestCase):
+    def test_a_name_of_generic_words_never_joins_another_new_product(self):
+        # match_key("サン&ムーン") is empty: two such titles must not merge.
+        client = workbook()
+        report = publish_prices(client, [
+            ShopRun("homura", [set_rec("homura", "サン&ムーン", 3000)]),
+            ShopRun("lounge", [set_rec("lounge", "強化拡張パック サン&ムーン", 3100)])], SET_SPEC)
+        self.assertEqual(report["unmatched"]["ラウンジ"], ["強化拡張パック サン&ムーン"])
+        rows, idx = rows_of(client, SET_SPEC)
+        self.assertEqual(rows["サン&ムーン"][idx["lounge_first_price"]], "")
+
     def test_attache_case_is_a_set_not_a_carton(self):
         for classify in (classify_other, lounge_classify):
             self.assertEqual(classify("ロケット団の栄光 アタッシュケースセット"), SPECIAL_SET)
