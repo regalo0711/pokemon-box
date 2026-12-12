@@ -121,3 +121,42 @@ jobs:
 
 - [GitHub Actions の課金（GitHub Docs）](https://docs.github.com/en/billing/concepts/product-billing/github-actions)：GitHub Free は成果物500MB・計算 $12分、Linux 2コア $0.006/分、保存量は時間単位で積算し毎月リセット、支払い方法がなければ使い切った時点で停止、公開リポジトリの標準ランナーは無料。
 - [ワークフローをトリガーするイベント：schedule（GitHub Docs）](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)：最短5分間隔、既定はUTC、毎時0分は遅延しやすい、公開リポジトリは60日間更新がないと自動停止。
+
+## 4. 非公開化の事前確認の結果（2026-12-12、読み取りのみ）
+
+| 項目 | 確認結果 |
+| --- | --- |
+| GitHubの契約 | 個人アカウント・GitHub Free（$0/月）。Copilot Free。支払い方法の登録なし（Next payment なし） |
+| 今月のActions使用量 | Actions Linux 34分（総額 $0.20、請求 $0。含まれる使用量で相殺）、成果物の保存 0.01 GB時間。1回の実行は1分として数えられている |
+| Workload Identity 連携の属性条件 | `assertion.repository_owner == 'regalo0711' && assertion.repository == 'regalo0711/pokemon-box' && assertion.ref == 'refs/heads/main'`。属性マッピングは sub・repository・repository_id・repository_owner・repository_owner_id。**公開状態（repository_visibility）は条件にもマッピングにも含まれていない** → 非公開化しても認証は通る見込み |
+| 認証条件の注意点 | `ref == refs/heads/main` のため、main 以外のブランチからの実行は Google 認証に失敗する。定期実行は main で動くため問題ない |
+| Secrets | リポジトリ・環境ともに0件 |
+| Variables | `GCP_SERVICE_ACCOUNT`、`GCP_WORKLOAD_IDENTITY_PROVIDER`、`SPREADSHEET_ID` の3件。非公開化の影響なし |
+| 成果物・バックアップ・実行ログ | 成果物18件（約0.71MB）、`sheets-backup` 1件（2027-03-11 期限）。非公開化で削除はされず、閲覧・取得が所有者と共同作業者に限られる |
+| 公開設定に依存する機能 | GitHub Pages は無効。Webhook なし。Environments なし。ブランチ保護・ルールセットなし。フォーク0 |
+| Actions の設定 | すべてのアクションを許可、ワークフローの既定権限は読み取り。非公開化後も同じ |
+| 共同作業者 | 設定画面の「Collaborators」は再認証（メール確認）が必要なため未確認。ユーザー自身の確認が必要 |
+
+## 5. 定期自動更新の実装案（ブランチ `feature/scheduled-publish`、未マージ・未有効化）
+
+採用：4時間ごと、日本時間 00:00・04:00・08:00・12:00・16:00・20:00（cron `0 3,7,11,15,19,23 * * *`、UTC）。
+
+| 要件 | 実装 |
+| --- | --- |
+| 定期実行は publish-all | ジョブの環境変数 `STORE_MODE` を、定期実行では `publish-all`、手動実行では入力値にする。各ステップはこの値で判定する |
+| ON/OFF の尊重 | 既存の `run_all` が「設定・ログ」の取得ON/OFFを読み、OFFの店舗は取得しない（変更なし） |
+| 手動実行の継続 | `workflow_dispatch` と全入力はそのまま。手動の publish-all の終了コードも従来どおり |
+| 重複実行の防止 | ワークフロー全体に `concurrency: group: pokemon-box-official-sheet`、`cancel-in-progress: false` |
+| 実行中の処理を止めない | `cancel-in-progress: false`。GitHub の仕様上、待機は1件まで。さらに新しい実行が来ると、待機中の古い方（未開始）が取り消される |
+| 前回価格の保持・集計からの除外・店舗単位の継続・件数急減の警告 | 既存の publish-all の処理をそのまま使う（変更なし） |
+| 原データの90日保存 | 既存の `collected-data` 成果物（`always()`、90日）が定期実行でも動く |
+| 取得異常・書き込み失敗の確認 | 実行ページの「Summary」に店舗別の状態・件数・有効価格・警告を表として出力し、警告・異常は注釈として表示。定期実行では、店舗の取得失敗があれば**反映後に**ジョブを失敗にして GitHub の通知メールを出す（他店舗の反映は止めない）。書き込み停止はこれまでどおりジョブ失敗で、Summary に「書き込み停止・前回の価格は残っている」と出す |
+
+コミットの構成：
+
+1. `97f3034`：重複防止、モードの解決、Summary と注釈の出力（定期実行なし）。main に入れても動作は手動実行のみ。
+2. `a04fce3`：`schedule:` を追加するだけのコミット。**main への反映が、定期実行の有効化になる**。
+
+推奨する有効化手順：1を main に反映 → 手動で dry-run と publish-all を各1回実行して Summary と成果物を確認 → 2を main に反映。
+
+注意：毎時0分は GitHub 側で実行が遅れやすい（数分～数十分）。定刻を優先するなら、分を5分などにずらす案もある。
