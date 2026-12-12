@@ -57,14 +57,33 @@ OUTPUT_CONDITIONS: dict[tuple[str, str], dict[Condition, PriceGroup]] = {
 # compared in the first group (有・未開封).  This does not claim that the store
 # states the box is shrink-wrapped; explicit 「※シュリンクなし」 listings stay
 # in the second group.  No other store is affected.
+#
+# 北斎 (approved by the operator 2026-12-12): the store prints one or two
+# prices per BOX without saying what they mean.  The collector labels each
+# price by its position (these labels are what the store shows, not a
+# condition); the operator decided that the left / single price is compared
+# as シュリンクあり and the right price as シュリンクなし.  This is the
+# operator's rule, not a statement by the store.
+HOKUSAI_LEFT = "2価格掲載の左"
+HOKUSAI_RIGHT = "2価格掲載の右"
+HOKUSAI_SINGLE = "1価格掲載"
+HOKUSAI_NO_PRICE_FIRST = "価格なし（第1価格）"
+HOKUSAI_NO_PRICE_SECOND = "価格なし（第2価格）"
 SHOP_CONDITION_RULES: dict[tuple[str, str, str, str], PriceGroup] = {
     ("lounge", "pokemon", "box", "未開封"): PriceGroup.FIRST,
+    ("hokusai", "pokemon", "box", HOKUSAI_LEFT): PriceGroup.FIRST,
+    ("hokusai", "pokemon", "box", HOKUSAI_SINGLE): PriceGroup.FIRST,
+    ("hokusai", "pokemon", "box", HOKUSAI_NO_PRICE_FIRST): PriceGroup.FIRST,
+    ("hokusai", "pokemon", "box", HOKUSAI_RIGHT): PriceGroup.SECOND,
+    ("hokusai", "pokemon", "box", HOKUSAI_NO_PRICE_SECOND): PriceGroup.SECOND,
 }
+_RULE_CONDITION = {PriceGroup.FIRST: "sealed", PriceGroup.SECOND: "unsealed"}
 
 
 def shop_rule_group(shop_id: str | None, game_type: str, product_type: str,
                     condition: "Condition", raw_condition: str) -> PriceGroup | None:
-    if shop_id is None or condition != Condition.UNOPENED:
+    # A rule only fills in a label that has no explicit meaning of its own.
+    if shop_id is None or condition not in (Condition.UNOPENED, Condition.UNKNOWN):
         return None
     return SHOP_CONDITION_RULES.get((shop_id, game_type, product_type, raw_condition))
 
@@ -72,8 +91,9 @@ def shop_rule_group(shop_id: str | None, game_type: str, product_type: str,
 def comparison_condition(shop_id: str | None, game_type: str, product_type: str,
                          condition: "Condition", raw_condition: str) -> "Condition":
     """Condition used only to check that one column compares like with like."""
-    if shop_rule_group(shop_id, game_type, product_type, condition, raw_condition):
-        return Condition.SEALED
+    rule = shop_rule_group(shop_id, game_type, product_type, condition, raw_condition)
+    if rule:
+        return Condition(_RULE_CONDITION[rule])
     return condition
 
 
@@ -148,6 +168,12 @@ def make_record(*, shop_id: str, raw_name: str, game_type: str,
     from .normalize import normalize_condition
 
     condition = normalize_condition(raw_condition)
+    if condition == Condition.UNKNOWN:
+        # A store rule for a position-only label (北斎) gives the record the
+        # condition of its column, so left and right prices stay distinct.
+        rule = shop_rule_group(shop_id, game_type, product_type, condition, raw_condition)
+        if rule is not None:
+            condition = Condition(_RULE_CONDITION[rule])
     return PriceRecord(
         shop_id=shop_id, raw_name=raw_name,
         product_name=normalize_name(product_name or raw_name),

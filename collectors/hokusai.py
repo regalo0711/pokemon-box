@@ -6,17 +6,14 @@ one ``h4.pricelist-category-title`` per section, then cells holding
 ``[M7]``) and ``span.item-price-display`` (price text).  This module reads
 that HTML only; it calls no API and never signs in.
 
-Condition evidence (checked 2026-12-11, see
-docs/store_research_hokusai_2026-12-11.md): about half of the Pokemon BOX
-rows show two prices such as 「6,800円 / 6,100円」, the rest one price.  The
-only published note is 「※上記は美品の買取価格です」.  Neither the site
-(price list, 買取時の注意事項, 利用規約, images) nor any reachable official
-post says what the two prices mean.  Therefore nothing is mapped to
-シュリンクあり / シュリンクなし and **no PriceRecord is produced**: every
-listing is kept in ``CollectionResult.raw`` with the published price text
-unchanged, the left/right values in ``note``, and no ``price_group``, so it
-never enters the comparison.  Once the store states the meaning, the mapping
-can be added in ``_target_note`` / a record builder without changing parsing.
+Price groups (operator's rule, approved 2026-12-12; the store itself does
+not say what its prices mean, see docs/hokusai_price_groups_2026-12-12.md):
+a row with two prices such as 「6,800円 / 6,100円」 gives the left price to
+シュリンクあり (第1価格) and the right price to シュリンクなし (第2価格); a
+row with one price gives シュリンクあり only.  Each record's raw condition is
+the position label (「2価格掲載の左」 etc.), never an invented state, and
+the rule lives in ``SHOP_CONDITION_RULES`` so no other store is affected.
+The published price text is kept unchanged in the raw data.
 """
 
 import json
@@ -30,7 +27,13 @@ from typing import Callable
 
 from collectors.common import (CARTON, OTHER, PACK, SPECIAL_SET, TARGET_BOX,
                                CollectionError, CollectionResult, PoliteFetcher,
-                               RawListing, ScopeIntegrityError, is_over_limit, utc_now)
+                               RawListing, ScopeIntegrityError, is_over_limit, parse_price,
+                               raw_from_record, utc_now)
+from pokemon_box.models import (HOKUSAI_LEFT, HOKUSAI_NO_PRICE_FIRST, HOKUSAI_NO_PRICE_SECOND,
+                                HOKUSAI_RIGHT, HOKUSAI_SINGLE, FetchStatus, PriceGroup,
+                                PriceRecord,
+                                make_record)
+from pokemon_box.safety import validate_batch
 
 
 SHOP_ID = "hokusai"
@@ -40,7 +43,9 @@ OTHER_SECTION = "その他"
 # Store-wide note under the list; used as the raw condition label when present.
 CONDITION_NOTE = "上記は美品の買取価格です"
 RAW_CONDITION = "美品"
-LABELS = (RAW_CONDITION,)
+SCOPES = ("シュリンクあり", "シュリンクなし")   # 設定・ログ count headings
+_SUSPENDED = re.compile(r"停止|中止|終了|受付不可")
+_UNAVAILABLE = re.compile(r"^\s*(?:[-－―ー]+|0円|価格未定|未定|お問い?合わ?せ|要相談)?\s*$")
 
 _PRICE_TEXT = re.compile(r"^\s*(\d[\d,]*円)\s*(?:/\s*(\d[\d,]*円)\s*)?$")
 _UPDATED = re.compile(r"(\d{4})/(\d{1,2})/(\d{1,2})\s*更新")
@@ -49,7 +54,7 @@ _PACK_NAME = re.compile(r"パック")
 _SET_NAME = re.compile(r"セット|デッキ")
 _CARTON_NAME = re.compile(r"カートン|ケース")
 
-UNCONFIRMED = "2価格の区分（シュリンク有無等）が店舗から公表されていないため比較対象外"
+RULE = "ユーザー承認ルール（左・1価格=シュリンクあり、右=シュリンクなし。店舗の明示ではない）"
 EXCLUDED_NOTES = {SPECIAL_SET: "スペシャルセット・デッキ等（BOX比較の対象外）",
                   CARTON: "カートン・ケース（BOX単位ではない）",
                   PACK: "パック・プロモ（BOX単位ではない）",
@@ -78,14 +83,41 @@ def split_prices(text: str) -> list[str] | None:
     return [piece for piece in match.groups() if piece]
 
 
-def _target_note(prices: list[str] | None) -> str:
-    if prices is None:
-        return "価格の形式を読み取れないため未採用（原文のまま保存）"
-    over = [p for p in prices if is_over_limit(p)]
-    suffix = f"。安全上限以上の価格を含む（{'、'.join(over)}）" if over else ""
-    if len(prices) == 2:
-        return f"2価格掲載（左{prices[0]}／右{prices[1]}）。{UNCONFIRMED}{suffix}"
-    return f"1価格掲載（{prices[0]}）。{UNCONFIRMED}{suffix}"
+def price_records(name: str, product_name: str, price_text: str,
+                  fetched_at: datetime) -> list[tuple[PriceRecord, str]]:
+    """Records for one Pokemon BOX row, each with the note for its raw row.
+
+    Two prices -> 第1 (left) and 第2 (right); one price -> 第1 only, so the
+    第2 column is reported as not listed.  A price text that cannot be read
+    gives an error record in both columns (the last good prices are kept); a
+    suspension or an explicit "no price" gives that status in both columns.
+    """
+    def record(label, price, status):
+        return make_record(shop_id=SHOP_ID, raw_name=name, product_name=product_name,
+                           game_type="pokemon", product_type="box", raw_condition=label,
+                           price=price, fetched_at=fetched_at, source_url=LIST_URL,
+                           status=status)
+
+    pieces = split_prices(price_text)
+    if pieces is None:
+        status = (FetchStatus.SUSPENDED if _SUSPENDED.search(price_text)
+                  else FetchStatus.UNAVAILABLE if _UNAVAILABLE.match(price_text)
+                  else FetchStatus.ERROR)
+        note = {FetchStatus.SUSPENDED: "買取停止の表示（有効価格として扱わない）",
+                FetchStatus.UNAVAILABLE: "価格の表示なし（有効価格として扱わない）",
+                FetchStatus.ERROR: "価格の形式を読み取れない（前回の価格を保持）"}[status]
+        return [(record(HOKUSAI_NO_PRICE_FIRST, None, status), note),
+                (record(HOKUSAI_NO_PRICE_SECOND, None, status), note)]
+    labels = (HOKUSAI_LEFT, HOKUSAI_RIGHT) if len(pieces) == 2 else (HOKUSAI_SINGLE,)
+    out = []
+    for label, piece in zip(labels, pieces):
+        price = parse_price(piece)
+        status = (FetchStatus.SUCCESS if price
+                  else FetchStatus.OVER_LIMIT if is_over_limit(piece) else FetchStatus.ERROR)
+        where = {HOKUSAI_LEFT: "左", HOKUSAI_RIGHT: "右", HOKUSAI_SINGLE: "唯一"}[label]
+        out.append((record(label, price if status == FetchStatus.SUCCESS else None, status),
+                    f"掲載価格「{price_text}」の{where}の価格「{piece}」。{RULE}"))
+    return out
 
 
 class _PriceListParser(HTMLParser):
@@ -200,7 +232,7 @@ def raw_name(cell: dict) -> str:
 
 
 class HokusaiCollector:
-    """Raw-only collector: ``records`` is always empty (see module docstring)."""
+    """Pokemon BOX prices by the operator's position rule (module docstring)."""
 
     def __init__(self, fetcher: PoliteFetcher | None = None, *,
                  now: Callable[[], datetime] = utc_now) -> None:
@@ -216,6 +248,7 @@ class HokusaiCollector:
         self.updated, self.notes = None, []
         self.skipped_sections, self.excluded = {}, {}
         raw: list[RawListing] = []
+        records: list[PriceRecord] = []
         failures: dict[str, str] = {}
         try:
             page = parse_price_list(self.fetcher.get_text(LIST_URL))
@@ -229,9 +262,14 @@ class HokusaiCollector:
                     if name in seen:
                         raise ScopeIntegrityError(f"duplicate listing {name!r}")
                     seen.add(name)
-                    raw.append(RawListing(SHOP_ID, name, cell["price"], condition, LIST_URL,
-                                          fetched_at, TARGET_BOX,
-                                          note=_target_note(split_prices(cell["price"]))))
+                    for record, note in price_records(name, cell["name"], cell["price"],
+                                                      fetched_at):
+                        records.append(record)
+                        listing = raw_from_record(record, cell["price"], note)
+                        # Keep the store-wide 「美品」 note visible in the raw data.
+                        raw.append(RawListing(**{**listing.__dict__, "note": (
+                            f"{listing.note}。店舗注記: {condition}" if condition
+                            else listing.note)}))
                 elif section == OTHER_SECTION:
                     category = classify_other(cell["name"])
                     self.excluded[category] = self.excluded.get(category, 0) + 1
@@ -243,10 +281,15 @@ class HokusaiCollector:
                     self.skipped_sections[key] = self.skipped_sections.get(key, 0) + 1
             if not seen:
                 raise CollectionError(f"section {POKEMON_SECTION!r} has no listings")
+            if records:
+                validate_batch(records)
         except CollectionError as exc:
-            raw = []
-            failures = {label: str(exc) for label in LABELS}
-        return CollectionResult([], {label: 0 for label in LABELS}, fetched_at, failures, raw)
+            raw, records = [], []
+            failures = {scope: str(exc) for scope in SCOPES}
+        # Rows listed per column (any status), as for the other stores.
+        counts = {scope: sum(1 for r in records if r.price_group == group)
+                  for scope, group in zip(SCOPES, (PriceGroup.FIRST, PriceGroup.SECOND))}
+        return CollectionResult(records, counts, fetched_at, failures, raw)
 
     def collect(self) -> list:
         result = self.collect_with_report()
@@ -256,13 +299,14 @@ class HokusaiCollector:
 
 
 def summarize(raw: list[RawListing]) -> dict:
-    """Counts by category and, for target BOX rows, by number of published prices."""
+    """Listings (not price rows) by category and, for target BOX, by number of prices."""
+    listings = {(item.category, item.raw_name): item for item in raw}
     by_prices = Counter()
-    for item in raw:
-        if item.category == TARGET_BOX:
+    for (category, _), item in listings.items():
+        if category == TARGET_BOX:
             prices = split_prices(str(item.raw_price))
             by_prices["読取不可" if prices is None else f"{len(prices)}価格"] += 1
-    return {"category": dict(Counter(item.category for item in raw)),
+    return {"category": dict(Counter(category for category, _ in listings)),
             "target_box_by_price_count": dict(by_prices)}
 
 
@@ -279,7 +323,7 @@ def main() -> int:
     json.dump(rows, sys.stdout, ensure_ascii=False, indent=2)
     sys.stdout.write("\n")
     print(f"updated {collector.updated}; {summarize(result.raw)}; "
-          f"skipped sections: {collector.skipped_sections}; records: 0 (2価格の区分未確定)",
+          f"skipped sections: {collector.skipped_sections}; records: {len(result.records)}",
           file=sys.stderr)
     return 0
 

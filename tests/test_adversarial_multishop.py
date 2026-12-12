@@ -22,6 +22,9 @@ from pokemon_box.sheet_schema import (COMPARISON_COLUMNS, COMPARISON_HEADERS,
                                       MASTER_HEADERS, SETTINGS_HEADERS, header_index)
 from pokemon_box.shops import SHOPS
 
+# Stores ON in the official sheet (北斎 and the SNS stores stay OFF).
+LIVE_SHOPS = ("homura", "masai", "lounge")
+
 T1 = datetime(2026, 12, 10, tzinfo=timezone.utc)
 T2 = datetime(2026, 12, 11, tzinfo=timezone.utc)
 T3 = datetime(2026, 12, 12, tzinfo=timezone.utc)
@@ -43,7 +46,7 @@ def master_row(display, normalized, alias="", official=""):
 def workbook(*masters, header=None):
     settings = [SETTINGS_HEADERS + ["", "表示順", "発売日が新しい順"]]
     for shop in SHOPS:
-        settings.append([shop.label, "ON" if shop.collector and not shop.raw_only_reason else "OFF", "", "", "", "",
+        settings.append([shop.label, "ON" if shop.shop_id in LIVE_SHOPS else "OFF", "", "", "", "",
                          0.3, "", "", ""])
     settings += [[], [], LOG_HEADERS[:]]
     return MemorySheets({"BOX価格比較": [list(header or COMPARISON_HEADERS)],

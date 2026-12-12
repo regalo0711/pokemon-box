@@ -46,10 +46,14 @@ class Shop:
 
 SHOPS: tuple[Shop, ...] = (
     Shop("homura", "ホムラ", "collectors.homura:HomuraCollector"),
+    # 2価格の左・1価格=シュリンクあり、右=シュリンクなし: operator's rule
+    # (2026-12-12), see SHOP_CONDITION_RULES in models.py.
     Shop("hokusai", "北斎", "collectors.hokusai:HokusaiCollector",
-         raw_only_reason="公開価格表の2価格（例: 6,800円 / 6,100円）の意味が店舗から公表されて"
-                         "いないため、原データ保存のみ（比較・最高値・中央値の対象外）",
-         legacy_notes=("保留: 公開価格表の2価格（例: 6,600円 / 6,000円）の意味がサイトに明記されていない",)),
+         legacy_notes=("保留: 公開価格表の2価格（例: 6,600円 / 6,000円）の意味がサイトに明記されていない",),
+         # 北斎's short names (「151」「メガドリーム」) are matched through
+         # 商品マスタ aliases; a name that fits nothing is reported as 未照合
+         # instead of being added to the master.
+         adds_new_products=False),
     Shop("maison", "メゾン", None,
          "公開Web価格表なし（X投稿・LINEのみ）。プレオープン中"),
     Shop("bancho", "番長", None,
