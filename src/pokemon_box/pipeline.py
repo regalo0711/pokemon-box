@@ -22,6 +22,7 @@ from .sheet_logging import (COUNT_HEADINGS, LABEL_COUNT_KIND, append_run_log,
                             check_count_drop, previous_label_counts, read_layout,
                             store_settings, update_store_status)
 from .shops import SHOPS, Shop
+from .sheet_schema import LOG_SHEET, SPEC_BY_KEY, ComparisonSpec
 
 
 @dataclass
@@ -34,13 +35,22 @@ class StoreOutcome:
     warnings: list = field(default_factory=list)
     item_errors: list = field(default_factory=list)
     over_limit: list = field(default_factory=list)  # excluded by the price cap
+    # Added categories (ポケカセット, ワンピースBOX): kept apart from the BOX
+    # counts and settings columns, so 未開封 of a set never meets a BOX count.
+    category_counts: dict = field(default_factory=dict)
+    category_failures: dict = field(default_factory=dict)
 
 
 def run_all(client, *, only: tuple[str, ...] | None = None,
             factory: Callable[[Shop], object] = lambda shop: shop.load_collector(),
             now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
-            raw_dir: Path | None = None, run_info: dict | None = None) -> dict:
-    """``raw_dir``: save collected raw data there before matching/writing."""
+            raw_dir: Path | None = None, run_info: dict | None = None,
+            categories: tuple[str, ...] = (), category_factory=None) -> dict:
+    """``raw_dir``: save collected raw data there before matching/writing.
+
+    ``categories``: keys of the added comparison sheets to collect and publish
+    (``sheet_schema.CATEGORY_SPECS``; default none, i.e. BOX only).  A category
+    whose sheet does not exist yet is skipped with a log line."""
     layout = read_layout(client)
     runs: list[ShopRun] = []
     outcomes: dict[str, StoreOutcome] = {}
@@ -110,16 +120,22 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
             runs.append(ShopRun(shop.shop_id, result.records, result.failures,
                                 result.fetched_at))
 
+    specs, category_runs = _collect_categories(
+        client, categories, category_factory, enabled, collected, outcomes, context, now)
+
     from .raw_export import save_collected, save_matched
     saved = None
     if raw_dir is not None and collected:
         # Saved before 商品マスタ matching, aggregation and any sheet write.
         saved = save_collected(raw_dir, collected, run_info or {})
     summary = None
+    category_summaries: dict[str, dict] = {}
     if runs:
         try:
             summary = publish_prices(client, runs)
         except Exception as exc:
+            # The added categories are separate sheets: still published.
+            category_summaries = _publish_categories(client, specs, category_runs)
             if saved is not None:
                 save_matched(raw_dir, [], saved, error=f"{type(exc).__name__}: {exc}")
                 # What the stores published is still an observation; it is
@@ -133,18 +149,27 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
                 print("Could not record failure in 設定・ログ:", log_error)
             raise
 
+    if not category_summaries:
+        category_summaries = _publish_categories(client, specs, category_runs)
     resolution = (summary or {}).get("resolution", [])
-    if saved is not None and summary is not None:
-        save_matched(raw_dir, resolution, saved, summary)
+    resolution = resolution + [entry for result in category_summaries.values()
+                               for entry in result.get("resolution", [])]
+    if saved is not None and (summary is not None or category_summaries):
+        save_matched(raw_dir, resolution, saved, {
+            **(summary or {}), "categories": {
+                k: {x: y for x, y in v.items() if x != "resolution"}
+                for k, v in category_summaries.items()}})
     if summary is not None:
         summary = {k: v for k, v in summary.items() if k != "resolution"}
+    category_summaries = {k: {x: y for x, y in v.items() if x != "resolution"}
+                          for k, v in category_summaries.items()}
     for label, reason in (summary or {}).get("store_errors", {}).items():
         outcome = outcomes[label]
         outcome.state, outcome.detail = "error", reason
         context[label] = (context[label][0], None)  # nothing of it was published
     if raw_dir is not None and collected:
         _save_history(raw_dir, run_info, outcomes, collected, enabled,
-                      resolution if summary is not None else None)
+                      resolution if summary is not None or category_summaries else None)
     for label, outcome in outcomes.items():
         if label not in context:
             if outcome.state == "error":  # e.g. an invalid settings row
@@ -152,7 +177,8 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
             continue
         settings, fetched_at = context[label]
         complete = {k: v for k, v in outcome.counts.items() if k not in outcome.failures}
-        warning_text = "; ".join(w.detail for w in outcome.warnings)
+        warning_text = "; ".join([w.detail for w in outcome.warnings] +
+                                 [f"{k}: {v}" for k, v in outcome.category_failures.items()])
         error_text = "; ".join([outcome.detail] if outcome.state == "error" else
                                [f"{k}: {v}" for k, v in outcome.failures.items()])
         update_store_status(client, settings, complete, fetched_at, outcome.state,
@@ -169,8 +195,12 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
         for category, count in outcome.counts.items():
             if category not in COUNT_HEADINGS.values() and category not in outcome.failures:
                 append_run_log(client, LABEL_COUNT_KIND, "info", count, category, shop=label)
+        for category, count in outcome.category_counts.items():
+            append_run_log(client, LABEL_COUNT_KIND, "info", count, category, shop=label)
         for w in outcome.warnings:
             append_run_log(client, "件数急減", "warning", w.current, w.detail, shop=label)
+        for scope, reason in outcome.category_failures.items():
+            append_run_log(client, "取得異常", "error", 0, f"{label}/{scope}: {reason}", shop=label)
         for category, reason in outcome.failures.items():
             append_run_log(client, "取得異常", "error", outcome.counts.get(category, 0),
                            f"{label}/pokemon/box/{category}: {reason}", shop=label)
@@ -185,13 +215,150 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
             note = notes.get((record.raw_name, record.raw_condition)) or "価格を採用できない"
             append_run_log(client, "商品取得異常", "error", 1,
                            f"{record.raw_name}/{record.raw_condition}: {note}", shop=label)
-    return {"publish": summary,
+    for key, result in category_summaries.items():
+        spec = SPEC_BY_KEY[key]
+        if "error" in result:
+            append_run_log(client, "カテゴリ反映停止", "error", 0,
+                           f"{spec.sheet}: {result['error']}", shop="全店舗")
+        elif "skipped" in result:
+            append_run_log(client, "カテゴリ未設定", "info", 0,
+                           f"{spec.sheet}: {result['skipped']}", shop="全店舗")
+    store_order = _apply_store_order(client) if (summary is not None or category_summaries) else None
+    return {"publish": summary, "categories": category_summaries, "store_order": store_order,
             "stores": {label: {"state": o.state, "detail": o.detail, "counts": o.counts,
                                "failures": o.failures,
                                "warnings": [w.detail for w in o.warnings],
                                "item_errors": len(o.item_errors),
-                               "over_limit": len(o.over_limit)}
+                               "over_limit": len(o.over_limit),
+                               "category_counts": o.category_counts,
+                               "category_failures": o.category_failures}
                        for label, o in outcomes.items()}}
+
+
+def _apply_store_order(client) -> dict:
+    """Apply 店舗表示順 after publishing.  Never stops the run: a bad setting
+    or a sheet that cannot be reordered is logged and the order is kept."""
+    from .store_order import apply_configured_order
+    try:
+        result = apply_configured_order(client)
+    except Exception as exc:
+        result = {"configured": None, "warnings": [], "sheets": {},
+                  "errors": {LOG_SHEET: f"{type(exc).__name__}: {exc}"}}
+    for warning in result["warnings"]:
+        append_run_log(client, "店舗表示順", "warning", 0,
+                       f"{warning}（前回の表示順を維持）", shop="全店舗")
+    for sheet, error in result["errors"].items():
+        kept = "" if "移動済み" in error else "（前回の表示順を維持）"
+        append_run_log(client, "店舗表示順", "error", 0, f"{sheet}: {error}{kept}", shop="全店舗")
+    changed = [sheet for sheet, r in result["sheets"].items() if r["changed"]]
+    if changed:
+        append_run_log(client, "店舗表示順", "success", len(changed),
+                       f"{'・'.join(changed)} に反映: {result['order']}", shop="全店舗")
+    return result
+
+
+def _merged_listings(box_raw, categories) -> list:
+    if categories is None:
+        return list(box_raw)
+    from collectors.extra import merge_raw
+    return merge_raw(list(box_raw), categories.raw)
+
+
+def _collect_categories(client, keys, category_factory, enabled, collected, outcomes,
+                        context, now) -> tuple[list[ComparisonSpec], dict[str, list[ShopRun]]]:
+    """Collect the added categories of every enabled store (never raises).
+
+    Counts are kept per store, category and price group (e.g.
+    「ポケカセット/未開封」), compared with the previous logged counts, and a
+    drop is only a warning.  A failed category or store leaves the others."""
+    if not keys:
+        return [], {}
+    from collections import Counter
+    from .models import PriceGroup
+    tabs = {s["properties"]["title"] for s in client.metadata()["sheets"]}
+    specs, missing = [], []
+    for key in keys:
+        spec = SPEC_BY_KEY.get(key)
+        if spec is None or spec.key == "box":
+            raise ValueError(f"unknown category: {key}")
+        (specs if spec.sheet in tabs else missing).append(spec)
+    runs = {spec.key: [] for spec in specs}
+    runs.update({spec.key: None for spec in missing})  # sheet not created yet
+    if not specs:
+        return missing, runs
+    if category_factory is None:
+        from collectors.extra import category_collector as category_factory
+    for shop in SHOPS:
+        if not enabled.get(shop.shop_id) or not shop.collector or shop.raw_only_reason:
+            continue
+        got = collected.get(shop.shop_id)
+        box = got.get("result") if got else None
+        started = now()
+        try:
+            collector = category_factory(shop.shop_id, box)
+            if collector is None:
+                continue
+            result = collector.collect_with_report()
+            if not isinstance(result, CollectionResult):
+                raise TypeError(f"collector returned {type(result).__name__}")
+        except Exception as exc:  # contained to this store's categories
+            result = CollectionResult([], {}, started, {spec.failure_scopes[0]:
+                                       f"取得失敗: {type(exc).__name__}: {exc}"
+                                       for spec in specs}, [])
+        if got is not None:
+            got["categories"] = result
+        outcome = outcomes[shop.label]
+        settings = context[shop.label][0]
+        counts: dict[str, int] = {}
+        for spec in specs:
+            scope = spec.failure_scopes[0]
+            records = [r for r in result.records
+                       if (r.game_type, r.product_type) == (spec.game, spec.kind)]
+            failures = {k: v for k, v in result.failures.items() if k in spec.failure_scopes}
+            if records or failures:
+                runs[spec.key].append(ShopRun(shop.shop_id, records, failures,
+                                              result.fetched_at))
+            outcome.category_failures.update({f"{scope}": v for v in failures.values()})
+            if failures:
+                continue
+            headings = {prefix: visible for prefix, _, visible in spec.groups}
+            by_group = Counter(r.price_group for r in records if r.price_group)
+            for group, prefix in ((PriceGroup.FIRST, "first"), (PriceGroup.SECOND, "second")):
+                if prefix in headings:
+                    counts[f"{scope}/{headings[prefix]}"] = by_group.get(group, 0)
+        outcome.category_counts = counts
+        if counts:
+            from .sheet_logging import check_count_drop, previous_label_counts
+            try:
+                previous = previous_label_counts(client, shop.label)
+                kinds = {spec.failure_scopes[0]: (spec.game, spec.kind) for spec in specs}
+                key = lambda label: (shop.label, *kinds[label.split("/")[0]], label)  # noqa: E731
+                outcome.warnings += check_count_drop(
+                    {key(k): v for k, v in previous.items() if k in counts},
+                    {key(k): v for k, v in counts.items()}, settings["threshold"])
+            except Exception as exc:  # pragma: no cover - a warning, never fatal
+                print(f"::warning title=件数比較::{shop.label}: {exc}")
+        if outcome.state == "success" and (outcome.category_failures or outcome.warnings):
+            outcome.state = "warning"
+    return specs + missing, runs
+
+
+def _publish_categories(client, specs, category_runs) -> dict[str, dict]:
+    """Publish each category sheet on its own; a failure stops only that sheet."""
+    results = {}
+    for spec in specs:
+        runs = category_runs.get(spec.key)
+        if runs is None:
+            results[spec.key] = {"skipped": "比較シートが未作成（承認後に作成）"}
+            continue
+        if not runs:
+            results[spec.key] = {"skipped": "取得対象の店舗なし"}
+            continue
+        try:
+            results[spec.key] = publish_prices(client, runs, spec)
+        except Exception as exc:
+            results[spec.key] = {"error": f"{type(exc).__name__}: {exc}"}
+    return results
 
 
 def _save_history(raw_dir: Path, run_info: dict | None, outcomes: dict, collected: dict,
@@ -212,6 +379,8 @@ def _save_history(raw_dir: Path, run_info: dict | None, outcomes: dict, collecte
             got = collected.get(shop.shop_id, {})
             result = got.get("result")
             usable = result is not None and outcome.state != "error"
+            if result is None:
+                result = got.get("categories")
             stores.append({
                 "shop_id": shop.shop_id, "label": shop.label,
                 "enabled": enabled.get(shop.shop_id), "state": outcome.state,
@@ -219,7 +388,8 @@ def _save_history(raw_dir: Path, run_info: dict | None, outcomes: dict, collecte
                 "warnings": [w.detail for w in outcome.warnings],
                 "failures": outcome.failures,
                 # A failed store has no observations (「不明」, not 「掲載なし」).
-                "listings": list(result.raw) if usable else [],
+                "listings": _merged_listings(result.raw if usable else [],
+                                             got.get("categories")),
                 "fetched_at": result.fetched_at.isoformat() if result is not None else "",
                 "store_updated_at": result.store_updated_at if result is not None else "",
                 "store_updated_text": result.store_updated_text if result is not None else ""})
@@ -260,6 +430,16 @@ def actions_report(result: dict | None, *, error: str = "") -> tuple[str, list[s
     if publish:
         lines += ["", f"反映：{publish.get('records', 0)}件、商品 {publish.get('products', 0)}、"
                       f"新規商品 {publish.get('new_products', 0)}"]
+    for key, category in (result.get("categories") or {}).items():
+        sheet = SPEC_BY_KEY[key].sheet
+        if "error" in category:
+            lines.append(f"- {sheet}：**反映停止** {category['error']}（BOX価格比較は影響なし）")
+            notes.append(f"::error title={sheet} 反映停止::{category['error']}")
+        elif "skipped" in category:
+            lines.append(f"- {sheet}：未実施（{category['skipped']}）")
+        else:
+            lines.append(f"- {sheet}：{category.get('records', 0)}件、"
+                         f"商品 {category.get('products', 0)}、新規商品 {category.get('new_products', 0)}")
     return "\n".join(lines) + "\n", notes, failed
 
 
@@ -336,7 +516,7 @@ def _shop_id(label: str) -> str:
 
 
 MODES = ("dry-run", "publish", "migrate-dry-run", "backup", "migrate", "restore-dry-run",
-         "restore")
+         "restore", "add-category-sheets", "add-store-order", "apply-display-order")
 
 
 def migrate_with_backup(client, backup_dir: Path, *, now=None) -> dict:
@@ -367,6 +547,52 @@ def save_pre_migration_backup(client, backup_dir: Path, *, now=None, source=None
     stamp = (now or datetime.now(timezone.utc)).strftime("%Y%m%dT%H%M%SZ")
     return save_backup(create_backup(client, now=now, source=source),
                        backup_dir / f"pre-migration-{stamp}.json")
+
+
+def add_category_sheets_from_backup(client, path: Path) -> dict:
+    """Add the category sheets only if the saved backup still equals the sheet
+    (BOX価格比較, 商品マスタ and 設定・ログ are not changed)."""
+    from .backup import BackupError, create_backup, load_backup
+    from .category_sheets import add_category_sheets
+    from .restore import compare
+
+    backup = load_backup(path)
+    before = create_backup(client)["backup"]
+    changed = compare(backup, before)
+    if changed:
+        raise BackupError(f"sheet changed after the backup ({changed[:3]}); take a new backup")
+    result = add_category_sheets(client)
+    if compare(backup, create_backup(client)["backup"]):
+        raise RuntimeError("the three existing sheets changed while adding category sheets")
+    return {"backup": str(path), **result}
+
+
+def add_store_order_from_backup(client, path: Path) -> dict:
+    """Add the 店舗表示順 column (K of 設定・ログ) with the current order, only
+    if the saved backup still equals the sheets.  Nothing else changes."""
+    from .backup import BackupError, create_backup, load_backup
+    from .restore import compare
+    from .store_order import add_store_order_setting
+
+    backup = load_backup(path)
+    changed = compare(backup, create_backup(client)["backup"])
+    if changed:
+        raise BackupError(f"sheet changed after the backup ({changed[:3]}); take a new backup")
+    result = add_store_order_setting(client)
+    after = create_backup(client)["backup"]
+    other = [p for p in compare(backup, after) if p != f"{LOG_SHEET}: values"]
+    from .store_order import STORE_ORDER_COLUMN
+
+    def without_k(rows):
+        return [[v for c, v in enumerate(row) if c != STORE_ORDER_COLUMN] for row in rows]
+    if compare({"sheets": {LOG_SHEET: {**backup["sheets"][LOG_SHEET],
+                                       "values": without_k(backup["sheets"][LOG_SHEET]["values"])}}},
+               {"sheets": {LOG_SHEET: {**after["sheets"][LOG_SHEET],
+                                       "values": without_k(after["sheets"][LOG_SHEET]["values"])}}}):
+        other.append(f"{LOG_SHEET}: cells outside 店舗表示順")
+    if other:
+        raise RuntimeError(f"unexpected change while adding 店舗表示順: {other}")
+    return {"backup": str(path), **result}
 
 
 def migrate_from_backup(client, path: Path) -> dict:
@@ -409,6 +635,9 @@ def main() -> int:
                         help="publish: exit 1 after publishing if a store failed (scheduled runs)")
     parser.add_argument("--require-history", action="store_true",
                         help="publish: an unset history destination is an error (scheduled runs)")
+    parser.add_argument("--categories", default=os.environ.get("CATEGORIES", ""),
+                        help="dry-run/publish: added comparison sheets to collect and publish "
+                             "(pokemon_sets,one_piece_box; default none = BOX only)")
     args = parser.parse_args()
     from .backup import BackupError, load_backup
     from .memory_sheets import MemorySheets
@@ -418,6 +647,7 @@ def main() -> int:
 
     live = SheetsClient(os.environ["SPREADSHEET_ID"].strip(), os.environ["ACCESS_TOKEN"])
     only = tuple(args.only.split(",")) if args.only else None
+    categories = tuple(x.strip() for x in args.categories.split(",") if x.strip())
     if args.mode in ("restore-dry-run", "restore"):
         if not args.backup:
             parser.error("--backup is required for restore modes")
@@ -439,6 +669,36 @@ def main() -> int:
             return 2
         print(f"backup saved and verified: {path}")
         return 0
+    if args.mode == "add-category-sheets":
+        if not args.backup:
+            parser.error("--backup (from --mode backup, already uploaded) is required")
+        try:
+            result = add_category_sheets_from_backup(live, args.backup)
+        except BackupError as exc:
+            print(f"category sheets not added: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    if args.mode == "add-store-order":
+        if not args.backup:
+            parser.error("--backup (from --mode backup, already uploaded) is required")
+        try:
+            result = add_store_order_from_backup(live, args.backup)
+        except BackupError as exc:
+            print(f"店舗表示順 not added: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    if args.mode == "apply-display-order":
+        from .store_order import apply_display_settings
+        result = apply_display_settings(live)
+        for warning in result["stores"]["warnings"]:
+            append_run_log(live, "店舗表示順", "warning", 0,
+                           f"{warning}（前回の表示順を維持）", shop="全店舗")
+            print(f"::warning::店舗表示順: {warning}")
+        print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
+        stores = result["stores"]
+        return 1 if stores["errors"] else 0
     if args.mode == "migrate":
         if not args.backup:
             parser.error("--backup (from --mode backup, already uploaded) is required")
@@ -453,7 +713,8 @@ def main() -> int:
         from .backup import run_source
         info = {**run_source(), "mode": "publish"}
         try:
-            result = run_all(live, only=only, raw_dir=args.raw_dir, run_info=info)
+            result = run_all(live, only=only, raw_dir=args.raw_dir, run_info=info,
+                             categories=categories)
         except Exception as exc:  # the sheet write stopped: the job fails
             report_to_actions(None, error=f"{type(exc).__name__}: {exc}")
             raise
@@ -475,7 +736,8 @@ def main() -> int:
         enable = tuple(x for x in args.enable.split(",") if x)
         from .backup import run_source
         report = rehearse(live, enable=enable, raw_dir=args.raw_dir,
-                          run_info={**run_source(), "mode": "dry-run"})  # writes nothing live
+                          run_info={**run_source(), "mode": "dry-run"},
+                          categories=categories)  # writes nothing live
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps(report, ensure_ascii=False, indent=2, default=str),
                                encoding="utf-8")

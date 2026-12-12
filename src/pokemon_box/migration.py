@@ -15,7 +15,7 @@ changed.  Running it again on a migrated workbook does nothing.
 """
 import re
 
-from .sheet_schema import (COMPARISON_COLUMNS, COMPARISON_HEADERS, COMPARISON_SHEET,
+from .sheet_schema import (BOX_SPEC, COMPARISON_COLUMNS, COMPARISON_HEADERS, COMPARISON_SHEET,
                            LEGACY_SETTINGS_HEADERS, LOG_HEADERS, LOG_SHEET, MIN_COLUMN_WIDTHS,
                            SETTINGS_HEADERS, VISIBLE_COMPARISON_COUNT, column_letter,
                            shop_key)
@@ -99,7 +99,8 @@ def plan(client) -> dict:
     comparison = _grid(client, tabs, COMPARISON_SHEET)
     settings = _grid(client, tabs, LOG_SHEET)
     header = comparison[0] if comparison else []
-    if header == COMPARISON_HEADERS:
+    if BOX_SPEC.store_order_of(header) is not None:
+        # Current layout; the store blocks may be in the operator's 店舗表示順.
         comparison_step = None
     elif len(header) == len(LEGACY_COMPARISON_HEADERS) == len(set(header)) \
             and set(header) == set(LEGACY_COMPARISON_HEADERS):
@@ -240,7 +241,7 @@ def migrate(client, *, enable_stores: tuple[str, ...] = ()) -> dict:
     # the run log is intact, and the new layout is recognised.
     tabs = _tabs(client)
     after_rows = _grid(client, tabs, COMPARISON_SHEET)
-    if after_rows[0] != COMPARISON_HEADERS:
+    if BOX_SPEC.store_order_of(after_rows[0]) is None:
         raise RuntimeError("BOX価格比較 headings differ after migration")
     after = _by_heading(after_rows)
     if len(after) != len(before_comparison):
@@ -257,7 +258,7 @@ def migrate(client, *, enable_stores: tuple[str, ...] = ()) -> dict:
         after_settings[:_log_row(after_settings) - 1]) if r.get("店舗")}
     for old in old_stores:
         if old.get("店舗") and any(new_stores[old["店舗"]].get(h, "") != v
-                                   for h, v in old.items()):
+                                   for h, v in old.items() if h in SETTINGS_HEADERS):
             raise RuntimeError(f"store settings changed: {old['店舗']}")
     if "表示順" not in [str(v) for v in client.get_values(f"'{LOG_SHEET}'!A1:Z1")[0]]:
         raise RuntimeError("表示順 setting lost")

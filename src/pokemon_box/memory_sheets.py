@@ -69,10 +69,11 @@ class MemorySheets:
     def from_backup(cls, body: dict) -> "MemorySheets":
         """A full in-memory copy (values, formulas, layout, formats) of a backup."""
         sheets = body["sheets"]
-        client = cls({name: copy.deepcopy(sheets[name]["values"]) for name in SHEETS},
-                     column_counts={name: sheets[name]["column_count"] for name in SHEETS})
+        names = list(sheets)  # the three sheets and any backed-up category sheet
+        client = cls({name: copy.deepcopy(sheets[name]["values"]) for name in names},
+                     column_counts={name: sheets[name]["column_count"] for name in names})
         client.title = body.get("title", "dry-run")
-        for name in SHEETS:
+        for name in names:
             sheet = sheets[name]
             client.ids[name] = sheet["sheet_id"]
             client.row_counts[name] = sheet["row_count"]
@@ -103,7 +104,9 @@ class MemorySheets:
         meta = client.metadata()
         tabs = {s["properties"]["title"]: s["properties"] for s in meta["sheets"]}
         sheets, widths = {}, {}
-        for name in SHEETS:
+        from .sheet_schema import CATEGORY_SPECS
+        extra = tuple(spec.sheet for spec in CATEGORY_SPECS if spec.sheet in tabs)
+        for name in SHEETS + extra:
             grid = tabs[name]["gridProperties"]
             widths[name] = grid["columnCount"]
             last = column_letter(grid["columnCount"] - 1)
@@ -250,6 +253,22 @@ class MemorySheets:
                                              grid.get("frozenColumnCount", cols))
                 if "columnCount" in grid:
                     self.column_counts[name] = grid["columnCount"]
+            elif kind == "addSheet":
+                props = body["properties"]
+                name, grid = props["title"], props.get("gridProperties", {})
+                if name in self.grids:
+                    raise ValueError(f"sheet already exists: {name}")
+                self.grids[name] = []
+                self.ids[name] = max(self.ids.values(), default=0) + 1
+                self.row_counts[name] = grid.get("rowCount", 1000)
+                self.column_counts[name] = grid.get("columnCount", 26)
+                self.meta[name] = {"hidden_columns": set(), "hidden_rows": set(),
+                                   "frozen": (grid.get("frozenRowCount", 0),
+                                              grid.get("frozenColumnCount", 0)),
+                                   "rules": [], "validation": {}, "protected": [],
+                                   "merges": [], "widths": {}}
+            elif kind == "repeatCell":
+                continue  # cell formats are not modelled
             elif kind == "setDataValidation":
                 rng = body["range"]
                 validation = self.meta[names[rng["sheetId"]]]["validation"]

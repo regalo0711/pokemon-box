@@ -13,14 +13,18 @@ on:
         type: boolean
         default: false
       sort_only:
-        description: 'Apply the selected display order without collecting prices'
+        description: 'Apply 店舗表示順 and the product 表示順 to every comparison sheet without collecting prices'
         type: boolean
         default: false
       store_mode:
-        description: 'Multi-store: dry-run / migrate-dry-run (read-only) / migrate (backup uploaded first) / publish-all / restore-dry-run (read-only) / restore'
+        description: 'Multi-store: dry-run / migrate-dry-run (read-only) / migrate (backup uploaded first) / publish-all / restore-dry-run (read-only) / restore / add-category-sheets, add-store-order (backup uploaded first)'
         type: choice
         default: none
-        options: [none, dry-run, migrate-dry-run, migrate, publish-all, restore-dry-run, restore]
+        options: [none, dry-run, migrate-dry-run, migrate, publish-all, restore-dry-run, restore, add-category-sheets, add-store-order]
+      categories:
+        description: 'dry-run / publish-all: added sheets to collect and publish (pokemon_sets,one_piece_box). Empty = BOX only'
+        type: string
+        default: ''
       backup_run_id:
         description: 'restore modes: ID of the workflow run whose sheets-backup artifact to use'
         type: string
@@ -111,8 +115,8 @@ jobs:
           PYTHONPATH: src:.
         run: python3 -m pokemon_box.pipeline --mode publish --only homura
 
-      - name: Back up the three sheets before migration
-        if: ${{ env.STORE_MODE == 'migrate' && !inputs.publish_homura }}
+      - name: Back up the sheets before changing their layout
+        if: ${{ (env.STORE_MODE == 'migrate' || env.STORE_MODE == 'add-category-sheets' || env.STORE_MODE == 'add-store-order') && !inputs.publish_homura }}
         env:
           ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
           SPREADSHEET_ID: ${{ vars.SPREADSHEET_ID }}
@@ -120,7 +124,7 @@ jobs:
         run: python3 -m pokemon_box.pipeline --mode backup --backup-dir backups
 
       - name: Keep the pre-migration backup before changing the sheet
-        if: ${{ env.STORE_MODE == 'migrate' && !inputs.publish_homura }}
+        if: ${{ (env.STORE_MODE == 'migrate' || env.STORE_MODE == 'add-category-sheets' || env.STORE_MODE == 'add-store-order') && !inputs.publish_homura }}
         uses: actions/upload-artifact@v4
         with:
           name: sheets-backup
@@ -146,6 +150,8 @@ jobs:
           HISTORY_SPREADSHEETS: ${{ vars.HISTORY_SPREADSHEETS }}
           PYTHONPATH: src:.
           DISCARD: ${{ inputs.discard_changes }}
+          # 追加カテゴリ（手動実行で指定したときだけ。定期実行では空 = BOXのみ）
+          CATEGORIES: ${{ inputs.categories }}
         run: |
           case "$STORE_MODE" in
             publish-all)
@@ -155,6 +161,12 @@ jobs:
               else
                 python3 -m pokemon_box.pipeline --mode publish
               fi ;;
+            add-category-sheets)
+              python3 -m pokemon_box.pipeline --mode add-category-sheets \
+                --backup "$(ls backups/pre-migration-*.json | tail -n 1)" ;;
+            add-store-order)
+              python3 -m pokemon_box.pipeline --mode add-store-order \
+                --backup "$(ls backups/pre-migration-*.json | tail -n 1)" ;;
             migrate)
               python3 -m pokemon_box.pipeline --mode migrate \
                 --backup "$(ls backups/pre-migration-*.json | tail -n 1)" ;;
@@ -193,20 +205,12 @@ jobs:
           if-no-files-found: ignore
           retention-days: 90
 
-      - name: Apply display order without collecting prices
+      - name: Apply store and product display order without collecting prices
         if: ${{ inputs.sort_only && !inputs.publish_homura && env.STORE_MODE == 'none' }}
         env:
           ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
           SPREADSHEET_ID: ${{ vars.SPREADSHEET_ID }}
           PYTHONPATH: src:.
-        run: |
-          python3 - <<'PY'
-          import os
-          from pokemon_box.export import sort_comparison
-          from pokemon_box.sheets import SheetsClient
-
-          client = SheetsClient(os.environ['SPREADSHEET_ID'].strip(),
-                                os.environ['ACCESS_TOKEN'])
-          summary = sort_comparison(client)
-          print('BOX価格比較 display order applied without collection:', summary)
-          PY
+        # 価格は取得しない。店舗表示順（設定・ログK列）と商品の表示順を、
+        # 存在する比較シート（BOX・ポケカセット・ワンピBOX）すべてに反映する
+        run: python3 -m pokemon_box.pipeline --mode apply-display-order

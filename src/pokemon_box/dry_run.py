@@ -16,7 +16,7 @@ from .pipeline import run_all
 from .restore import compare, plan_restore, restore
 from .export import sort_setting as sort_setting_value
 from .sheet_logging import _log_header_row, read_layout
-from .sheet_schema import (COMPARISON_COLUMNS, COMPARISON_HEADERS, COMPARISON_SHEET, LOG_SHEET,
+from .sheet_schema import (BOX_SPEC, COMPARISON_COLUMNS, COMPARISON_HEADERS, COMPARISON_SHEET, LOG_SHEET,
                            MASTER_SHEET, VISIBLE_COMPARISON_COUNT, column_letter, shop_key)
 from .shops import GROUP_PREFIXES, SHOPS
 
@@ -81,8 +81,36 @@ def _release_order_ok(rows) -> bool:
     return present == sorted(present, reverse=True) and blanks_last
 
 
+def _category_report(memory, result) -> dict:
+    """What each added sheet would show (rows, prices per store, summaries)."""
+    from .sheet_schema import SPEC_BY_KEY
+    out = {}
+    for key, summary in (result.get("categories") or {}).items():
+        spec = SPEC_BY_KEY[key]
+        entry = {"sheet": spec.sheet, **{k: v for k, v in summary.items()
+                                         if k in ("records", "products", "new_products",
+                                                  "matched", "unmatched", "ambiguous",
+                                                  "store_errors", "error", "skipped")}}
+        if spec.sheet in memory.grids:
+            header, rows = _rows(memory, spec.sheet)
+            entry["columns"] = len(header)
+            entry["headings_ok"] = spec.store_order_of(header) is not None
+            entry["rows"] = len(rows)
+            entry["hidden_from"] = min(memory.meta[spec.sheet]["hidden_columns"], default=None)
+            prices = {}
+            for shop in SHOPS:
+                for prefix, _, visible in spec.groups:
+                    heading = spec.columns[shop_key(shop.shop_id, prefix, "price")]
+                    n = sum(1 for r in rows if r.get(heading) not in ("", None))
+                    if n:
+                        prices[heading] = n
+            entry["prices"] = prices
+        out[key] = entry
+    return out
+
+
 def rehearse(live, *, enable=("masai", "lounge"), factory=None, raw_dir=None,
-             run_info=None) -> dict:
+             run_info=None, categories=(), category_factory=None) -> dict:
     document = create_backup(live)              # the only access to the official sheet
     memory = MemorySheets.from_backup(document["backup"])
     report = {"source_title": document["backup"]["title"],
@@ -106,7 +134,7 @@ def rehearse(live, *, enable=("masai", "lounge"), factory=None, raw_dir=None,
     migrate(memory, enable_stores=tuple(enable))
     header = memory.grids[COMPARISON_SHEET][0]
     report["after_migration"] = {
-        "headings_match_spec": header == COMPARISON_HEADERS,
+        "headings_match_spec": BOX_SPEC.store_order_of(header) is not None,
         "columns": len(header),
         "visible": {column_letter(i): h for i, h in enumerate(header[:VISIBLE_COMPARISON_COUNT])},
         "hidden": f"{column_letter(VISIBLE_COMPARISON_COUNT)}..{column_letter(len(header) - 1)}",
@@ -122,7 +150,14 @@ def rehearse(live, *, enable=("masai", "lounge"), factory=None, raw_dir=None,
     }
 
     kwargs = {"factory": factory} if factory else {}
+    if categories:
+        # The category sheets are created in the in-memory copy only.
+        from .category_sheets import add_category_sheets
+        report["category_sheets"] = add_category_sheets(memory)
+        kwargs.update(categories=tuple(categories), category_factory=category_factory)
     result = run_all(memory, raw_dir=raw_dir, run_info=run_info, **kwargs)
+    if categories:
+        report["categories"] = _category_report(memory, result)
     publish = result["publish"] or {}
     after_ids = _by_id(memory)
     _, master_after = _rows(memory, MASTER_SHEET)
@@ -178,6 +213,6 @@ def rehearse(live, *, enable=("masai", "lounge"), factory=None, raw_dir=None,
         document["backup"], create_backup(memory)["backup"])
     migrate(memory)
     report["restore"]["remigrated_headings_match_spec"] = (
-        memory.grids[COMPARISON_SHEET][0] == COMPARISON_HEADERS)
+        BOX_SPEC.store_order_of(memory.grids[COMPARISON_SHEET][0]) is not None)
     report["official_sheet_writes"] = 0  # the live client is only read above
     return report

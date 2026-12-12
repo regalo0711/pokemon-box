@@ -18,9 +18,14 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
-from collectors.common import TARGET_BOX, RawListing
+from collectors.common import (ONE_PIECE_BOX, SPECIAL_BOX, SPECIAL_SET, START_DECK,
+                               STARTER_SET, TARGET_BOX, RawListing)
 
 from .shops import SHOP_BY_ID
+
+# Categories with a comparison sheet; anything else is excluded on purpose.
+COMPARED_CATEGORIES = {TARGET_BOX, SPECIAL_BOX, SPECIAL_SET, START_DECK, STARTER_SET,
+                       ONE_PIECE_BOX}
 
 GROUP_LABELS = {"first": "第1（有・未開封）", "second": "第2（無・カット）", "": "対象外"}
 CONDITION_LABELS = {"sealed": "シュリンクあり", "unsealed": "シュリンクなし",
@@ -89,20 +94,26 @@ def save_collected(out_dir: Path, stores: dict[str, dict], run: dict) -> dict:
         label = SHOP_BY_ID[shop_id].label
         result = info.get("result")
         listings = list(result.raw) if result is not None else []
+        extra = info.get("categories")  # added categories (collectors/extra.py)
+        if extra is not None:
+            from collectors.extra import merge_raw
+            listings = merge_raw(listings, extra.raw)
         rows = [_listing_row(item) for item in listings]
-        if result is not None:
+        if result is not None or extra is not None:
             _write_csv(raw_dir / f"{shop_id}.csv", RAW_COLUMNS, rows)
         # Excluded on purpose (not a failure): other products, conditions
         # outside the comparison and prices at or above the safety cap.
         excluded += [row for item, row in zip(listings, rows)
-                     if item.category != TARGET_BOX or not item.price_group
-                     or item.status == "over_limit"]
+                     if not item.price_group or item.status == "over_limit"
+                     or item.category not in COMPARED_CATEGORIES]
         errors += [{"shop_id": shop_id, "shop": label, "kind": "商品取得異常",
                     "raw_name": item.raw_name, "raw_price": item.raw_price,
                     "raw_condition": item.raw_condition, "source_url": item.source_url,
                     "detail": item.note} for item in listings if item.status == "error"]
         over_limit = sum(item.status == "over_limit" for item in listings)
-        for scope, reason in (result.failures.items() if result is not None else []):
+        failures = {**(result.failures if result is not None else {}),
+                    **(extra.failures if extra is not None else {})}
+        for scope, reason in failures.items():
             errors.append({"shop_id": shop_id, "shop": label, "kind": "取得範囲の失敗",
                            "raw_condition": scope, "detail": reason})
         if info["state"] == "error" and result is None:
@@ -114,9 +125,11 @@ def save_collected(out_dir: Path, stores: dict[str, dict], run: dict) -> dict:
         summary[shop_id] = {
             "shop": label, "state": info["state"], "detail": info.get("detail", ""),
             "listings": len(listings), "categories": categories,
-            "records": len(result.records) if result is not None else 0,
-            "counts": dict(result.counts) if result is not None else {},
-            "failures": dict(result.failures) if result is not None else {},
+            "records": (len(result.records) if result is not None else 0)
+                       + (len(extra.records) if extra is not None else 0),
+            "counts": {**(dict(result.counts) if result is not None else {}),
+                       **(dict(extra.counts) if extra is not None else {})},
+            "failures": failures,
             "item_errors": sum(item.status == "error" for item in listings),
             "over_limit": over_limit,
             "fetched_at": result.fetched_at.isoformat() if result is not None else "",

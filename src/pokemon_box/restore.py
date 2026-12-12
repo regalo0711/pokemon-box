@@ -1,4 +1,4 @@
-"""Put the three sheets back to a verified backup (e.g. after a failed migration).
+"""Put the backed-up sheets (three, or five with the category sheets) back to a verified backup (e.g. after a failed migration).
 
 ``plan_restore`` is read-only.  It maps the current sheets onto the backup
 (columns and rows that the migration inserted are recognised by position and
@@ -26,7 +26,8 @@ from .migration import DEFAULT_THRESHOLD
 from .sheet_schema import COMPARISON_HEADERS, LOG_HEADERS, LOG_SHEET, column_letter
 from .shops import SHOPS
 
-MIGRATION_SETTINGS_HEADINGS = ("件数急減警告", "エラー詳細")
+STORE_ORDER_HEADING = "店舗表示順"
+MIGRATION_SETTINGS_HEADINGS = ("件数急減警告", "エラー詳細", STORE_ORDER_HEADING)
 
 
 class RestoreError(RuntimeError):
@@ -42,10 +43,14 @@ def _cell(rows, r, c):
 
 
 def _align(current: list, original: list) -> list[int]:
-    """Indices of ``current`` that hold ``original`` in order; others were inserted."""
+    """Indices of ``current`` that hold ``original`` in order; others were inserted.
+
+    A heading the backup had blank may since hold 店舗表示順 (written into the
+    free column K, not inserted)."""
     kept, j = [], 0
     for i, value in enumerate(current):
-        if j < len(original) and str(value) == str(original[j]):
+        if j < len(original) and (str(value) == str(original[j]) or (
+                _blank(original[j]) and str(value) == STORE_ORDER_HEADING)):
             kept.append(i)
             j += 1
     if j != len(original):
@@ -143,7 +148,10 @@ def _diff(name: str, current: dict, backup: dict) -> SheetPlan:
             before, after = _cell(original, i, j), _cell(rows, r, c)
             if _blank(before) and _blank(after) or before == after:
                 continue
-            group = plan.migration if _blank(before) and r in is_store_row else plan.changes
+            setting = (name == LOG_SHEET and str(_cell(rows, 0, c)) == STORE_ORDER_HEADING
+                       and r not in delete_rows)
+            group = (plan.migration if _blank(before) and (r in is_store_row or setting)
+                     else plan.changes)
             record(group, r, c, before, after, header[j])
     return plan
 
@@ -155,7 +163,10 @@ def plan_restore(client, document: dict) -> dict:
     if current.get("title") != backup.get("title"):
         raise RestoreError("backup belongs to a different spreadsheet title")
     plans = {}
-    for name in SHEETS:
+    missing = [name for name in backup["sheets"] if name not in current["sheets"]]
+    if missing:
+        raise RestoreError(f"sheets in the backup are missing now: {missing}")
+    for name in backup["sheets"]:
         if current["sheets"][name]["sheet_id"] != backup["sheets"][name]["sheet_id"]:
             raise RestoreError(f"{name} is a different tab than in the backup")
         plans[name] = _diff(name, current["sheets"][name], backup["sheets"][name])
@@ -166,6 +177,9 @@ def plan_restore(client, document: dict) -> dict:
         "delete_rows": {n: [r + 1 for r in p.delete_rows] for n, p in plans.items()},
         "migration_cells": sum(len(p.migration) for p in plans.values()),
         "changes": [item for p in plans.values() for item in p.changes],
+        # Sheets created after the backup (e.g. category sheets added later)
+        # are left as they are; removing a sheet is never automatic.
+        "sheets_added_after_backup": [n for n in current["sheets"] if n not in backup["sheets"]],
         "_plans": plans,
     }
 
@@ -195,7 +209,7 @@ def restore(client, document: dict, *, discard_changes: bool = False,
     meta = {s["properties"]["title"]: s["properties"] for s in client.metadata()["sheets"]}
 
     # 1. Structure: remove inserted rows/columns (right/bottom first).
-    for name in SHEETS:
+    for name in backup["sheets"]:
         plan = steps["_plans"][name]
         sid = meta[name]["sheetId"]
         requests = []
@@ -207,10 +221,11 @@ def restore(client, document: dict, *, discard_changes: bool = False,
             client.batch_update(requests)
 
     # 1b. Columns moved by the migration go back to the backed-up order.
-    for name in SHEETS:
+    for name in backup["sheets"]:
         header = [str(h) for h in backup["sheets"][name]["values"][0]]
-        if len(header) != backup["sheets"][name]["column_count"] or len(set(header)) != len(header):
-            continue
+        if (len(header) != backup["sheets"][name]["column_count"] or len(set(header)) != len(header)
+                or any(not h for h in header)):
+            continue  # only sheets with every column named (not 設定・ログ) are reordered
         sid = backup["sheets"][name]["sheet_id"]
         width = {t["properties"]["title"]: t["properties"]["gridProperties"]["columnCount"]
                  for t in client.metadata()["sheets"]}[name]
@@ -229,7 +244,7 @@ def restore(client, document: dict, *, discard_changes: bool = False,
             client.batch_update(moves)
 
     meta = {s["properties"]["title"]: s["properties"] for s in client.metadata()["sheets"]}
-    for name in SHEETS:
+    for name in backup["sheets"]:
         sheet = backup["sheets"][name]
         sid = meta[name]["sheetId"]
         grid = meta[name]["gridProperties"]
@@ -247,7 +262,7 @@ def restore(client, document: dict, *, discard_changes: bool = False,
 
     # 2. Values (RAW) over the whole backed-up grid, then formulas.
     data, formulas = [], []
-    for name in SHEETS:
+    for name in backup["sheets"]:
         sheet = backup["sheets"][name]
         last = column_letter(sheet["column_count"] - 1)
         rows = [[_cell(sheet["values"], r, c) for c in range(sheet["column_count"])]
@@ -266,7 +281,7 @@ def restore(client, document: dict, *, discard_changes: bool = False,
     # 3. Formats, hidden columns/rows, frozen panes, data validation.
     current = create_backup(client)["backup"]
     requests = []
-    for name in SHEETS:
+    for name in backup["sheets"]:
         sheet, now = backup["sheets"][name], current["sheets"][name]
         sid = sheet["sheet_id"]
         for _ in now["conditional_formats"]:
@@ -322,7 +337,10 @@ def _trim(rows: list) -> list:
 def compare(expected: dict, actual: dict) -> list[str]:
     """Differences between two backups in everything restore puts back."""
     problems = []
-    for name in SHEETS:
+    for name in expected["sheets"]:
+        if name not in actual["sheets"]:
+            problems.append(f"{name}: missing")
+            continue
         e, a = expected["sheets"][name], actual["sheets"][name]
         ev, av = _trim(e["values"]), _trim(a["values"])
         for key in set(e["formulas"]):  # computed values may differ; formulas must not

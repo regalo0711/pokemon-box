@@ -15,6 +15,8 @@ _CONDITION_ALIASES = {
     "未開封(テープ未カット)": "unopened",
     "未開封(テープ未切断)": "unopened",
     "テープ未カット": "unopened", "テープ未切断": "unopened",
+    # The store states the box tape is still on (ホムラ「未開封BOX/テープ付」, マサイ「テープ付き」).
+    "テープ付": "unopened", "テープ付き": "unopened",
     "tape uncut": "unopened",
     "テープカット": "tape_cut", "tape cut": "tape_cut",
     "開封済み": "opened", "opened": "opened",

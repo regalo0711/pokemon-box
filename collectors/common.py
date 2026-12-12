@@ -35,7 +35,14 @@ SPECIAL_SET = "スペシャルセット"
 CARTON = "カートン"
 PACK = "パック"
 OTHER = "その他"
-CATEGORIES = (TARGET_BOX, SPECIAL_SET, CARTON, PACK, OTHER)
+# Added categories (collected by collectors/extra.py; not in BOX価格比較).
+SPECIAL_BOX = "スペシャルBOX"
+START_DECK = "スタートデッキ"
+STARTER_SET = "スターターセット"
+ONE_PIECE_BOX = "ワンピースBOX"
+OVERSEAS = "海外版"
+CATEGORIES = (TARGET_BOX, SPECIAL_SET, CARTON, PACK, OTHER,
+              SPECIAL_BOX, START_DECK, STARTER_SET, ONE_PIECE_BOX, OVERSEAS)
 
 
 @dataclass(frozen=True)

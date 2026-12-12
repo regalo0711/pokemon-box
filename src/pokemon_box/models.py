@@ -108,7 +108,8 @@ def output_group(game_type: str, product_type: str,
         # "Unopened" alone does not prove that the box tape is uncut.
         from .normalize import normalize_name
         label = normalize_name(raw_condition)
-        if not any(term in label for term in ("テープ未カット", "テープ未切断", "tape uncut")):
+        if not any(term in label for term in ("テープ未カット", "テープ未切断", "tape uncut",
+                                              "テープ付")):
             return None
     return group
 
