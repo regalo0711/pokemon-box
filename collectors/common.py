@@ -59,13 +59,17 @@ class RawListing:
     price_group: str = ""
     status: str = ""
     note: str = ""
+    # The store's own identifier of the listing (API id, slug, public id),
+    # kept so an unmatched listing can be matched to 商品マスタ later.
+    store_item_id: str = ""
 
     def __post_init__(self) -> None:
         if self.category not in CATEGORIES:
             raise ValueError(f"unknown listing category: {self.category}")
 
 
-def raw_from_record(record: PriceRecord, raw_price: object, note: str = "") -> RawListing:
+def raw_from_record(record: PriceRecord, raw_price: object, note: str = "",
+                    store_item_id: str = "") -> RawListing:
     if not note and record.status.value == "over_limit":
         note = OVER_LIMIT_NOTE
     if not note and record.status.value == "error":
@@ -76,7 +80,7 @@ def raw_from_record(record: PriceRecord, raw_price: object, note: str = "") -> R
                       record.source_url, record.fetched_at, TARGET_BOX,
                       record.product_name, record.condition.value,
                       record.price_group.value if record.price_group else "",
-                      record.status.value, note)
+                      record.status.value, note, store_item_id)
 
 
 def is_over_limit(raw_price: object) -> bool:
@@ -121,6 +125,11 @@ class CollectionResult:
     fetched_at: datetime
     failures: dict[str, str]
     raw: list[RawListing] = field(default_factory=list)
+    # When the store itself shows when its price list was updated: the text as
+    # displayed and its value at the precision shown (a date stays a date).
+    # Empty when the store shows nothing; never filled from fetched_at.
+    store_updated_at: str = ""
+    store_updated_text: str = ""
 
 
 def utc_now() -> datetime:

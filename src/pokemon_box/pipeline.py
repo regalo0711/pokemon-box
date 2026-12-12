@@ -46,6 +46,7 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
     outcomes: dict[str, StoreOutcome] = {}
     context = {}
     collected: dict[str, dict] = {}
+    enabled: dict[str, bool] = {}
     for shop in SHOPS:
         if only is not None and shop.shop_id not in only:
             continue
@@ -54,6 +55,7 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
         except ValueError as exc:
             outcomes[shop.label] = StoreOutcome(shop.label, "error", f"設定不正: {exc}")
             continue
+        enabled[shop.shop_id] = bool(settings["enabled"])
         if not settings["enabled"]:
             outcomes[shop.label] = StoreOutcome(shop.label, "skipped", "取得OFF")
             continue
@@ -81,7 +83,8 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
             if shop.raw_only_reason:
                 # Raw data only: nothing is compared, counted or written.
                 result = CollectionResult([], {}, result.fetched_at, result.failures,
-                                          result.raw)
+                                          result.raw, result.store_updated_at,
+                                          result.store_updated_text)
                 warnings = []
             item_errors = [r for r in result.records if r.status == FetchStatus.ERROR]
             over_limit = [r for r in result.records if r.status == FetchStatus.OVER_LIMIT]
@@ -119,6 +122,9 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
         except Exception as exc:
             if saved is not None:
                 save_matched(raw_dir, [], saved, error=f"{type(exc).__name__}: {exc}")
+                # What the stores published is still an observation; it is
+                # kept (unmatched) so the history can be recovered later.
+                _save_history(raw_dir, run_info, outcomes, collected, enabled, None)
             kind = ("商品照合エラー" if "identity" in str(exc) or "master" in str(exc)
                     else "書き込み停止")
             try:
@@ -127,14 +133,18 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
                 print("Could not record failure in 設定・ログ:", log_error)
             raise
 
+    resolution = (summary or {}).get("resolution", [])
     if saved is not None and summary is not None:
-        save_matched(raw_dir, summary.get("resolution", []), saved, summary)
+        save_matched(raw_dir, resolution, saved, summary)
     if summary is not None:
         summary = {k: v for k, v in summary.items() if k != "resolution"}
     for label, reason in (summary or {}).get("store_errors", {}).items():
         outcome = outcomes[label]
         outcome.state, outcome.detail = "error", reason
         context[label] = (context[label][0], None)  # nothing of it was published
+    if raw_dir is not None and collected:
+        _save_history(raw_dir, run_info, outcomes, collected, enabled,
+                      resolution if summary is not None else None)
     for label, outcome in outcomes.items():
         if label not in context:
             if outcome.state == "error":  # e.g. an invalid settings row
@@ -184,6 +194,39 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
                        for label, o in outcomes.items()}}
 
 
+def _save_history(raw_dir: Path, run_info: dict | None, outcomes: dict, collected: dict,
+                  enabled: dict, resolution: list | None) -> None:
+    """Write this run's price-history rows next to the raw data (artifact).
+
+    Never raises: the history is an addition and must not stop publishing."""
+    from . import history
+    try:
+        info = dict(run_info or {})
+        info.setdefault("run_id", "local-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
+        stores = []
+        for shop in SHOPS:
+            outcome = outcomes.get(shop.label)
+            if outcome is None:
+                continue
+            got = collected.get(shop.shop_id, {})
+            result = got.get("result")
+            usable = result is not None and outcome.state != "error"
+            stores.append({
+                "shop_id": shop.shop_id, "label": shop.label,
+                "enabled": enabled.get(shop.shop_id), "state": outcome.state,
+                "detail": outcome.detail,
+                "warnings": [w.detail for w in outcome.warnings],
+                "failures": outcome.failures,
+                # A failed store has no observations (「不明」, not 「掲載なし」).
+                "listings": list(result.raw) if usable else [],
+                "fetched_at": result.fetched_at.isoformat() if result is not None else "",
+                "store_updated_at": result.store_updated_at if result is not None else "",
+                "store_updated_text": result.store_updated_text if result is not None else ""})
+        history.save_csv(raw_dir, *history.build(info, stores, resolution))
+    except Exception as exc:  # pragma: no cover - reported, never fatal
+        print(f"::warning title=価格履歴CSV::作成できませんでした: {type(exc).__name__}: {exc}")
+
+
 def actions_report(result: dict | None, *, error: str = "") -> tuple[str, list[str], list[str]]:
     """Markdown summary, workflow annotations and failed stores of one publish run.
 
@@ -229,6 +272,55 @@ def report_to_actions(result: dict | None, *, error: str = "") -> list[str]:
         with open(path, "a", encoding="utf-8") as handle:
             handle.write(text)
     return failed
+
+
+def save_history(raw_dir: Path, *, config: str, official_id: str, client_for,
+                 required: bool = False, today=None) -> tuple[str, str, dict]:
+    """Append this run's history (already saved as CSV in ``raw_dir``).
+
+    Returns (state, detail, result): state is saved / skipped / error.  Any
+    failure here is reported; the latest prices were already published."""
+    from . import history
+    folder = raw_dir / "history"
+    if not config.strip():
+        detail = "履歴の保存先（HISTORY_SPREADSHEETS）が未設定のため、CSVのみ保存"
+        return ("error" if required else "skipped"), detail, {}
+    if not (folder / "observations.csv.gz").exists():
+        return "error", "この実行の価格履歴CSVがありません", {}
+    try:
+        result = history.publish(folder, config=config, official_id=official_id,
+                                 client_for=client_for, today=today)
+    except Exception as exc:
+        return "error", f"{type(exc).__name__}: {exc}", {}
+    detail = (f"{result['file']} / {history.OBS_PREFIX}{result['month']}: "
+              f"追記 {result['appended']}行（登録済み {result['already_present']}行）")
+    return "saved", detail, result
+
+
+def report_history(state: str, detail: str, result: dict, client=None) -> None:
+    """Summary, annotations and the 設定・ログ entry of the history step."""
+    label = {"saved": "保存", "skipped": "未設定", "error": "保存失敗"}[state]
+    lines = ["", "## 価格履歴", "", f"**{label}**：{detail}"]
+    lines += [f"- {w}" for w in result.get("warnings", [])]
+    if state == "error":
+        lines.append("最新価格の反映は完了しています。履歴は成果物 collected-data の "
+                     "history/ から復旧できます（`python3 -m pokemon_box.history`）。")
+        print(f"::error title=価格履歴の保存失敗::{detail}")
+    elif state == "skipped":
+        print(f"::warning title=価格履歴::{detail}")
+    for warning in result.get("warnings", []):
+        print(f"::warning title=価格履歴::{warning}")
+    path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if path:
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write("\n".join(lines) + "\n")
+    if client is not None:
+        try:
+            append_run_log(client, "価格履歴", {"saved": "success"}.get(state, state),
+                           result.get("appended", 0),
+                           "; ".join([detail, *result.get("warnings", [])]), shop="全店舗")
+        except Exception as exc:  # pragma: no cover - visible in the job log
+            print("Could not record the history result in 設定・ログ:", exc)
 
 
 class _Empty:
@@ -314,6 +406,8 @@ def main() -> int:
                         help="dry-run/publish: save collected raw data here before matching")
     parser.add_argument("--fail-on-store-error", action="store_true",
                         help="publish: exit 1 after publishing if a store failed (scheduled runs)")
+    parser.add_argument("--require-history", action="store_true",
+                        help="publish: an unset history destination is an error (scheduled runs)")
     args = parser.parse_args()
     from .backup import BackupError, load_backup
     from .memory_sheets import MemorySheets
@@ -364,10 +458,17 @@ def main() -> int:
             raise
         print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
         failed = report_to_actions(result)
+        token = os.environ["ACCESS_TOKEN"]
+        state, detail, saved = save_history(
+            args.raw_dir, config=os.environ.get("HISTORY_SPREADSHEETS", ""),
+            official_id=live.spreadsheet_id, required=args.require_history,
+            client_for=lambda sheet_id: SheetsClient(sheet_id, token))
+        report_history(state, detail, saved, live)
+        code = 0
         if args.fail_on_store_error and failed:
             print(f"::error title=店舗の取得失敗::{'、'.join(failed)}（他店舗は反映済み）")
-            return 1
-        return 0
+            code = 1
+        return 1 if state == "error" else code
     if args.mode == "dry-run":
         from .dry_run import rehearse
         enable = tuple(x for x in args.enable.split(",") if x)

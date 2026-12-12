@@ -127,7 +127,8 @@ class HomuraCollector:
                         except CollectionError as exc:
                             raw.append(RawListing("homura", item["name"], item.get("price"),
                                                   raw_condition, url, fetched_at, OTHER,
-                                                  note=f"商品名の形式が想定外: {exc}"))
+                                                  note=f"商品名の形式が想定外: {exc}",
+                                                  store_item_id=str(item["id"])))
                             raise ScopeIntegrityError(str(exc)) from exc
                         if item["id"] in seen_ids or product_name in seen_names:
                             raise ScopeIntegrityError(f"duplicate product in category {category_id}: {product_name}")
@@ -149,7 +150,8 @@ class HomuraCollector:
                             price=price, fetched_at=fetched_at, source_url=url,
                             status=status)
                         category_records.append(record)
-                        raw.append(raw_from_record(record, raw_price))
+                        raw.append(raw_from_record(record, raw_price,
+                                                   store_item_id=str(item["id"])))
                     if page == expected_pages:
                         break
                 if len(category_records) != expected_count:

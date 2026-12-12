@@ -77,7 +77,8 @@ def _json_listing(listing: RawListing) -> dict:
             "raw_condition": listing.raw_condition, "condition": listing.condition,
             "category": listing.category, "price_group": listing.price_group,
             "source_url": listing.source_url, "fetched_at": listing.fetched_at.isoformat(),
-            "status": listing.status, "note": listing.note}
+            "status": listing.status, "note": listing.note,
+            "store_item_id": listing.store_item_id}
 
 
 def save_collected(out_dir: Path, stores: dict[str, dict], run: dict) -> dict:
@@ -118,7 +119,9 @@ def save_collected(out_dir: Path, stores: dict[str, dict], run: dict) -> dict:
             "failures": dict(result.failures) if result is not None else {},
             "item_errors": sum(item.status == "error" for item in listings),
             "over_limit": over_limit,
-            "fetched_at": result.fetched_at.isoformat() if result is not None else ""}
+            "fetched_at": result.fetched_at.isoformat() if result is not None else "",
+            "store_updated_at": result.store_updated_at if result is not None else "",
+            "store_updated_text": result.store_updated_text if result is not None else ""}
         payload[shop_id] = {"shop": label, **summary[shop_id],
                             "listings": [_json_listing(item) for item in listings]}
     raw_dir.mkdir(parents=True, exist_ok=True)

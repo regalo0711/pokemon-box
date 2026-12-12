@@ -113,7 +113,11 @@ class RawDataTests(unittest.TestCase):
             self.assertEqual(summary["breakdown"]["stores"]["ホムラ"]["照合成功"], 2)
             self.assertTrue(summary["breakdown"]["stores"]["ホムラ"]["整合"])
             self.assertIn("安全上限除外", summary["breakdown"]["definitions"])
-            text = "".join(p.read_text(encoding="utf-8-sig") for p in out.rglob("*") if p.is_file())
+            import gzip
+            text = "".join(gzip.decompress(p.read_bytes()).decode("utf-8-sig")
+                           if p.suffix == ".gz" else p.read_text(encoding="utf-8-sig")
+                           for p in out.rglob("*") if p.is_file())
+            self.assertTrue((out / "history" / "observations.csv.gz").exists())
             for secret in ("ACCESS_TOKEN", "ya29.", "private_key", "Bearer"):
                 self.assertNotIn(secret, text)
 

@@ -289,7 +289,10 @@ class HokusaiCollector:
         # Rows listed per column (any status), as for the other stores.
         counts = {scope: sum(1 for r in records if r.price_group == group)
                   for scope, group in zip(SCOPES, (PriceGroup.FIRST, PriceGroup.SECOND))}
-        return CollectionResult(records, counts, fetched_at, failures, raw)
+        # Date only, as the store prints it (no time is shown or invented).
+        updated = self.updated or ""
+        return CollectionResult(records, counts, fetched_at, failures, raw, updated,
+                                f"{updated.replace('-', '/')} 更新" if updated else "")
 
     def collect(self) -> list:
         result = self.collect_with_report()

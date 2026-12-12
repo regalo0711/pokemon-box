@@ -137,6 +137,8 @@ jobs:
         env:
           ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
           SPREADSHEET_ID: ${{ vars.SPREADSHEET_ID }}
+          # 価格履歴の保存先（半期ごとの別ファイル）: {"2026下期": "<ID>", ...}
+          HISTORY_SPREADSHEETS: ${{ vars.HISTORY_SPREADSHEETS }}
           PYTHONPATH: src:.
           DISCARD: ${{ inputs.discard_changes }}
         run: |
@@ -144,7 +146,7 @@ jobs:
             publish-all)
               # 定期実行では、店舗の取得失敗があれば反映後にジョブを失敗にして通知する
               if [ "$SCHEDULED" = true ]; then
-                python3 -m pokemon_box.pipeline --mode publish --fail-on-store-error
+                python3 -m pokemon_box.pipeline --mode publish --fail-on-store-error --require-history
               else
                 python3 -m pokemon_box.pipeline --mode publish
               fi ;;

@@ -1,4 +1,4 @@
-"""Scheduled publish-all (every 4 hours, JST 0/4/8/12/16/20) and run visibility."""
+"""Scheduled publish-all (JST 09:07・12:07・15:07・19:07) and run visibility."""
 import os
 import re
 import subprocess
@@ -67,7 +67,7 @@ class WorkflowScheduleTests(unittest.TestCase):
 
     def test_only_scheduled_publish_fails_the_job_on_a_store_error(self):
         self.assertEqual(self.run_case("publish-all", "true"),
-                         "-m pokemon_box.pipeline --mode publish --fail-on-store-error")
+                         "-m pokemon_box.pipeline --mode publish --fail-on-store-error --require-history")
         self.assertEqual(self.run_case("publish-all", "false"),
                          "-m pokemon_box.pipeline --mode publish")
         self.assertEqual(self.run_case("dry-run", "false"), "-m pokemon_box.pipeline --mode dry-run")
@@ -158,6 +158,15 @@ class MainExitCodeTests(unittest.TestCase):
     def test_scheduled_publish_fails_after_publishing_when_a_store_failed(self):
         self.assertEqual(self.publish(self.result("error"), "--fail-on-store-error")[0], 1)
         self.assertEqual(self.publish(self.result("success"), "--fail-on-store-error")[0], 0)
+
+    def test_history_is_required_only_on_scheduled_runs(self):
+        code, summary = self.publish(self.result("success"))
+        self.assertEqual(code, 0)  # by hand: an unset destination is a warning
+        self.assertIn("## 価格履歴", summary)
+        code, summary = self.publish(self.result("success"), "--fail-on-store-error",
+                                     "--require-history")
+        self.assertEqual(code, 1)  # scheduled: prices were published, history was not
+        self.assertIn("最新価格の反映は完了しています", summary)
 
     def test_a_stopped_sheet_write_is_reported_and_fails_the_job(self):
         code, summary = self.publish(None, "--fail-on-store-error",

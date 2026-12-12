@@ -103,3 +103,12 @@ class SheetsClient:
         return self._request(f"/values/{encoded_range}?valueInputOption=RAW",
                              method="PUT", payload={"values": values})
 
+    def append_values(self, range_a1: str, values: list[list[object]]) -> dict:
+        """Add rows after the last row of the table (new rows are inserted, so
+        the sheet grows by exactly these rows)."""
+        if not values or not all(isinstance(row, list) for row in values):
+            raise ValueError("non-empty rows are required")
+        encoded_range = urllib.parse.quote(range_a1, safe="")
+        return self._request(f"/values/{encoded_range}:append?valueInputOption=RAW"
+                             "&insertDataOption=INSERT_ROWS",
+                             method="POST", payload={"values": values})

@@ -236,7 +236,8 @@ class LoungeCollector:
         if category != TARGET_BOX:
             self._exclude(category)
             self.raw.append(RawListing(SHOP_ID, raw_name, raw_price, GRADE, source_url,
-                                       fetched_at, category, note=EXCLUDED_NOTES[category]))
+                                       fetched_at, category, note=EXCLUDED_NOTES[category],
+                                       store_item_id=public_id))
             return None
         product_name, raw_condition = split_name(raw_name)
         key = (product_name, raw_condition)
@@ -248,7 +249,7 @@ class LoungeCollector:
             shop_id=SHOP_ID, raw_name=raw_name, product_name=product_name,
             game_type="pokemon", product_type="box", raw_condition=raw_condition,
             price=price, fetched_at=fetched_at, source_url=source_url, status=status)
-        self.raw.append(raw_from_record(record, raw_price))
+        self.raw.append(raw_from_record(record, raw_price, store_item_id=public_id))
         return record
 
     def collect(self) -> list[PriceRecord]:

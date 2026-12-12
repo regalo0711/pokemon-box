@@ -45,6 +45,24 @@ EXCLUDED_TERMS = ("カートン", "ケース", "パック", "セット", "デッ
 _REF = re.compile(r"\$L?([0-9a-f]+)")
 
 
+# The price list shows e.g. 「2026/12/12 14:45 現在」.  The store does not say
+# whether this is when a price changed or when the list was generated, so it
+# is recorded as the store's own display, at minute precision, in JST (the
+# store's local time; it matched Japan time when observed).
+_UPDATED = re.compile(r"(\d{4})/(\d{1,2})/(\d{1,2})\s+(\d{1,2}):(\d{2})(?:<!-- -->)?\s*現在")
+
+
+def store_updated(html: str) -> tuple[str, str]:
+    """(value, displayed text) of the 「… 現在」 time, or ("", "") if absent or
+    ambiguous.  A missing display never fails the collection."""
+    found = {m.groups() for m in _UPDATED.finditer(html)}
+    if len(found) != 1:
+        return "", ""
+    y, mo, d, h, mi = (int(x) for x in found.pop())
+    return (f"{y:04d}-{mo:02d}-{d:02d}T{h:02d}:{mi:02d}+09:00",
+            f"{y:04d}/{mo:02d}/{d:02d} {h:02d}:{mi:02d} 現在")
+
+
 class _CardParser(HTMLParser):
     """Collect product cards from the rendered price list."""
 
@@ -302,7 +320,8 @@ class MasaiCollector:
             if product_name is None:  # sets, cartons, packs, supplies, other games
                 category, note = _classify_other(raw_name, card["category"])
                 raw.append(RawListing("masai", raw_name, card["price"].strip(), "",
-                                      source, fetched_at, category, note=note))
+                                      source, fetched_at, category, note=note,
+                                      store_item_id=slug))
                 continue
             suspended = any(term in text for text in [raw_name, *card["badges"]]
                             for term in SUSPENDED_TERMS)
@@ -319,7 +338,8 @@ class MasaiCollector:
                     raw.append(RawListing("masai", raw_name, price, label, source, fetched_at,
                                           TARGET_BOX,
                                           product_name=product_name,
-                                          note="対象外の状態ラベル（シュリンク付き／無し以外）"))
+                                          note="対象外の状態ラベル（シュリンク付き／無し以外）",
+                                          store_item_id=slug))
             for store_label, scope in CONDITION_LABELS.items():
                 if scope in failures or store_label not in labels:
                     continue
@@ -337,7 +357,7 @@ class MasaiCollector:
                 scope_records[scope].append(record)
                 raw.append(raw_from_record(record, raw_price,
                                            note=f"店舗表記: {store_label}" if status ==
-                                           FetchStatus.SUCCESS else ""))
+                                           FetchStatus.SUCCESS else "", store_item_id=slug))
         records = [record for scope in SCOPES for record in scope_records[scope]]
         counts = {scope: len(scope_records[scope]) for scope in SCOPES}
         for scope in SCOPES:
@@ -345,7 +365,9 @@ class MasaiCollector:
                 failures[scope] = f"no products found for {scope}"
         if records:
             validate_batch(records)
-        return CollectionResult(records, counts, fetched_at, failures, raw)
+        updated_at, updated_text = store_updated(html)
+        return CollectionResult(records, counts, fetched_at, failures, raw,
+                                updated_at, updated_text)
 
     def collect(self) -> list[PriceRecord]:
         result = self.collect_with_report()

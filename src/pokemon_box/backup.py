@@ -74,7 +74,8 @@ def run_source() -> dict:
     """Which workflow run and commit made a backup (no secrets)."""
     import os
     return {key: os.environ[env] for key, env in (
-        ("run_id", "GITHUB_RUN_ID"), ("commit", "GITHUB_SHA"), ("ref", "GITHUB_REF_NAME"))
+        ("run_id", "GITHUB_RUN_ID"), ("run_attempt", "GITHUB_RUN_ATTEMPT"),
+        ("trigger", "GITHUB_EVENT_NAME"), ("commit", "GITHUB_SHA"), ("ref", "GITHUB_REF_NAME"))
         if os.environ.get(env)}
 
 
