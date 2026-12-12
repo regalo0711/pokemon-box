@@ -184,6 +184,53 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
                        for label, o in outcomes.items()}}
 
 
+def actions_report(result: dict | None, *, error: str = "") -> tuple[str, list[str], list[str]]:
+    """Markdown summary, workflow annotations and failed stores of one publish run.
+
+    Nothing here changes what was published: it only makes store failures,
+    count-drop warnings and a stopped sheet write visible on the run page."""
+    if result is None:
+        text = f"## 反映結果\n\n**書き込み停止**：{error}\n\n前回の価格はそのまま残っています。\n"
+        return text, [f"::error title=書き込み停止::{error}"], []
+    lines = ["## 反映結果", "", "| 店舗 | 状態 | 取得件数 | 有効価格 | 警告・異常 |",
+             "| --- | --- | --- | --- | --- |"]
+    notes, failed = [], []
+    matched = (result.get("publish") or {}).get("matched", {})
+    for label, store in result.get("stores", {}).items():
+        state = store["state"]
+        counts = "、".join(f"{k} {v}" for k, v in store.get("counts", {}).items())
+        problems = list(store.get("warnings", []))
+        problems += [f"{k}: {v}" for k, v in store.get("failures", {}).items()]
+        if store.get("item_errors"):
+            problems.append(f"価格を採用できない商品 {store['item_errors']}件")
+        if state == "error":
+            problems.insert(0, store.get("detail", ""))
+            failed.append(label)
+            notes.append(f"::error title={label} 取得失敗::{store.get('detail', '')}（前回価格を保持）")
+        elif state == "warning":
+            notes.append(f"::warning title={label} 要確認::{'; '.join(problems)}")
+        valid = matched.get(label, "") if state != "skipped" else ""
+        lines.append(f"| {label} | {state} | {counts} | {valid} | "
+                     f"{'; '.join(p for p in problems if p)} |")
+    publish = result.get("publish") or {}
+    if publish:
+        lines += ["", f"反映：{publish.get('records', 0)}件、商品 {publish.get('products', 0)}、"
+                      f"新規商品 {publish.get('new_products', 0)}"]
+    return "\n".join(lines) + "\n", notes, failed
+
+
+def report_to_actions(result: dict | None, *, error: str = "") -> list[str]:
+    """Write the run summary for GitHub Actions; returns the failed stores."""
+    text, notes, failed = actions_report(result, error=error)
+    for note in notes:
+        print(note.replace("\n", " "))
+    path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if path:
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(text)
+    return failed
+
+
 class _Empty:
     raw: list = []
 
@@ -265,6 +312,8 @@ def main() -> int:
     parser.add_argument("--report", type=Path, default=Path("dry-run-report/report.json"))
     parser.add_argument("--raw-dir", type=Path, default=Path("collected-data"),
                         help="dry-run/publish: save collected raw data here before matching")
+    parser.add_argument("--fail-on-store-error", action="store_true",
+                        help="publish: exit 1 after publishing if a store failed (scheduled runs)")
     args = parser.parse_args()
     from .backup import BackupError, load_backup
     from .memory_sheets import MemorySheets
@@ -308,8 +357,16 @@ def main() -> int:
     if args.mode == "publish":
         from .backup import run_source
         info = {**run_source(), "mode": "publish"}
-        print(json.dumps(run_all(live, only=only, raw_dir=args.raw_dir, run_info=info),
-                         ensure_ascii=False, indent=2, default=str))
+        try:
+            result = run_all(live, only=only, raw_dir=args.raw_dir, run_info=info)
+        except Exception as exc:  # the sheet write stopped: the job fails
+            report_to_actions(None, error=f"{type(exc).__name__}: {exc}")
+            raise
+        print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
+        failed = report_to_actions(result)
+        if args.fail_on_store_error and failed:
+            print(f"::error title=店舗の取得失敗::{'、'.join(failed)}（他店舗は反映済み）")
+            return 1
         return 0
     if args.mode == "dry-run":
         from .dry_run import rehearse

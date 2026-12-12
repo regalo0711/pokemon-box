@@ -25,6 +25,12 @@ on:
         type: boolean
         default: false
 
+# 手動実行と定期実行を1本ずつ順に動かす。実行中の処理は新しい実行で止めない
+# （待機中の実行は1件だけ保持され、さらに新しい実行が来ると待機中の古い方が取り消される）。
+concurrency:
+  group: pokemon-box-official-sheet
+  cancel-in-progress: false
+
 permissions:
   contents: read
   id-token: write
@@ -34,6 +40,10 @@ jobs:
   sheets-test:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      # 定期実行では publish-all、手動実行では選んだ値（inputs は定期実行では空）
+      STORE_MODE: ${{ github.event_name == 'schedule' && 'publish-all' || inputs.store_mode }}
+      SCHEDULED: ${{ github.event_name == 'schedule' }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -97,7 +107,7 @@ jobs:
         run: python3 -m pokemon_box.pipeline --mode publish --only homura
 
       - name: Back up the three sheets before migration
-        if: ${{ inputs.store_mode == 'migrate' && !inputs.publish_homura }}
+        if: ${{ env.STORE_MODE == 'migrate' && !inputs.publish_homura }}
         env:
           ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
           SPREADSHEET_ID: ${{ vars.SPREADSHEET_ID }}
@@ -105,7 +115,7 @@ jobs:
         run: python3 -m pokemon_box.pipeline --mode backup --backup-dir backups
 
       - name: Keep the pre-migration backup before changing the sheet
-        if: ${{ inputs.store_mode == 'migrate' && !inputs.publish_homura }}
+        if: ${{ env.STORE_MODE == 'migrate' && !inputs.publish_homura }}
         uses: actions/upload-artifact@v4
         with:
           name: sheets-backup
@@ -114,7 +124,7 @@ jobs:
           retention-days: 90
 
       - name: Download backup for restore
-        if: ${{ startsWith(inputs.store_mode, 'restore') }}
+        if: ${{ startsWith(env.STORE_MODE, 'restore') }}
         uses: actions/download-artifact@v4
         with:
           name: sheets-backup
@@ -123,16 +133,21 @@ jobs:
           github-token: ${{ github.token }}
 
       - name: Multi-store dry run, migration or publish
-        if: ${{ inputs.store_mode != 'none' && !inputs.publish_homura }}
+        if: ${{ env.STORE_MODE != 'none' && !inputs.publish_homura }}
         env:
           ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
           SPREADSHEET_ID: ${{ vars.SPREADSHEET_ID }}
           PYTHONPATH: src:.
-          STORE_MODE: ${{ inputs.store_mode }}
           DISCARD: ${{ inputs.discard_changes }}
         run: |
           case "$STORE_MODE" in
-            publish-all) python3 -m pokemon_box.pipeline --mode publish ;;
+            publish-all)
+              # 定期実行では、店舗の取得失敗があれば反映後にジョブを失敗にして通知する
+              if [ "$SCHEDULED" = true ]; then
+                python3 -m pokemon_box.pipeline --mode publish --fail-on-store-error
+              else
+                python3 -m pokemon_box.pipeline --mode publish
+              fi ;;
             migrate)
               python3 -m pokemon_box.pipeline --mode migrate \
                 --backup "$(ls backups/pre-migration-*.json | tail -n 1)" ;;
@@ -145,7 +160,7 @@ jobs:
           esac
 
       - name: Keep the dry-run report (no credentials)
-        if: ${{ always() && inputs.store_mode == 'dry-run' }}
+        if: ${{ always() && env.STORE_MODE == 'dry-run' }}
         uses: actions/upload-artifact@v4
         with:
           name: dry-run-report
@@ -154,7 +169,7 @@ jobs:
           retention-days: 30
 
       - name: Keep the collected raw data (store listings only, no credentials)
-        if: ${{ always() && (inputs.store_mode == 'dry-run' || inputs.store_mode == 'publish-all') }}
+        if: ${{ always() && (env.STORE_MODE == 'dry-run' || env.STORE_MODE == 'publish-all') }}
         uses: actions/upload-artifact@v4
         with:
           name: collected-data
@@ -163,7 +178,7 @@ jobs:
           retention-days: 90
 
       - name: Keep the pre-restore state (values and layout only, no credentials)
-        if: ${{ always() && inputs.store_mode == 'restore' }}
+        if: ${{ always() && env.STORE_MODE == 'restore' }}
         uses: actions/upload-artifact@v4
         with:
           name: sheets-pre-restore
@@ -172,7 +187,7 @@ jobs:
           retention-days: 90
 
       - name: Apply display order without collecting prices
-        if: ${{ inputs.sort_only && !inputs.publish_homura && inputs.store_mode == 'none' }}
+        if: ${{ inputs.sort_only && !inputs.publish_homura && env.STORE_MODE == 'none' }}
         env:
           ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
           SPREADSHEET_ID: ${{ vars.SPREADSHEET_ID }}
