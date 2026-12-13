@@ -286,12 +286,17 @@ def append_run_log(client, kind: str, status: str, count: int,
 # full, rows are removed down to TRIM_ROOM free rows, in this order:
 #   1. the oldest ordinary rows (success / info / skipped ...),
 #   2. then the oldest error / warning rows (failures are kept longest),
-#   never the newest 状態別件数 row of each store/condition or the newest
-#   表示順 info row (they are the memory the next run reads).
+#   never the newest 状態別件数 row of each store/condition, the newest
+#   表示順 info row or the newest 公式確認 success row (the memory the next
+#   run reads: the day's official check is done).  新商品 rows (the review
+#   list of registered products) are kept as long as error / warning rows.
 # The price-history file (実行記録) keeps every run; this only bounds the sheet.
 TRIM_ROOM = 100
 _KEPT_LONGER = ("error", "warning")
 _MEMORY_KINDS = (LABEL_COUNT_KIND, "表示順")
+# official_check: the day marker (newest success kept) and the review rows.
+_OFFICIAL_MARKER = ("公式確認", "success")
+_KEPT_LONGER_KINDS = ("新商品",)
 
 
 def _retained_log(logs: list[list[object]], budget: int) -> list[list[object]]:
@@ -304,10 +309,12 @@ def _retained_log(logs: list[list[object]], budget: int) -> list[list[object]]:
     for n in range(len(rows) - 1, -1, -1):
         _, shop, kind, status, _, detail = rows[n]
         key = (shop, kind, detail) if kind == LABEL_COUNT_KIND else (kind, status)
-        if kind in _MEMORY_KINDS and status == "info" and key not in seen:
+        if ((kind in _MEMORY_KINDS and status == "info") or (kind, status) == _OFFICIAL_MARKER) \
+                and key not in seen:
             seen.add(key)
             memory.add(n)
-    rank = {n: (2 if n in memory else 1 if rows[n][3] in _KEPT_LONGER else 0)
+    rank = {n: (2 if n in memory else 1 if rows[n][3] in _KEPT_LONGER
+                or rows[n][2] in _KEPT_LONGER_KINDS else 0)
             for n in range(len(rows))}
     order = sorted(range(len(rows)), key=lambda n: (rank[n], n))  # removed first
     drop = set(order[:len(rows) - budget])

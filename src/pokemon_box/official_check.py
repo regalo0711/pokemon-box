@@ -188,7 +188,16 @@ def _source_outcome(result) -> tuple[bool, list, str]:
 
     The parsers' registration decision travels with each record
     (``registration`` for ONE PIECE, ``policy`` for Pokémon).  Of a partial
-    result only review is possible: an auto decision becomes a review."""
+    result only review is possible: every record of an incomplete source is
+    marked ``fetch_incomplete`` (the planner never registers it, approval or
+    not), whatever reason the parser gave for its review."""
+    ok, records, error = _source_outcome_raw(result)
+    if not ok:
+        records = [dict(r, fetch_incomplete=True) for r in records]
+    return ok, records, error
+
+
+def _source_outcome_raw(result) -> tuple[bool, list, str]:
     if not isinstance(result, dict):
         return False, [], f"想定外の結果: {type(result).__name__}"
     if "detection" in result and "fetch" in result:  # official_onepiece.daily_check
@@ -272,7 +281,9 @@ def review_entries(result: dict, *, registered: set, enabled: bool, failed: str,
         if pid in registered:
             outcome, status = f"登録済み（{pid}）", "success"
         elif failed:
-            outcome, status = f"登録失敗（{failed[:80]}）", "error"
+            # Fixed text: the same failure is not logged again every run
+            # (the cause is in the 公式確認 row and the Actions log).
+            outcome, status = "登録失敗（原因は同じ実行の「公式確認」の行）", "error"
         elif not enabled:
             outcome, status = "自動登録OFFのため未登録", "info"
         else:
@@ -318,27 +329,106 @@ def _same(a, b) -> bool:
     return ("" if a is None else a) == ("" if b is None else b)
 
 
-def _write_and_verify(client, result: dict) -> None:
-    """Write the plan's 商品マスタ cells, then read them back."""
-    client.batch_update_values(result["writes"])
-    after = client.get_values(MASTER_RANGE)
+def _write_and_verify(client, result: dict, before: list) -> list[str]:
+    """Write the plan to 商品マスタ without ever overwriting a row typed or
+    inserted by staff meanwhile; returns the IDs appended.
 
-    def cell(row_number, col):
-        row = after[row_number - 1] if row_number - 1 < len(after) else []
-        return row[col] if col < len(row) else ""
-    width = len(after[0]) if after else 0
-    for a in result["master_appends"]:
-        got = [cell(a["row_number"], c) for c in range(width)]
-        if not all(_same(x, y) for x, y in zip(got, a["values"])):
-            raise RuntimeError(f"商品マスタ {a['row_number']}行目の読み戻しが一致しない")
-    cols = master_registry.header_index(after[0], master_registry.MASTER_COLUMNS)
+    * New products: values.append (OVERWRITE): Sheets puts them after the
+      last row of the table at the moment of the write, so a row typed or
+      inserted meanwhile is never written over, and the grid size does not
+      change (a backup stays restorable).  Only when 商品マスタ has no blank
+      row inside its data (otherwise the "table" would end early and the
+      rows after a gap could be overwritten): then nothing is written.
+    * 別名 / 発売日 of existing products: the row is found again by product
+      ID in the read-back, and the cell is written only while it still holds
+      the value the plan was made from (a hand edit wins; that change is
+      skipped and reported).
+    * Read-back: every product ID that existed before is still there exactly
+      once, and each new product is there exactly once with its values."""
+    cols = master_registry.header_index(before[0], master_registry.MASTER_COLUMNS)
+    pid_col = cols["product_id"]
+    existing = [r[pid_col] for r in before[1:] if len(r) > pid_col and r[pid_col]]
+    appended = [a["values"] for a in result["master_appends"]]
+    after = before
+    if appended:
+        filled = [any(v not in ("", None) for v in r) for r in before]
+        last = max((n for n, f in enumerate(filled) if f), default=0)
+        if not all(filled[:last + 1]):
+            gap = filled.index(False) + 1
+            raise RuntimeError(f"商品マスタの{gap}行目が空行のため、新商品の行を追加しない"
+                               "（空行を削除すると次の確認で追加）")
+        client.append_values(f"'{MASTER_SHEET}'!A1:{column_letter(len(before[0]) - 1)}", appended,
+                             "OVERWRITE")
+        after = client.get_values(MASTER_RANGE)
+        _check_rows(after, existing, appended, pid_col)
+    updates = _located_updates(result, after, cols)
+    skipped = len(result["alias_updates"]) + len(result.get("date_updates", [])) - len(updates)
+    if updates:
+        client.batch_update_values([w for u in updates for w in u["writes"]])
+        after = client.get_values(MASTER_RANGE)
+        _check_rows(after, existing, appended, pid_col)
+        for u in updates:
+            for w, (row, col) in zip(u["writes"], u["cells"]):
+                got = after[row - 1][col] if row - 1 < len(after) and col < len(after[row - 1]) else ""
+                if not _same(got, w["values"][0][0]):
+                    raise RuntimeError(f"商品マスタ {row}行目の更新の読み戻しが一致しない")
+    if skipped:
+        print(f"::warning title=商品マスタ自動登録::別名・発売日の更新 {skipped}件は、"
+              "実行中に手で変更されたため行わなかった")
+    return [v[pid_col] for v in appended]
+
+
+def _check_rows(after: list, existing: list, appended: list, pid_col: int) -> None:
+    ids = [r[pid_col] for r in after[1:] if len(r) > pid_col and r[pid_col]]
+    count = {}
+    for pid in ids:
+        count[pid] = count.get(pid, 0) + 1
+    lost = [pid for pid in existing if count.get(pid, 0) != 1]
+    if lost:
+        raise RuntimeError(f"商品マスタの既存行が変わった（{lost[:3]}）")
+    for values in appended:
+        rows = [r for r in after[1:] if len(r) > pid_col and r[pid_col] == values[pid_col]]
+        if len(rows) != 1 or not all(_same(x, y) for x, y in zip(rows[0], values)):
+            raise RuntimeError(f"商品マスタの追加行の読み戻しが一致しない（{values[pid_col]}）")
+
+
+def _located_updates(result: dict, rows: list, cols: dict) -> list[dict]:
+    """Alias / date updates re-addressed to the row that holds their product
+    ID now, kept only while the cells still hold what the plan was made from."""
+    where = {}
+    for n, r in enumerate(rows[1:], start=2):
+        if len(r) > cols["product_id"] and r[cols["product_id"]]:
+            where.setdefault(r[cols["product_id"]], []).append(n)
+
+    def cell(n, col):
+        r = rows[n - 1]
+        return r[col] if col < len(r) else ""
+    out = []
     for u in result["alias_updates"]:
-        if not _same(cell(u["row_number"], cols["aliases"]), u["after"]):
-            raise RuntimeError(f"商品マスタ {u['row_number']}行目の別名の読み戻しが一致しない")
+        found = where.get(u["product_id"], [])
+        before = [a for a in u["before"].split("\n") if a]
+        if len(found) != 1 or master_registry._split_aliases(cell(found[0], cols["aliases"])) != before:
+            continue
+        n = found[0]
+        out.append({"cells": [(n, cols["aliases"])], "writes": [
+            {"range": f"'{MASTER_SHEET}'!{column_letter(cols['aliases'])}{n}",
+             "values": [[u["after"]]]}]})
     for u in result.get("date_updates", []):
-        if not _same(cell(u["row_number"], cols["release_date"]),
-                     u["writes"][0]["values"][0][0]):
-            raise RuntimeError(f"商品マスタ {u['row_number']}行目の発売日の読み戻しが一致しない")
+        found = where.get(u["product_id"], [])
+        if len(found) != 1:
+            continue
+        n = found[0]
+        current = master_registry.master_date(cell(n, cols["release_date"]))
+        shown = current.strftime("%Y/%m/%d") if current else str(cell(n, cols["release_date"]) or "")
+        if shown != u["before"]:
+            continue
+        date_value, notes = u["writes"][0]["values"][0][0], u["writes"][1]["values"][0][0]
+        out.append({"cells": [(n, cols["release_date"]), (n, cols["notes"])], "writes": [
+            {"range": f"'{MASTER_SHEET}'!{column_letter(cols['release_date'])}{n}",
+             "values": [[date_value]]},
+            {"range": f"'{MASTER_SHEET}'!{column_letter(cols['notes'])}{n}",
+             "values": [[notes]]}]})
+    return out
 
 
 @dataclass
@@ -433,8 +523,7 @@ def _run(client, out: CheckResult, sw: Switches, *, log_rows, collected, now, fe
                       "可能性があるため書き込みを止めた")
         elif sw.register and result["writes"]:
             try:
-                _write_and_verify(client, result)
-                registered = [a["values"][result_index(master)] for a in appends]
+                registered = _write_and_verify(client, result, master)
             except Exception as exc:
                 failed = f"{type(exc).__name__}: {exc}"
     except Exception as exc:
