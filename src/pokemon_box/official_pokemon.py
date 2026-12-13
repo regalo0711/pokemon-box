@@ -178,11 +178,29 @@ def fetch_official_products(product_types: Iterable[str] = DEFAULT_FETCH_TYPES, 
 # ----------------------------------------------------------------- parsing
 
 
+# A real HTML tag starts with an ASCII letter (<br>, </span>); official titles
+# also carry decoded text in angle brackets (<セブン&アイ・ポケモンセンター限定>)
+# that must survive, even when a cleaned name is cleaned again.
+_TAG = re.compile(r"<\s*/?\s*[A-Za-z][^<>]*>")
+
+
+def _unescape(value: str) -> str:
+    """Decode HTML entities, also double-encoded ones (&amp;lt; -> <)."""
+    for _ in range(3):
+        decoded = html.unescape(value)
+        if decoded == value:
+            break
+        value = decoded
+    return value
+
+
 def _clean(text) -> str:
+    """Tags removed, entities decoded, NFKC, single spaces.  Idempotent."""
     if text is None:
         return ""
-    value = re.sub(r"<[^>]+>", " ", str(text))
-    value = unicodedata.normalize("NFKC", html.unescape(value))
+    value = _TAG.sub(" ", str(text))
+    value = unicodedata.normalize("NFKC", _unescape(value))
+    value = _TAG.sub(" ", value)  # tags that were entity-encoded (&lt;br&gt;)
     return re.sub(r"\s+", " ", value).strip()
 
 

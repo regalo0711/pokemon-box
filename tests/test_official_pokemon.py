@@ -178,6 +178,16 @@ class ParseTest(unittest.TestCase):
         self.assertIn("スペシャルBOX テスト&サンプルピカチュウ", self.records)
         self.assertIsNone(self.records["第1弾拡張パック"]["short_name"])
 
+    def test_decoded_angle_brackets_survive_and_double_encoding(self):
+        item = {"productTitle": "「ダミーセット&amp;lt;テスト&amp;amp;サンプル・ポケモンセンター限定&amp;gt;」<br>",
+                "productType": "その他の商品", "releaseDate": "2016年 6月 6日（月）"}
+        r = op.parse_product(item, checked_at="x", api_type="others")
+        self.assertEqual(r["official_name"],
+                         "「ダミーセット<テスト&サンプル・ポケモンセンター限定>」")
+        self.assertEqual(op._clean(r["official_name"]), r["official_name"])
+        self.assertEqual(r["category"], op.CATEGORY_SET)
+        self.assertEqual(op._clean("A<br/>B &lt;br&gt;C"), "A B C")
+
     def test_classify_rules(self):
         self.assertEqual(op.classify("拡張パック「X」 1カートン", "拡張パック")["exclude_reason"], "カートン")
         self.assertEqual(op.classify("PSA10 鑑定 BOX", "その他の商品")["exclude_reason"], "鑑定品")
