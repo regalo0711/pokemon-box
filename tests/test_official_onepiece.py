@@ -1,0 +1,284 @@
+import unittest
+import urllib.error
+from pathlib import Path
+
+from pokemon_box.official_onepiece import (
+    RECORD_FIELDS, build_record, canonical_url, classify, detect_new_products,
+    fetch_official_products, merge_seen, parse_detail_page, parse_list_page, parse_release,
+    parse_series_codes, short_name_of, summarize, url_slug)
+
+FIXTURES = Path(__file__).parent / "fixtures" / "official_onepiece"
+NOW = "2026-12-13T14:30:00+09:00"
+
+
+def fixture(name):
+    return (FIXTURES / name).read_text(encoding="utf-8")
+
+
+def pages_opener(pages, calls=None):
+    """Fake opener: page number -> fixture html."""
+    def opener(url, timeout):
+        if calls is not None:
+            calls.append(url)
+        page = int(url.rsplit("page=", 1)[1])
+        return fixture(pages[page])
+    return opener
+
+
+MASTER = [  # rows shaped like 商品マスタ (sheet labels); products are invented
+    {"商品名": "銀の羅針盤【OP-38】", "正規化名": "op-38", "ゲーム種別（内部）": "one_piece",
+     "商品区分（内部）": "box", "発売日出典URL": "https://www.onepiece-cardgame.com/products/boosters/op38.php",
+     "公式正式名称": "ブースターパック 銀の羅針盤【OP-38】", "別名・表記揺れ": "銀の羅針盤\nOP38"},
+    {"商品名": "砂時計の塔【OP-40】", "正規化名": "op-40", "ゲーム種別（内部）": "one_piece",
+     "商品区分（内部）": "box", "発売日出典URL": "https://www.onepiece-cardgame.com/products/boosters/op40/",
+     "公式正式名称": "ブースターパック 砂時計の塔【OP-40】"},
+    {"商品名": "雲の上の庭【OP-33】", "正規化名": "op-33", "ゲーム種別（内部）": "one_piece",
+     "商品区分（内部）": "box", "発売日出典URL": "", "公式正式名称": ""},
+    {"商品名": "Festival collection【EB-17】", "正規化名": "eb-17", "ゲーム種別（内部）": "one_piece",
+     "商品区分（内部）": "box"},
+    {"商品名": "選抜コレクション vol.4【PRB-09】", "正規化名": "prb-09", "ゲーム種別（内部）": "one_piece",
+     "商品区分（内部）": "box"},
+    # A Pokémon row must never match a One Piece record.
+    {"商品名": "霧の灯台", "正規化名": "霧の灯台", "ゲーム種別（内部）": "pokemon",
+     "商品区分（内部）": "box"},
+]
+
+
+class ParseTests(unittest.TestCase):
+    def test_list_page_fields_and_pager(self):
+        items, max_page = parse_list_page(fixture("list_boosters_p1.html"))
+        self.assertEqual(max_page, 2)
+        self.assertEqual([i["title"] for i in items], [
+            "プレミアムエクストラブースター 星の欠片【PEB-07】",
+            "ブースターパック 霧の灯台【OP-41】",
+            "エクストラブースター 北の港【EB-22】",
+            "ブースターパック 砂時計の塔【OP-40】",
+            "ブースターパック 銀の羅針盤【OP-38】"])
+        op41 = items[1]  # its 収録カード button link must not replace the product URL
+        self.assertEqual(op41["url"], "https://www.onepiece-cardgame.com/products/op41.html")
+        self.assertEqual(op41["data_cat"], "boosters")
+        self.assertEqual(op41["category_label"], "ブースター")
+        self.assertEqual(op41["datetime_attr"], "2031-02-15")
+        self.assertEqual(op41["date_text"], "2031.02.15(土)")
+
+    def test_series_codes(self):
+        self.assertEqual(parse_series_codes("ブースターパック 霧の灯台【OP-41】"), ["OP-41"])
+        self.assertEqual(parse_series_codes("x [eb6]"), ["EB-06"])
+        self.assertEqual(parse_series_codes("【PRB-02】【OP-01】"), ["PRB-02", "OP-01"])
+        self.assertEqual(parse_series_codes("オフィシャルカードスリーブ 17"), [])
+
+    def test_short_name(self):
+        self.assertEqual(short_name_of("プレミアムエクストラブースター 星の欠片【PEB-07】"), "星の欠片【PEB-07】")
+        self.assertEqual(short_name_of("エクストラブースター  Festival collection【EB-17】"),
+                         "Festival collection【EB-17】")
+        self.assertEqual(short_name_of("スタートデッキ 霧の島【ST-90】"), "スタートデッキ 霧の島【ST-90】")
+        self.assertIsNone(short_name_of(None))
+
+    def test_release_date_is_never_guessed(self):
+        self.assertEqual(parse_release("2031.02.15(土)", "2031-02-15"), ("2031-02-15", "確定", "2031.02.15(土)"))
+        self.assertEqual(parse_release("2026年2月28日(土)")[:2], ("2026-02-28", "確定"))
+        self.assertEqual(parse_release("2027年春発売予定"), (None, "未定", "2027年春発売予定"))
+        self.assertEqual(parse_release("2027年2月"), (None, "未定", "2027年2月"))
+        self.assertEqual(parse_release("未定"), (None, "未定", "未定"))
+        self.assertEqual(parse_release(None), (None, "不明", None))
+        self.assertEqual(parse_release("2027.02.30"), (None, "未定", "2027.02.30"))
+
+    def test_reservation_dates_are_kept_apart(self):
+        html = """<li class="linkListColBox" data-cat="boosters"><a href="/products/op99.html" class="linkListColItem">
+          <span class="linkListColCat">ブースター</span>
+          <h4 class="linkListColTitle">ブースターパック テスト【OP-99】</h4>
+          <p class="linkListColDate"><span class="head">予約開始日</span><time datetime="2027-01-10">2027.01.10(日)</time></p>
+          <p class="linkListColDate"><span class="head">発売日</span>2027年夏 発売予定</p>
+          </a></li>"""
+        items, _ = parse_list_page(html)
+        record = build_record(items[0], NOW)
+        self.assertEqual(record["official_url"], "https://www.onepiece-cardgame.com/products/op99.html")
+        self.assertIsNone(record["release_date"])
+        self.assertEqual(record["release_date_status"], "未定")
+        self.assertEqual(record["other_dates"], {"予約開始日": "2027.01.10(日)"})
+
+    def test_reservation_and_shipping_dates_in_list_fixture(self):
+        items, _ = parse_list_page(fixture("list_all_mixed.html"))
+        record = build_record(items[-1], NOW)
+        self.assertEqual(record["series_code"], "OP-42")
+        self.assertEqual((record["release_date"], record["release_date_status"]), (None, "未定"))
+        self.assertEqual(record["release_date_raw"], "2031年夏 発売予定")
+        self.assertEqual(record["other_dates"], {"予約開始日": "2031.03.01(土)", "発送予定日": "2031.06.20(金)"})
+
+    def test_detail_pages_new_and_old_layout(self):
+        new = parse_detail_page(fixture("detail_new.html"))
+        self.assertEqual(new["official_name"], "ブースターパック 霧の灯台【OP-41】")
+        self.assertEqual((new["release_date"], new["release_date_status"]), ("2031-02-15", "確定"))
+        self.assertEqual(new["other_dates"], {"予約受付開始日": "2030年12月20日(金)"})
+        self.assertIsNone(new["jan_code"])
+        old = parse_detail_page(fixture("detail_old.html"))
+        self.assertEqual(old["official_name"], "ブースターパック 銀の羅針盤【OP-38】")
+        self.assertEqual((old["release_date"], old["release_date_status"]), ("2030-05-25", "確定"))
+        self.assertEqual(old["other_dates"], {})
+
+    def test_detail_other_dates_and_jan(self):
+        html = ("<title>ブースターパック テスト【OP-99】 | 公式</title><dl><dt>予約受付開始日</dt><dd>2027年1月10日</dd></dl>"
+                "<dl><dt>発売日</dt><dd>未定</dd></dl><p>JANコード：4549660000000</p>")
+        d = parse_detail_page(html)
+        self.assertEqual((d["release_date"], d["release_date_status"]), (None, "未定"))
+        self.assertEqual(d["other_dates"], {"予約受付開始日": "2027年1月10日"})
+        self.assertEqual(d["jan_code"], "4549660000000")
+
+
+class ClassifyTests(unittest.TestCase):
+    def test_record_schema(self):
+        items, _ = parse_list_page(fixture("list_boosters_p1.html"))
+        record = build_record(items[1], NOW)
+        for field in RECORD_FIELDS:
+            self.assertIn(field, record)
+        self.assertEqual(record["game"], "one_piece")
+        self.assertEqual(record["product_type"], "box")
+        self.assertEqual(record["series_code"], "OP-41")
+        self.assertEqual(record["short_name"], "霧の灯台【OP-41】")
+        self.assertEqual(record["raw_category_label"], "ブースター")
+        self.assertIsNone(record["jan_code"])
+        self.assertEqual((record["first_seen"], record["last_checked"]), (NOW, NOW))
+
+    def test_scope_rules(self):
+        items, _ = parse_list_page(fixture("list_all_mixed.html"))
+        scopes = {i["title"]: classify(i["title"], i["data_cat"], i["category_label"]) for i in items}
+        self.assertEqual(scopes["スタートデッキ 霧の島【ST-90】"][0], "excluded")
+        self.assertEqual(scopes["オフィシャルカードスリーブ 99"], ("excluded", "サプライ"))
+        self.assertEqual(scopes["ONE PIECE カードゲーム English 9th ANNIVERSARY SET"],
+                         ("excluded", "海外版・英語版"))
+        self.assertEqual(scopes["プレミアムカードコレクション -架空セレクション vol.9-"][0], "excluded")
+        self.assertEqual(scopes["ブースターパック 灯の祭【OP-42】"], ("in_scope", "ブースター（OP）"))
+        self.assertEqual(classify("ブースターパック 霧の灯台【OP-41】 カートン", "boosters")[0], "excluded")
+        self.assertEqual(classify("プレミアムエクストラブースター 星の欠片【PEB-07】", "boosters")[0], "ambiguous")
+        self.assertEqual(classify("ブースターパック 名前だけ", "boosters")[0], "ambiguous")
+        self.assertEqual(classify("ブースター【OP-01】【OP-02】", "boosters")[0], "ambiguous")
+        self.assertEqual(classify("謎の商品", "unknown", "新分類")[0], "ambiguous")
+
+    def test_products_sharing_a_detail_url_are_kept_apart(self):
+        result = fetch_official_products("all", opener=pages_opener({1: "list_all_mixed.html"}),
+                                         now=NOW, sleep=lambda s: None)
+        names = [r["official_name"] for r in result["records"]]
+        self.assertIn("チャンピオンシップセット2030 オレンジ", names)
+        self.assertIn("チャンピオンシップセット2030 ミント", names)
+        self.assertEqual(result["listed"], 7)
+
+
+class FetchTests(unittest.TestCase):
+    def test_paginates_with_delay_and_saves_nothing_by_default(self):
+        calls, sleeps = [], []
+        result = fetch_official_products(
+            opener=pages_opener({1: "list_boosters_p1.html", 2: "list_boosters_p2.html"}, calls),
+            now=NOW, sleep=sleeps.append, delay=0.1)
+        self.assertTrue(result["ok"], result["error"])
+        self.assertEqual(result["pages_fetched"], 2)
+        self.assertEqual(result["listed"], 8)
+        self.assertEqual(calls, [
+            "https://www.onepiece-cardgame.com/products/?subcategory=boosters&page=1",
+            "https://www.onepiece-cardgame.com/products/?subcategory=boosters&page=2"])
+        self.assertEqual(sleeps, [2.0])  # delay is never below 2 s
+
+    def test_network_error_is_a_result_not_an_exception(self):
+        def failing(url, timeout):
+            raise urllib.error.URLError("timed out")
+        result = fetch_official_products(opener=failing, now=NOW, sleep=lambda s: None)
+        self.assertFalse(result["ok"])
+        self.assertIn("取得失敗", result["error"])
+        self.assertEqual(result["records"], [])
+
+    def test_failure_on_second_page_is_reported(self):
+        def opener(url, timeout):
+            if url.endswith("page=2"):
+                raise OSError("connection reset")
+            return fixture("list_boosters_p1.html")
+        result = fetch_official_products(opener=opener, now=NOW, sleep=lambda s: None)
+        self.assertFalse(result["ok"])
+        self.assertIn("2ページ目", result["error"])
+        self.assertEqual(result["listed"], 5)
+
+    def test_unexpected_errors_and_layout_changes_do_not_raise(self):
+        def broken(url, timeout):
+            raise RuntimeError("boom")
+        self.assertFalse(fetch_official_products(opener=broken, sleep=lambda s: None)["ok"])
+        empty = fetch_official_products(opener=lambda u, t: "<html></html>", sleep=lambda s: None)
+        self.assertFalse(empty["ok"])
+        self.assertIn("ページ構造", empty["error"])
+        self.assertFalse(fetch_official_products("singles", sleep=lambda s: None)["ok"])
+
+    def test_first_seen_is_carried_over(self):
+        opener = pages_opener({1: "list_boosters_p1.html", 2: "list_boosters_p2.html"})
+        first = fetch_official_products(opener=opener, now="2026-12-01T09:00:00+09:00", sleep=lambda s: None)
+        second = fetch_official_products(opener=opener, now=NOW, sleep=lambda s: None,
+                                         previous=first["records"])
+        for record in second["records"]:
+            self.assertEqual(record["first_seen"], "2026-12-01T09:00:00+09:00")
+            self.assertEqual(record["last_checked"], NOW)
+        self.assertEqual(merge_seen(second["records"], second["records"]), second["records"])
+
+
+class DetectionTests(unittest.TestCase):
+    def setUp(self):
+        opener = pages_opener({1: "list_boosters_p1.html", 2: "list_boosters_p2.html"})
+        self.records = fetch_official_products(opener=opener, now=NOW, sleep=lambda s: None)["records"]
+
+    def test_new_known_ambiguous(self):
+        result = detect_new_products(self.records, MASTER)
+        codes = {k: [e["record"]["series_code"] for e in v] for k, v in result.items()}
+        self.assertEqual(codes["new"], ["OP-41", "EB-22"])
+        self.assertEqual(sorted(codes["known"]), ["EB-17", "OP-33", "OP-38", "OP-40", "PRB-09"])
+        self.assertEqual(codes["ambiguous"], ["PEB-07"])
+        self.assertEqual(codes["excluded"], [])
+        known = {e["record"]["series_code"]: e["match"] for e in result["known"]}
+        self.assertEqual(known["OP-38"], {"by": "series_code", "master": ["銀の羅針盤【OP-38】"]})
+
+    def test_idempotent(self):
+        once = detect_new_products(self.records, MASTER)
+        twice = detect_new_products(self.records, MASTER)
+        self.assertEqual(once, twice)
+
+    def test_name_then_url_fallback_and_conflicts(self):
+        record = dict(self.records[3], series_code=None)  # OP-40 without a code
+        by_name = detect_new_products([record], MASTER)
+        self.assertEqual(by_name["known"][0]["match"]["by"], "name")
+        renamed = dict(record, official_name="別名", short_name="別名")
+        by_url = detect_new_products([renamed], MASTER)
+        self.assertEqual(by_url["known"][0]["match"]["by"], "url")
+        wrong_code = dict(self.records[3], series_code="OP-77")
+        conflict = detect_new_products([wrong_code], MASTER)
+        self.assertEqual(len(conflict["ambiguous"]), 1)
+        self.assertIn("型番が違う", conflict["ambiguous"][0]["reason"])
+
+    def test_duplicate_master_code_is_ambiguous(self):
+        master = MASTER + [{"商品名": "銀の羅針盤 再録【OP-38】", "ゲーム種別（内部）": "one_piece"}]
+        result = detect_new_products(self.records, master)
+        self.assertIn("OP-38", [e["record"]["series_code"] for e in result["ambiguous"]])
+
+    def test_master_with_internal_keys_and_series_code_column(self):
+        master = [{"display_name": "x", "game_type": "one_piece", "型番": "OP-41"}]
+        result = detect_new_products(self.records, master)
+        self.assertIn("OP-41", [e["record"]["series_code"] for e in result["known"]])
+
+    def test_excluded_records_are_not_matched(self):
+        records = fetch_official_products("all", opener=pages_opener({1: "list_all_mixed.html"}),
+                                          sleep=lambda s: None)["records"]
+        result = detect_new_products(records, MASTER)
+        self.assertEqual(len(result["excluded"]), 6)
+        self.assertEqual(result["known"] + result["ambiguous"], [])
+        self.assertEqual([e["record"]["series_code"] for e in result["new"]], ["OP-42"])
+
+    def test_summary_counts(self):
+        fetched = {"ok": True, "error": None, "records": self.records}
+        summary = summarize(fetched, detect_new_products(self.records, MASTER))
+        self.assertEqual((summary["listed"], summary["in_scope"], summary["ambiguous_scope"]), (8, 7, 1))
+        self.assertEqual((summary["new"], summary["known"], summary["ambiguous"]), (2, 5, 1))
+
+    def test_url_helpers(self):
+        self.assertEqual(url_slug("https://www.onepiece-cardgame.com/products/op16.html"), "op16")
+        self.assertEqual(url_slug("https://www.onepiece-cardgame.com/products/boosters/op16.php"), "op16")
+        self.assertEqual(url_slug("https://www.onepiece-cardgame.com/products/boosters/op17/"), "op17")
+        self.assertEqual(url_slug("https://example.com/products/op16.html"), "")
+        self.assertEqual(canonical_url("HTTPS://www.onepiece-cardgame.com/products/?page=2"),
+                         "onepiece-cardgame.com/products")
+
+
+if __name__ == "__main__":
+    unittest.main()
