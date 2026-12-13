@@ -14,8 +14,9 @@ failures come back as a result dict with ``status`` "error"/"partial".
 Record fields (None when the official site does not publish the value):
   official_name, short_name, game, product_type, series_code, release_date,
   release_date_status, other_dates, jan_code, official_url, first_seen,
-  last_checked, raw_category_label, title_genre, category, exclude_reason,
-  ambiguity, pokemon_center_url, card_list_url, official_key
+  last_checked, raw_category_label, title_genre, category ("box" /
+  "pokemon_sets" / None), category_label (BOX/ポケカセット/対象外),
+  exclude_reason, ambiguity, pokemon_center_url, card_list_url, official_key
 """
 
 from __future__ import annotations
@@ -52,9 +53,13 @@ API_PRODUCT_TYPES = {
 # Supplies (peripheral) are never comparison targets, so they are not fetched.
 DEFAULT_FETCH_TYPES = ("expansion", "construction", "others")
 
-CATEGORY_BOX = "BOX"
-CATEGORY_SET = "ポケカセット"
-CATEGORY_EXCLUDED = "対象外"
+# ``category`` uses the values agreed with master_registry (CATEGORY_KINDS):
+# "box" = ポケカBOX, "pokemon_sets" = ポケカセット, None = out of scope.
+# ``category_label`` keeps the Japanese word for reports.
+CATEGORY_BOX = "box"
+CATEGORY_SET = "pokemon_sets"
+CATEGORY_EXCLUDED = None
+CATEGORY_LABELS = {CATEGORY_BOX: "BOX", CATEGORY_SET: "ポケカセット", CATEGORY_EXCLUDED: "対象外"}
 
 STATUS_CONFIRMED = "確定"
 STATUS_UNDECIDED = "未定"
@@ -354,7 +359,7 @@ def title_genre(official_name: str) -> str | None:
 
 
 def classify(official_name: str, raw_label: str, api_type: str | None = None) -> dict:
-    """Map an official product to BOX / ポケカセット / 対象外.
+    """Map an official product to "box" / "pokemon_sets" / None (対象外).
 
     Returns {"category", "product_type", "exclude_reason", "ambiguity"}.
     BOX = a booster product of the 拡張パック type (its BOX is compared);
@@ -438,6 +443,7 @@ def parse_product(item: dict, *, checked_at: str, api_type: str | None = None) -
         "title_genre": title_genre(name),
     }
     record.update(classify(name, label, api_type))
+    record["category_label"] = CATEGORY_LABELS[record["category"]]
     record["official_key"] = official_key(record)
     return record
 

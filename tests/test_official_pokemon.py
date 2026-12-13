@@ -148,6 +148,15 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(self.records["拡張パック「ミラーゼロ」"]["series_code"], "ZZ3")
         self.assertIsNone(self.records["スペシャルカードセット ダミーex"]["series_code"])
 
+    def test_category_uses_agreed_values(self):
+        from pokemon_box.master_registry import CATEGORY_KINDS, official_category
+        seen = {r["category"] for r in self.records.values()}
+        self.assertEqual(seen, {"box", "pokemon_sets", None})
+        for r in self.records.values():
+            self.assertIn(official_category(r), set(CATEGORY_KINDS) | {None, "ambiguous"})
+            self.assertEqual(r["category_label"], {"box": "BOX", "pokemon_sets": "ポケカセット",
+                                                   None: "対象外"}[r["category"]])
+
     def test_dx_is_box(self):
         r = self.records["拡張パックデラックス「アルファフレイム」"]
         self.assertEqual((r["category"], r["product_type"]), (op.CATEGORY_BOX, "拡張パックデラックス"))
