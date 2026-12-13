@@ -703,6 +703,17 @@ def report_to_actions(result: dict | None, *, error: str = "") -> list[str]:
     return failed
 
 
+def mark_failed_history(raw_dir: Path) -> None:
+    """The publish stopped: record its observations as 「反映失敗」
+    (実行モード publish-failed) in the CSV that is appended and kept.
+    Never raises: the stop itself is what the job reports."""
+    from . import history
+    try:
+        history.mark_publish_failed(Path(raw_dir) / "history")
+    except Exception as exc:  # pragma: no cover - reported, never fatal
+        print(f"::warning title=価格履歴CSV::反映失敗の記録ができませんでした: {type(exc).__name__}: {exc}")
+
+
 def save_history(raw_dir: Path, *, config: str, official_id: str, client_for,
                  required: bool = False, today=None) -> tuple[str, str, dict]:
     """Append this run's history (already saved as CSV in ``raw_dir``).
@@ -998,6 +1009,7 @@ def main() -> int:
                              categories=categories)
         except Exception as exc:  # the sheet write stopped: the job fails
             report_to_actions(None, error=f"{type(exc).__name__}: {exc}")
+            mark_failed_history(args.raw_dir)
             keep_history()
             raise
         print(json.dumps(result, ensure_ascii=False, indent=2, default=str))

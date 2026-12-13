@@ -35,7 +35,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import history, history_import
+from . import history, history_import, history_staging
 
 BULK_CHUNK = 2000      # rows per values.append (≈ 0.7 MB; Google recommends ≤ 2 MB)
 READ_WINDOW = 20000    # rows per read when indexing a month sheet
@@ -103,6 +103,7 @@ class SheetIndex:
     rows: int = 0
     keys: Counter = field(default_factory=Counter)          # (run, attempt, third)
     content: dict = field(default_factory=dict)             # key → (店舗ID, 取得日時)
+    modes: dict = field(default_factory=dict)               # 実行記録: key → 実行モード
     by_run: dict = field(default_factory=lambda: defaultdict(set))
     fetches: dict = field(default_factory=lambda: defaultdict(set))  # (店舗ID, 時刻) → runs
 
@@ -129,6 +130,7 @@ def _read_sheet(client, name: str, props: dict | None, header: list[str], kind: 
                 key, store, at = tuple(values[:3]), values[6], values[4]
             else:
                 key, store, at = tuple(values[:3]), values[2], values[11]
+                index.modes[key] = values[7]
             index.keys[key] += 1
             index.content[key] = (store, at)
             index.by_run[key[:2]].add(key[2])
@@ -180,7 +182,8 @@ def plan(units: list[Unit], targets: dict[str, Target]) -> tuple[list[dict], lis
                  "attempt": unit.attempt, "month": unit.month, "file": "",
                  "observations": len(unit.observations), "store_runs": len(unit.runs),
                  "obs_present": 0, "runs_present": 0, "obs_write": [], "runs_write": [],
-                 "skipped_stores": [], "expect_obs": [], "expect_runs": []}
+                 "skipped_stores": [], "expect_obs": [], "expect_runs": [], "expect_modes": [],
+                 "mode_notes": [], "classes": Counter()}
         planned.append(entry)
         if rkey in done:
             entry["skipped_stores"].append("（同じ実行が別のソースにもあるため、このソースは使わない）")
@@ -236,6 +239,8 @@ def plan(units: list[Unit], targets: dict[str, Target]) -> tuple[list[dict], lis
                 count = index.keys.get(key, 0)
                 if count == 0:
                     entry[f"{kind}_write"].append(row)
+                    if kind == "runs":
+                        entry["expect_modes"].append((key, row.get("mode", "")))
                 elif count > 1:
                     problems.append(f"{name}: {'-'.join(key)} が{count}行あります（重複。手で1行にしてから再実行）")
                 elif index.content[key] != content:
@@ -243,10 +248,21 @@ def plan(units: list[Unit], targets: dict[str, Target]) -> tuple[list[dict], lis
                                     f"取込 {content}）。別のデータが同じ番号で登録されています")
                 else:
                     entry[f"{kind}_present"] += 1
+                    if kind == "runs" and index.modes.get(key, "") != row.get("mode", ""):
+                        # never rewritten here: reported so the operator can correct it
+                        entry["mode_notes"].append(
+                            f"{name}: {'-'.join(key)} の実行モードはシートでは「{index.modes.get(key, '')}」、"
+                            f"取込データでは「{row.get('mode', '')}」（書き換えていません）")
             extra = index.by_run.get(rkey, set()) - every
             if extra:
                 problems.append(f"{name}: 実行{unit.run_id}-{unit.attempt}に取込データにない行があります"
                                 f"（{_short(sorted(extra, key=lambda x: (len(x), x)))}）")
+        mode_of = {str(r["store_id"]): r.get("mode", "") for r in unit.runs}
+        for row in entry["obs_write"]:
+            entry["classes"][history.observation_class(unit.run_id, mode_of.get(str(row["store_id"])))] += 1
+        if entry["classes"].get(history.CLASS_UNKNOWN):
+            problems.append(f"実行{unit.run_id}-{unit.attempt}: 実行モード「{'、'.join(sorted(set(mode_of.values())))}」"
+                            "から本番反映・確認のみ・ローカル取得・反映失敗を判別できません")
         target.new_cells += (len(entry["obs_write"]) * len(history.OBS_HEADER)
                              + len(entry["runs_write"]) * len(history.RUN_HEADER))
     for target in targets.values():
@@ -292,12 +308,13 @@ def write(clients: dict, targets: dict[str, Target], planned: list[dict]) -> int
 
 def verify(clients: dict, targets: dict[str, Target], planned: list[dict]) -> dict:
     """Read back: every planned key exactly once, with the planned content."""
-    missing, doubled, differs = [], [], []
+    missing, doubled, differs, modes = [], [], [], []
     for period, target in targets.items():
         months = {e["month"] for e in planned if e["file"] == target.title}
         fresh = Target(period, target.sheet_id)
         _open(clients[period], fresh, months)
         target.cells_after = fresh.cells
+        target.rows_after = {name: index.rows for name, index in fresh.index.items()}
         for entry in planned:
             if entry["file"] != target.title:
                 continue
@@ -313,14 +330,56 @@ def verify(clients: dict, targets: dict[str, Target], planned: list[dict]) -> di
                         doubled.append(label)
                     elif index.content[key] != content:
                         differs.append(label)
-    return {"ok": not (missing or doubled or differs), "missing": len(missing),
-            "duplicated": len(doubled), "different": len(differs),
-            "examples": [*missing[:SHOWN], *doubled[:SHOWN], *differs[:SHOWN]]}
+            for key, mode in entry["expect_modes"]:
+                if fresh.index[run_name].keys.get(key, 0) and fresh.index[run_name].modes.get(key) != mode:
+                    modes.append(f"{run_name}:{'-'.join(key)}")
+    return {"ok": not (missing or doubled or differs or modes), "missing": len(missing),
+            "duplicated": len(doubled), "different": len(differs) + len(modes),
+            "examples": [*missing[:SHOWN], *doubled[:SHOWN], *differs[:SHOWN], *modes[:SHOWN]]}
+
+
+def row_counts(targets: dict[str, Target], planned: list[dict]) -> list[dict]:
+    """Data rows per month sheet: before, planned additions, expected and read
+    back after.  Nothing else writes meanwhile (one concurrency group), so
+    after must equal before + added."""
+    out = []
+    for target in targets.values():
+        for name, index in sorted(target.index.items()):
+            kind = "obs" if name.startswith(history.OBS_PREFIX) else "runs"
+            added = sum(len(e[f"{kind}_write"]) for e in planned
+                        if e["file"] == target.title and _names(e["month"])[kind == "runs"] == name)
+            after = getattr(target, "rows_after", {}).get(name)
+            out.append({"file": target.title, "sheet": name, "before": index.rows, "added": added,
+                        "expected": index.rows + added, "after": after,
+                        "ok": after is None or after == index.rows + added})
+    return out
+
+
+def mark_failed(units: list[Unit], failed: set[str]) -> list[str]:
+    """Runs the operator names as stopped publishes: 実行モード publish →
+    publish-failed (the artifact cannot tell; a run's job result is not
+    enough either, since a store failure also fails a scheduled job)."""
+    problems = []
+    for unit in units:
+        if unit.run_id not in failed:
+            continue
+        modes = {r.get("mode", "") for r in unit.runs}
+        if modes <= {history.MODE_PUBLISH, history.MODE_PUBLISH_FAILED}:
+            for row in unit.runs:
+                row["mode"] = history.MODE_PUBLISH_FAILED
+        else:
+            problems.append(f"実行{unit.run_id}: 反映失敗と指定されましたが、実行モードが"
+                            f"「{'、'.join(sorted(modes))}」です（publish の実行だけ指定できます）")
+    for run_id in sorted(failed - {u.run_id for u in units}):
+        problems.append(f"実行{run_id}: 反映失敗と指定されましたが、取込データにありません")
+    return problems
 
 
 def run_import(units: list[Unit], *, config: str, official_id: str, client_for,
-               apply: bool, problems: list[str] | None = None) -> dict:
+               apply: bool, problems: list[str] | None = None,
+               failed_runs: set[str] | None = None) -> dict:
     problems = list(problems or [])
+    problems += mark_failed(units, set(failed_runs or ()))
     try:
         table = history.destinations(config, official_id=official_id)
     except history.HistoryError as exc:
@@ -342,14 +401,19 @@ def run_import(units: list[Unit], *, config: str, official_id: str, client_for,
     problems += found
     report = {"mode": "history-import" if apply else "history-import-dry-run",
               "problems": problems, "runs": [], "files": [], "write_requests": 0,
-              "written": {"observations": 0, "store_runs": 0}, "verify": None}
+              "written": {"observations": 0, "store_runs": 0}, "verify": None,
+              "classes": dict(sum((e["classes"] for e in planned), Counter())),
+              "notes": [n for e in planned for n in e["mode_notes"]]}
     for entry in planned:
         report["runs"].append({k: (len(v) if isinstance(v, list) and k.endswith("_write") else v)
-                               for k, v in entry.items() if not k.startswith("expect_")})
+                               for k, v in entry.items()
+                               if not k.startswith("expect_") and k not in ("classes", "mode_notes")}
+                              | {"classes": dict(entry["classes"])})
     for target in targets.values():
         report["files"].append({"period": target.period, "file": target.title,
                                 "cells_before": target.cells,
                                 "cells_planned": target.cells + target.new_cells})
+    report["sheets"] = row_counts(targets, planned)
     if problems or not apply:
         return report
     try:
@@ -360,6 +424,10 @@ def run_import(units: list[Unit], *, config: str, official_id: str, client_for,
         report["problems"].append(f"書き込みが途中で止まりました：{type(exc).__name__}: {exc}。"
                                   "再実行すると不足分だけを追記します")
     report["verify"] = verify(clients, targets, planned)
+    report["sheets"] = row_counts(targets, planned)
+    if not all(item["ok"] for item in report["sheets"]):
+        report["verify"]["ok"] = False
+        report["verify"]["row_counts"] = False
     for item, target in zip(report["files"], targets.values()):
         item["cells_after"] = getattr(target, "cells_after", None)
     return report
@@ -378,6 +446,20 @@ def summary(report: dict) -> str:
                      f"{'; '.join(r['skipped_stores'])} |")
     total = sum(r["obs_write"] for r in report["runs"])
     lines += ["", f"追記する観測行：{total}行（1回{BULK_CHUNK}行ずつ、約{-(-total // BULK_CHUNK)}回）"]
+    classes = report.get("classes") or {}
+    lines.append("区分（実行記録の実行モードで判別）：" + "、".join(
+        f"{c} {classes.get(c, 0)}行" for c in history.CLASSES if classes.get(c) or c != history.CLASS_UNKNOWN))
+    if report.get("sheets"):
+        lines += ["", "| シート | 取込前の行数 | 追記 | 取込後の予定 | 取込後（読み戻し） |",
+                  "| --- | --- | --- | --- | --- |"]
+        for item in report["sheets"]:
+            after = "—" if item["after"] is None else f"{item['after']}{'' if item['ok'] else ' **不一致**'}"
+            lines.append(f"| {item['sheet']} | {item['before']} | {item['added']} | {item['expected']} | {after} |")
+        if report["mode"] == "history-import":
+            lines.append("（取込前の控え：実行前に Google ドライブで履歴ファイルのコピーを作っておくこと。"
+                         "このジョブは履歴の内容を成果物に保存しない）")
+    for note in report.get("notes", []):
+        lines.append(f"- 注意：{note}")
     for f in report["files"]:
         lines.append(f"- {f['file']}：{f['cells_before']:,}セル → 予定 {f['cells_planned']:,}セル"
                      f"（上限{history.CELL_LIMIT:,}の{f['cells_planned'] / history.CELL_LIMIT:.0%}）"
@@ -391,6 +473,29 @@ def summary(report: dict) -> str:
                      f"**読み戻し確認：不一致** 欠損 {check['missing']}、重複 {check['duplicated']}、"
                      f"内容違い {check['different']}（例：{_short(check['examples'])}）")
     return "\n".join(lines) + "\n"
+
+
+STAGING_HOW = "ローカル取得（履歴取込用ファイル）"
+
+
+def load_staging(sheet_id: str, *, config: str, official_id: str, client_for) -> tuple[list[Unit], list[str]]:
+    """Units from the operator's staging spreadsheet (history_staging); never
+    the official or a history file.  Problems instead of rows on any doubt."""
+    import re
+    if not re.fullmatch(r"[A-Za-z0-9_-]{20,}", sheet_id or ""):
+        return [], ["履歴取込用ファイルのIDの形式が違います"]
+    try:
+        reserved = set(history.destinations(config, official_id=official_id).values())
+    except history.HistoryError:
+        reserved = set()
+    if sheet_id == official_id or sheet_id in reserved:
+        return [], ["履歴取込用ファイルに正式スプレッドシート・履歴ファイルは指定できません"]
+    try:
+        observations, runs = history_staging.read(client_for(sheet_id))
+        return [Unit("履歴取込用ファイル", STAGING_HOW, o, r)
+                for o, r in history_staging.by_run(observations, runs)], []
+    except Exception as exc:  # not shared, altered, incomplete
+        return [], [f"履歴取込用ファイルを読めません：{type(exc).__name__}: {exc}"]
 
 
 def source_problems(expected: str, units: list[Unit], skipped: list[dict]) -> list[str]:
@@ -422,16 +527,30 @@ def main() -> int:
     parser.add_argument("--apply", action="store_true", help="write (default: plan only)")
     parser.add_argument("--expect-runs", default="",
                         help="run IDs that were requested: one without a source stops the import")
+    parser.add_argument("--failed-runs", default="",
+                        help="run IDs (from the requested ones) whose publish stopped: 実行モード publish-failed")
+    parser.add_argument("--staging-sheet", default="",
+                        help="ID of a staging spreadsheet of local- rows (history_staging)")
     parser.add_argument("--report", type=Path)
     args = parser.parse_args()
     token = os.environ["ACCESS_TOKEN"]
     with tempfile.TemporaryDirectory() as scratch:
         units, skipped = load_sources(sorted(args.sources), Path(scratch))
-        problems = source_problems(args.expect_runs, units, skipped)
+        staged, problems = [], []
+        if args.staging_sheet.strip():
+            staged, problems = load_staging(
+                args.staging_sheet.strip(), config=os.environ.get("HISTORY_SPREADSHEETS", ""),
+                official_id=os.environ["SPREADSHEET_ID"].strip(),
+                client_for=lambda sheet_id: SheetsClient(sheet_id, token))
+            if not staged and not problems:
+                problems.append("履歴取込用ファイルに行がありません")
+        problems = source_problems(args.expect_runs, units + staged, skipped) + problems
+        units += staged
         report = run_import(units, config=os.environ.get("HISTORY_SPREADSHEETS", ""),
                             official_id=os.environ["SPREADSHEET_ID"].strip(),
                             client_for=lambda sheet_id: SheetsClient(sheet_id, token),
-                            apply=args.apply, problems=problems)
+                            apply=args.apply, problems=problems,
+                            failed_runs=set(args.failed_runs.replace(",", " ").split()))
     report["skipped_sources"] = skipped
     text = summary(report)
     print(text)

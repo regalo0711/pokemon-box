@@ -34,7 +34,11 @@ on:
         type: boolean
         default: false
       import_run_ids:
-        description: 'history-import modes: IDs of earlier runs whose collected-data artifacts to add to the price history (space or comma separated)'
+        description: 'history-import modes: IDs of earlier runs whose collected-data artifacts to add to the price history (space or comma separated; append :failed to a publish run whose sheet write stopped)'
+        type: string
+        default: ''
+      import_staging_sheet:
+        description: 'history-import modes: ID of a restricted staging spreadsheet of local- history rows (made by pokemon_box.history_staging, shared with the service account as viewer)'
         type: string
         default: ''
 
@@ -154,10 +158,12 @@ jobs:
           IMPORT_RUN_IDS: ${{ inputs.import_run_ids }}
         run: |
           mkdir -p history-import-source
-          for id in $(echo "$IMPORT_RUN_IDS" | tr ',' ' '); do
-            if ! printf '%s' "$id" | grep -Eq '^[0-9]{8,}$'; then
-              echo "::error title=価格履歴の取込::実行IDは数字のみです: $id"; exit 1
+          for token in $(echo "$IMPORT_RUN_IDS" | tr ',' ' '); do
+            # 「ID」または「ID:failed」（反映が途中で止まった publish の実行）
+            if ! printf '%s' "$token" | grep -Eq '^[0-9]{8,}(:failed)?$'; then
+              echo "::error title=価格履歴の取込::実行IDは数字のみです（反映失敗は ID:failed）: $token"; exit 1
             fi
+            id="${token%:failed}"
             # 期限切れ・IDの誤りは次の手順で「取得できませんでした」として停止する
             gh run download "$id" --repo "$GITHUB_REPOSITORY" --name collected-data \
               --dir "history-import-source/$id" \
@@ -174,6 +180,7 @@ jobs:
           PYTHONPATH: src:.
           DISCARD: ${{ inputs.discard_changes }}
           IMPORT_RUN_IDS: ${{ inputs.import_run_ids }}
+          IMPORT_STAGING_SHEET: ${{ inputs.import_staging_sheet }}
           # 追加カテゴリ：定期実行ではBOX・ポケカセット・ワンピBOXを1ジョブで反映。
           # 手動実行では指定したときだけ（空 = BOXのみ）
           CATEGORIES: ${{ github.event_name == 'schedule' && 'pokemon_sets,one_piece_box' || inputs.categories }}
@@ -198,9 +205,22 @@ jobs:
             history-import-dry-run|history-import)
               # 価格履歴ファイルだけに書く（正式スプレッドシートは読み取りの接続確認のみ）。
               # 書き込みは history-import のときだけ。登録済みの行は書かないので再実行してよい
-              set -- --expect-runs "$IMPORT_RUN_IDS"
+              # 「ID:failed」は実行モード publish-failed（反映失敗）として記録する
+              ids=$(echo "$IMPORT_RUN_IDS" | tr ',' ' ' | sed 's/:failed//g')
+              failed=$(echo "$IMPORT_RUN_IDS" | tr ',' ' ' | tr ' ' '\n' | sed -n 's/^\([0-9]\{8,\}\):failed$/\1/p' | tr '\n' ' ')
+              set -- --expect-runs "$ids" --failed-runs "$failed"
+              # ローカル取得分：運用者のドライブの履歴取込用ファイル（制限付き・サービスアカウントに閲覧共有）
+              if [ -n "$IMPORT_STAGING_SHEET" ]; then
+                if ! printf '%s' "$IMPORT_STAGING_SHEET" | grep -Eq '^[A-Za-z0-9_-]{20,}$'; then
+                  echo "::error title=価格履歴の取込::履歴取込用ファイルのIDの形式が違います"; exit 1
+                fi
+                set -- "$@" --staging-sheet "$IMPORT_STAGING_SHEET"
+              fi
               if [ "$STORE_MODE" = history-import ]; then set -- "$@" --apply; fi
-              python3 -m pokemon_box.history_bulk "$@" history-import-source/*/ ;;
+              for dir in history-import-source/*/; do
+                if [ -d "$dir" ]; then set -- "$@" "$dir"; fi
+              done
+              python3 -m pokemon_box.history_bulk "$@" ;;
             restore-dry-run|restore)
               set -- --mode "$STORE_MODE" --backup-dir backups \
                 --backup "$(ls restore-source/pre-migration-*.json | tail -n 1)"
