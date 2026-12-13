@@ -71,7 +71,7 @@ jobs:
         run: echo "JOB_STARTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
 
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Authenticate Google Cloud
         id: auth
@@ -141,7 +141,7 @@ jobs:
 
       - name: Keep the pre-migration backup before changing the sheet
         if: ${{ (env.STORE_MODE == 'migrate' || env.STORE_MODE == 'add-category-sheets' || env.STORE_MODE == 'add-store-order' || env.STORE_MODE == 'backup-only' || env.STORE_MODE == 'add-official-settings') && !inputs.publish_homura }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: sheets-backup
           path: backups/pre-migration-*.json
@@ -150,7 +150,7 @@ jobs:
 
       - name: Download backup for restore
         if: ${{ startsWith(env.STORE_MODE, 'restore') }}
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: sheets-backup
           path: restore-source
@@ -260,7 +260,7 @@ jobs:
 
       - name: Keep the dry-run report (no credentials)
         if: ${{ always() && env.STORE_MODE == 'dry-run' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: dry-run-report
           path: dry-run-report/
@@ -269,7 +269,7 @@ jobs:
 
       - name: Keep the collected raw data (store listings only, no credentials)
         if: ${{ always() && (env.STORE_MODE == 'dry-run' || env.STORE_MODE == 'publish-all' || env.STORE_MODE == 'publish-all-official-check') }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: collected-data
           path: collected-data/
@@ -278,7 +278,7 @@ jobs:
 
       - name: Keep the pre-restore state (values and layout only, no credentials)
         if: ${{ always() && env.STORE_MODE == 'restore' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: sheets-pre-restore
           path: backups/
