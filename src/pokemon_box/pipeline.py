@@ -51,7 +51,8 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
             now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
             raw_dir: Path | None = None, run_info: dict | None = None,
             categories: tuple[str, ...] = (), category_factory=None,
-            official_check: str = "off", official_fetchers: dict | None = None) -> dict:
+            official_check: str = "off", official_fetchers: dict | None = None,
+            timing: dict | None = None) -> dict:
     """``raw_dir``: save collected raw data there before matching/writing.
 
     ``categories``: keys of the added comparison sheets to collect and publish
@@ -61,7 +62,12 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
 
     ``official_check``: off / auto (scheduled runs: once per JST day from
     09:00, see ``official_check``) / force; ``official_fetchers`` replace the
-    official-site reads (tests)."""
+    official-site reads (tests).
+
+    ``timing``: scheduled runs only (``schedule_timing.timing_from_env``);
+    the price-fetch window and the 定期実行 record are added to it, and the
+    record's run-log row is written with the run's other rows (no extra
+    request)."""
     # A:Z so row 1 also brings the 新商品検知 / 商品マスタ自動登録 settings
     # (same single request as before).
     layout = read_layout(client, client.get_values(f"'{LOG_SHEET}'!A1:Z{LAST_ROW}"))
@@ -83,6 +89,8 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
     context = {}
     collected: dict[str, dict] = {}
     enabled: dict[str, bool] = {}
+    if timing is not None:
+        timing["fetch_started"] = now()
     for shop in SHOPS:
         if only is not None and shop.shop_id not in only:
             continue
@@ -149,6 +157,8 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
     specs, category_runs = _collect_categories(
         client, categories, category_factory, enabled, collected, outcomes, context, now,
         log_rows=layout["rows"])
+    if timing is not None:
+        timing["fetch_ended"] = now()
 
     from .raw_export import save_collected, save_matched
     saved = None
@@ -181,8 +191,11 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
                 _save_history(raw_dir, run_info, outcomes, collected, enabled, None)
             kind = ("商品照合エラー" if "identity" in str(exc) or "master" in str(exc)
                     else "書き込み停止")
+            failure = [(kind, "error", 0, str(exc), "全店舗")]
+            if timing is not None:
+                failure.append(_schedule_entry(timing, layout["rows"], now(), kind))
             try:
-                append_run_log(client, kind, "error", 0, str(exc), shop="全店舗")
+                append_run_logs(client, failure)
             except Exception as log_error:  # pragma: no cover - logged to stdout
                 print("Could not record failure in 設定・ログ:", log_error)
             raise
@@ -322,6 +335,9 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
                    if (summary is not None or category_summaries) else None)
     # Stamped with the run's clock: the 「公式確認」 day marker and the repeat check use it.
     logged_at = now()
+    if timing is not None:
+        entries.append(_schedule_entry(timing, layout["rows"], logged_at,
+                                       _run_result(outcomes, category_summaries, summary)))
     record_error = write_run_records(
         client, statuses, drop_repeated_entries(entries, layout["rows"], logged_at),
         now=logged_at)
@@ -337,6 +353,31 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
                                "category_failures": o.category_failures,
                                "drop_alerts": o.drop_alerts}
                        for label, o in outcomes.items()}}
+
+
+def _run_result(outcomes: dict, category_summaries: dict, summary) -> str:
+    """Short result of the run as known when 設定・ログ is written."""
+    failed = [label for label, o in outcomes.items() if o.state == "error"]
+    failed += [SPEC_BY_KEY[k].sheet for k, r in category_summaries.items() if "error" in r]
+    if summary is None and not category_summaries:
+        return "反映なし"
+    if failed:
+        return "一部失敗（" + "、".join(failed) + "。他は反映）"
+    if any(o.state == "warning" for o in outcomes.values()):
+        return "反映完了（要確認あり）"
+    return "反映完了"
+
+
+def _schedule_entry(timing: dict, log_rows, at: datetime, result: str) -> tuple:
+    """The 定期実行 run-log row; the record is kept in ``timing`` for the summary."""
+    from .schedule_timing import build_record, log_entry
+    record = build_record(job_started_at=timing.get("job_started_at"),
+                          process_started_at=timing["process_started_at"],
+                          fetch_started=timing.get("fetch_started"),
+                          fetch_ended=timing.get("fetch_ended"),
+                          ended_at=at, result=result, log_rows=log_rows)
+    timing["record"] = record
+    return log_entry(record)
 
 
 def _official_check(client, mode, log_rows, collected, at, fetchers, raw_dir):
@@ -1078,7 +1119,10 @@ def main() -> int:
         return 0
     if args.mode == "publish":
         from .backup import run_source
+        from . import schedule_timing
         info = {**run_source(), "mode": "publish"}
+        # Scheduled runs only: 予定枠・開始遅延・処理時間 (no extra request).
+        timing = schedule_timing.timing_from_env()
         token = os.environ["ACCESS_TOKEN"]
 
         def keep_history():
@@ -1096,11 +1140,17 @@ def main() -> int:
 
         try:
             result = run_all(live, only=only, raw_dir=args.raw_dir, run_info=info,
-                             categories=categories, official_check=args.official_check)
+                             categories=categories, official_check=args.official_check,
+                             timing=timing)
         except Exception as exc:  # the sheet write stopped: the job fails
             report_to_actions(None, error=f"{type(exc).__name__}: {exc}")
             mark_failed_history(args.raw_dir)
             keep_history()
+            if timing is not None and "record" not in timing:  # stopped before the log write
+                _schedule_entry(timing, None, datetime.now(timezone.utc), "停止")
+            schedule_timing.report((timing or {}).get("record"),
+                                   finished_at=datetime.now(timezone.utc),
+                                   final_result="書き込み停止（ジョブ失敗）")
             raise
         print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
         failed = report_to_actions(result)
@@ -1109,6 +1159,11 @@ def main() -> int:
         if args.fail_on_store_error and failed:
             print(f"::error title=店舗・カテゴリの取得失敗::{'、'.join(failed)}（他店舗は反映済み）")
             code = 1
+        problems = (["店舗・カテゴリの取得失敗"] if code else []) + \
+            (["価格履歴の保存失敗"] if state == "error" else [])
+        record = (timing or {}).get("record")
+        schedule_timing.report(record, finished_at=datetime.now(timezone.utc), final_result=(
+            (record or {}).get("result", "") + (f"／ジョブ失敗：{'、'.join(problems)}" if problems else "")))
         return 1 if state == "error" else code
     if args.mode == "dry-run":
         from .dry_run import rehearse
