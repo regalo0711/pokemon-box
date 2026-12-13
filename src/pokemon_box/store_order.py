@@ -240,9 +240,17 @@ def apply_configured_order(client, specs=SPECS) -> dict:
 def apply_display_settings(client, specs=SPECS) -> dict:
     """Manual run without collecting prices: store order, then product order
     (表示順) on every comparison sheet that exists."""
-    from .export import sort_comparison
+    from .export import resolve_sort_setting, sort_comparison
 
     stores = apply_configured_order(client, specs)
     titles = {s["properties"]["title"] for s in client.metadata()["sheets"]}
-    products = {spec.sheet: sort_comparison(client, spec) for spec in specs if spec.sheet in titles}
-    return {"stores": stores, "products": products}
+    sort = resolve_sort_setting(client)  # an invalid 表示順 falls back, never stops
+    products, errors = {}, {}
+    for spec in specs:
+        if spec.sheet not in titles:
+            continue
+        try:  # one sheet that cannot be sorted never stops the others
+            products[spec.sheet] = sort_comparison(client, spec, sort["order"])
+        except Exception as exc:
+            errors[spec.sheet] = f"{type(exc).__name__}: {exc}"
+    return {"stores": stores, "products": products, "product_errors": errors, "sort": sort}
