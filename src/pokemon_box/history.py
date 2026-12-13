@@ -471,12 +471,12 @@ def append(client, observations: list[dict], runs: list[dict], *,
                              [[row.get(k, "") for k, _ in RUN_COLUMNS] for row in new_runs])
         run_doubled = _check_once(_present(client, run_name, run_id, attempt),
                                   [str(r["store_id"]) for r in runs], run_name, run_id, attempt)
-        if run_doubled:
-            warnings_runs = f"{run_name}: 実行{run_id}-{attempt}の店舗 {'、'.join(run_doubled)} が2回以上記録されています（削除はしていません）"
-        else:
-            warnings_runs = ""
     else:
-        warnings_runs = ""
+        # Nothing appended: the read above is current, so doubled rows are
+        # found without another request (reported only, never deleted).
+        run_doubled = sorted(k for k, n in have.items() if n > 1)
+    warnings_runs = (f"{run_name}: 実行{run_id}-{attempt}の店舗 {'、'.join(run_doubled)} "
+                     "が2回以上記録されています（削除はしていません）") if run_doubled else ""
     # Appends insert exactly their rows, so the size is known without another
     # read (an upper bound: a new sheet's empty second row may be filled).
     cells = (_cells(metadata) + added + len(missing) * len(OBS_HEADER)
