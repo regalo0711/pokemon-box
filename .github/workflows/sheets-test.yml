@@ -34,7 +34,7 @@ on:
         type: boolean
         default: false
       import_run_ids:
-        description: 'history-import modes: IDs of earlier runs whose collected-data artifacts to add to the price history (space or comma separated)'
+        description: 'history-import modes: IDs of earlier runs whose collected-data artifacts to add to the price history (space or comma separated; append :failed to a publish run whose sheet write stopped)'
         type: string
         default: ''
 
@@ -154,10 +154,12 @@ jobs:
           IMPORT_RUN_IDS: ${{ inputs.import_run_ids }}
         run: |
           mkdir -p history-import-source
-          for id in $(echo "$IMPORT_RUN_IDS" | tr ',' ' '); do
-            if ! printf '%s' "$id" | grep -Eq '^[0-9]{8,}$'; then
-              echo "::error title=価格履歴の取込::実行IDは数字のみです: $id"; exit 1
+          for token in $(echo "$IMPORT_RUN_IDS" | tr ',' ' '); do
+            # 「ID」または「ID:failed」（反映が途中で止まった publish の実行）
+            if ! printf '%s' "$token" | grep -Eq '^[0-9]{8,}(:failed)?$'; then
+              echo "::error title=価格履歴の取込::実行IDは数字のみです（反映失敗は ID:failed）: $token"; exit 1
             fi
+            id="${token%:failed}"
             # 期限切れ・IDの誤りは次の手順で「取得できませんでした」として停止する
             gh run download "$id" --repo "$GITHUB_REPOSITORY" --name collected-data \
               --dir "history-import-source/$id" \
@@ -198,7 +200,10 @@ jobs:
             history-import-dry-run|history-import)
               # 価格履歴ファイルだけに書く（正式スプレッドシートは読み取りの接続確認のみ）。
               # 書き込みは history-import のときだけ。登録済みの行は書かないので再実行してよい
-              set -- --expect-runs "$IMPORT_RUN_IDS"
+              # 「ID:failed」は実行モード publish-failed（反映失敗）として記録する
+              ids=$(echo "$IMPORT_RUN_IDS" | tr ',' ' ' | sed 's/:failed//g')
+              failed=$(echo "$IMPORT_RUN_IDS" | tr ',' ' ' | tr ' ' '\n' | sed -n 's/^\([0-9]\{8,\}\):failed$/\1/p' | tr '\n' ' ')
+              set -- --expect-runs "$ids" --failed-runs "$failed"
               if [ "$STORE_MODE" = history-import ]; then set -- "$@" --apply; fi
               python3 -m pokemon_box.history_bulk "$@" history-import-source/*/ ;;
             restore-dry-run|restore)

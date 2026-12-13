@@ -96,7 +96,8 @@ class FakeBook:
 
 
 def make_unit(run_id, *, stores=("homura", "masai"), per_store=3,
-              at="2026-12-11T09:00:00+09:00", kind="取込（取得時の照合）"):
+              at="2026-12-11T09:00:00+09:00", kind="取込（取得時の照合）", mode=None):
+    mode = mode or ("local-read-only" if run_id.startswith("local-") else "publish")
     observations, runs = [], []
     for store in stores:
         for n in range(per_store):
@@ -105,7 +106,8 @@ def make_unit(run_id, *, stores=("homura", "masai"), per_store=3,
                                  "raw_name": f"{store}-{n}", "raw_price": "1000",
                                  "price": 1000, "comparable": 1})
         runs.append({"run_id": run_id, "run_attempt": 1, "store_id": store, "source_kind": kind,
-                     "run_at": at, "fetched_at": at, "state": "success", "rows": per_store})
+                     "run_at": at, "fetched_at": at, "state": "success", "rows": per_store,
+                     "mode": mode})
     for seq, row in enumerate(observations, 1):
         row["seq"] = seq
     return history_bulk.Unit(f"artifacts/{run_id}", "test", observations, runs)
@@ -256,6 +258,106 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(set(books[H2027].sheets), {"観測_2027-01", "実行記録_2027-01"})
 
 
+class ClassAndCountTests(unittest.TestCase):
+    """Each written row is 本番反映 / 確認のみ / ローカル取得 / 反映失敗, the
+    row counts are printed before and after, and a second run adds nothing."""
+
+    def units(self):
+        return [make_unit("48742159859", at="2026-12-11T17:08:40+09:00"),                 # publish
+                make_unit("48741062611", at="2026-12-11T17:01:05+09:00", mode="dry-run"),
+                make_unit("local-20261211T075524Z", at="2026-12-11T16:55:24+09:00"),
+                make_unit("48954569454", at="2026-12-12T17:52:00+09:00")]                  # stopped
+
+    def test_classes_row_counts_and_a_second_run_that_adds_nothing(self):
+        book = FakeBook()
+        book.add("観測_2026-12", history.OBS_HEADER, [["49052547483", 1, n] + [""] * 18
+                                                     for n in range(1, 6)])   # 5 scheduled rows
+        first = history_bulk.run_import(self.units(), config=json.dumps({"2026下期": H2026}),
+                                        official_id=OFFICIAL, client_for=lambda _: book,
+                                        apply=True, failed_runs={"48954569454"})
+        self.assertEqual(first["problems"], [])
+        self.assertTrue(first["verify"]["ok"])
+        self.assertEqual(first["classes"], {"本番反映": 6, "確認のみ": 6, "ローカル取得": 6, "反映失敗": 6})
+        counts = {c["sheet"]: c for c in first["sheets"]}
+        self.assertEqual((counts["観測_2026-12"]["before"], counts["観測_2026-12"]["added"],
+                          counts["観測_2026-12"]["after"]), (5, 24, 29))
+        self.assertEqual((counts["実行記録_2026-12"]["before"], counts["実行記録_2026-12"]["after"]), (0, 8))
+        modes = {(r[0], r[2]): r[7] for r in book.sheets["実行記録_2026-12"][1:]}
+        self.assertEqual(modes[("48954569454", "homura")], "publish-failed")
+        self.assertEqual(modes[("48741062611", "homura")], "dry-run")
+        self.assertEqual({history.observation_class(r[0], r[7]) for r in book.sheets["実行記録_2026-12"][1:]},
+                         {"本番反映", "確認のみ", "ローカル取得", "反映失敗"})
+        text = history_bulk.summary(first)
+        self.assertIn("本番反映 6行、確認のみ 6行、ローカル取得 6行、反映失敗 6行", text)
+        self.assertIn("| 観測_2026-12 | 5 | 24 | 29 | 29 |", text)
+        self.assertIn("コピー", text)
+        appends = book.appends
+        again = history_bulk.run_import(self.units(), config=json.dumps({"2026下期": H2026}),
+                                        official_id=OFFICIAL, client_for=lambda _: book,
+                                        apply=True, failed_runs={"48954569454"})
+        self.assertEqual((again["problems"], again["written"], book.appends),
+                         ([], {"observations": 0, "store_runs": 0}, appends))
+        self.assertTrue(again["verify"]["ok"])
+        self.assertEqual({(c["before"], c["after"]) for c in again["sheets"]}, {(29, 29), (8, 8)})
+        self.assertEqual(again["notes"], [])
+
+    def test_an_already_saved_run_with_another_mode_is_reported_not_rewritten(self):
+        unit = make_unit("48954569454")
+        book = FakeBook()
+        do([unit], book, apply=True)                       # saved as publish earlier
+        report = history_bulk.run_import([make_unit("48954569454")],
+                                         config=json.dumps({"2026下期": H2026}), official_id=OFFICIAL,
+                                         client_for=lambda _: book, apply=True,
+                                         failed_runs={"48954569454"})
+        self.assertEqual(report["problems"], [])
+        self.assertEqual(len(report["notes"]), 2)          # one per store row
+        self.assertIn("書き換えていません", report["notes"][0])
+        self.assertEqual({r[7] for r in book.sheets["実行記録_2026-12"][1:]}, {"publish"})
+
+    def test_failed_marks_only_publish_runs_that_were_requested(self):
+        report = history_bulk.run_import(
+            [make_unit("48741062611", mode="dry-run")], config=json.dumps({"2026下期": H2026}),
+            official_id=OFFICIAL, client_for=lambda _: FakeBook(), apply=True,
+            failed_runs={"48741062611", "48999999999"})
+        self.assertEqual(len(report["problems"]), 2)
+        self.assertEqual(report["written"]["observations"], 0)
+
+    def test_an_unknown_mode_stops_the_import(self):
+        book = FakeBook()
+        report = do([make_unit("48741062611", mode="something")], book, apply=True)
+        self.assertTrue(any("判別できません" in p for p in report["problems"]))
+        self.assertEqual(book.appends, 0)
+
+    def test_a_mode_changed_on_the_way_or_an_extra_row_fails_the_read_back(self):
+        class Garbling(FakeBook):
+            def append_values(self, range_a1, values):
+                if "実行記録" in range_a1:
+                    values = [row[:7] + ["publish"] + row[8:] for row in values]
+                super().append_values(range_a1, values)
+        book = Garbling()
+        report = do([make_unit("48741062611", mode="dry-run")], book, apply=True)
+        self.assertFalse(report["verify"]["ok"])
+        self.assertEqual(report["verify"]["different"], 2)
+        doubled = do([make_unit("48764006871")], FakeBook(write_twice=True), apply=True)
+        self.assertFalse(all(c["ok"] for c in doubled["sheets"]))
+        self.assertIn("**不一致**", history_bulk.summary(doubled))
+
+    def test_a_rebuilt_dry_run_artifact_stays_a_dry_run(self):
+        client = workbook(master_row("ブラックボルト", "ブラックボルト"))
+        with tempfile.TemporaryDirectory() as tmp:
+            old = Path(tmp, "src", "48741062611")
+            run_stores(client, {"lounge": lounge_listing_result()}, old, run_id="")
+            shutil.rmtree(old / "history")
+            document = json.loads((old / "raw/collected.json").read_text(encoding="utf-8"))
+            document["run"] = {"run_attempt": "1", "trigger": "workflow_dispatch", "mode": "dry-run"}
+            (old / "raw/collected.json").write_text(json.dumps(document), encoding="utf-8")
+            units, skipped = history_bulk.load_sources([old], Path(tmp, "scratch"))
+        self.assertEqual(skipped, [])
+        self.assertEqual({r["mode"] for r in units[0].runs}, {"dry-run"})
+        report = do(units, FakeBook(), apply=False)
+        self.assertEqual(set(report["classes"]), {"確認のみ"})
+
+
 class SourceTests(unittest.TestCase):
     def test_new_artifacts_keep_their_saved_rows_and_old_ones_are_rebuilt(self):
         client = workbook(master_row("ブラックボルト", "ブラックボルト"))
@@ -371,6 +473,10 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("IMPORT_RUN_IDS: ${{ inputs.import_run_ids }}", text)
         self.assertIn("gh run download", text)
         self.assertIn("pokemon_box.history_bulk", text)
+        # 「ID:failed」: downloaded by its ID, recorded as publish-failed
+        self.assertIn("'^[0-9]{8,}(:failed)?$'", text)
+        self.assertIn('id="${token%:failed}"', text)
+        self.assertIn('--failed-runs "$failed"', text)
         inputs = re.search(r"inputs:\n(.*?)\n\n", text, re.S).group(1)
         self.assertLessEqual(len(re.findall(r"^      \w+:$", inputs, re.M)), 10)
 
