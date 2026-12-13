@@ -244,17 +244,39 @@ def other_dates(description) -> list[str]:
 
 
 _BRACKETED = re.compile(r"[「『]([^」』]+)[」』]")
+# Brand word (and the series word right after it) that every official title
+# may start with; it never tells two products apart.
+_BRAND_PREFIX = re.compile(
+    r"^(?:ポケモンカードゲーム|ポケットモンスターカードゲーム)\s*"
+    r"(?:(?:MEGA|スカーレット\s*&\s*バイオレット|ソード\s*&\s*シールド|サン\s*&\s*ムーン|"
+    r"XY\s*BREAK|XY|BW|DPt|DP|LEGEND|ADV|PCG)(?=[\s「『]|$))?\s*")
 
 
-def short_name(official_name: str) -> str | None:
-    """The quoted product name (拡張パック「ハドウシーカー」 -> ハドウシーカー).
+def short_name(official_name: str, category: str | None = CATEGORY_BOX,
+               genre: str | None = None) -> str | None:
+    """Short product name, taken only from words of the official title.
 
-    None when the title has no quotes or more than one quoted part: the
-    short name is then not published and is not guessed."""
-    parts = _BRACKETED.findall(official_name)
-    if len(parts) != 1:
-        return None
-    return parts[0].strip() or None
+    BOX (booster): the quoted product name (拡張パック「ハドウシーカー」 ->
+    ハドウシーカー; 拡張パックデラックス「X」 -> XDX, the form the master and
+    stores use).  None when the title has no or several quoted parts: the
+    short name is then not published and is not guessed.
+    Sets and everything else: the whole title without the brand/series
+    prefix and without the quote marks, so the form word stays
+    (スターターデッキ&ビルドセット「古代のコライドンex」 ->
+    スターターデッキ&ビルドセット 古代のコライドンex)."""
+    name = _clean(official_name)
+    if category == CATEGORY_BOX:
+        parts = _BRACKETED.findall(name)
+        if len(parts) != 1 or not parts[0].strip():
+            return None
+        short = parts[0].strip()
+        if (genre or title_genre(name)) == "拡張パックデラックス":
+            short += "DX"
+        return short
+    value = _BRAND_PREFIX.sub("", name)
+    value = re.sub(r"[「」『』]", " ", value)
+    value = re.sub(r"\s+", " ", value).strip()
+    return value or None
 
 
 _SERIES_PATH = (
@@ -422,7 +444,7 @@ def parse_product(item: dict, *, checked_at: str, api_type: str | None = None) -
     card_list = _absolute(item.get("link_cardList"))
     record = {
         "official_name": name or None,
-        "short_name": short_name(name) if name else None,
+        "short_name": None,  # set below (depends on the category)
         "game": "pokemon",
         "product_type": None,
         "series_code": None,  # set by assign_series_codes (needs the whole list)
@@ -444,6 +466,8 @@ def parse_product(item: dict, *, checked_at: str, api_type: str | None = None) -
     }
     record.update(classify(name, label, api_type))
     record["category_label"] = CATEGORY_LABELS[record["category"]]
+    record["short_name"] = (short_name(name, record["category"], record["title_genre"])
+                            if name else None)
     record["official_key"] = official_key(record)
     return record
 
@@ -589,8 +613,7 @@ def _name_hits(record: dict, index: dict) -> tuple[set, str | None]:
         names = [official]
         short = record.get("short_name")
         if short:
-            names.append(short + "DX" if record.get("title_genre") == "拡張パックデラックス"
-                         else short)
+            names.append(short)  # already ends in DX for 拡張パックデラックス
         for name in names:
             hits = index["exact"].get(normalize_name(name))
             if hits:

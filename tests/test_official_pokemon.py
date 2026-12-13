@@ -187,6 +187,29 @@ class ParseTest(unittest.TestCase):
         self.assertIn("スペシャルBOX テスト&サンプルピカチュウ", self.records)
         self.assertIsNone(self.records["第1弾拡張パック"]["short_name"])
 
+    def test_short_name_keeps_form_word_for_sets(self):
+        cases = {
+            ("ポケモンカードゲーム MEGA スペシャルデッキセットMEGA ダミーA・ダミーB", op.CATEGORY_SET):
+                "スペシャルデッキセットMEGA ダミーA・ダミーB",
+            ("スターターセットex ダミーのテストex", op.CATEGORY_SET): "スターターセットex ダミーのテストex",
+            ("スターターデッキ&ビルドセット「テストのダミーex」", op.CATEGORY_SET):
+                "スターターデッキ&ビルドセット テストのダミーex",
+            ("「99th CELEBRATION カードセット ダミーA・ダミーB」", op.CATEGORY_SET):
+                "99th CELEBRATION カードセット ダミーA・ダミーB",
+            ("ポケモンカードゲームXY 記念<テスト限定> 「ダミーのアルバムセット」", op.CATEGORY_SET):
+                "記念<テスト限定> ダミーのアルバムセット",
+            ("拡張パック「テストドラゴン」", op.CATEGORY_BOX): "テストドラゴン",
+            ("拡張パックデラックス「テストドラゴン」", op.CATEGORY_BOX): "テストドラゴンDX",
+            ("第1弾拡張パック", op.CATEGORY_BOX): None,
+            ("拡張パック「A」「B」", op.CATEGORY_BOX): None,
+        }
+        for (name, category), want in cases.items():
+            self.assertEqual(op.short_name(name, category), want, name)
+        self.assertEqual(self.records["スターターセットTEST ダミーex"]["short_name"],
+                         "スターターセットTEST ダミーex")
+        self.assertEqual(self.records["拡張パックデラックス「アルファフレイム」"]["short_name"],
+                         "アルファフレイムDX")
+
     def test_decoded_angle_brackets_survive_and_double_encoding(self):
         item = {"productTitle": "「ダミーセット&amp;lt;テスト&amp;amp;サンプル・ポケモンセンター限定&amp;gt;」<br>",
                 "productType": "その他の商品", "releaseDate": "2016年 6月 6日（月）"}
