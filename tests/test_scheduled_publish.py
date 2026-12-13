@@ -33,7 +33,8 @@ class WorkflowScheduleTests(unittest.TestCase):
         # Every earlier option is kept, in order; later ones are only appended.
         self.assertIn("options: [none, dry-run, migrate-dry-run, migrate, publish-all, "
                       "restore-dry-run, restore, add-category-sheets, add-store-order, "
-                      "apply-layout, history-import-dry-run, history-import]", WORKFLOW)
+                      "apply-layout, history-import-dry-run, history-import, backup-only]",
+                      WORKFLOW)
 
     def test_scheduled_runs_publish_every_category_in_one_job(self):
         # Scheduled: BOX + both category sheets in the same publish-all job.
@@ -83,6 +84,22 @@ class WorkflowScheduleTests(unittest.TestCase):
         self.assertEqual(self.run_case("publish-all", "false"),
                          "-m pokemon_box.pipeline --mode publish")
         self.assertEqual(self.run_case("dry-run", "false"), "-m pokemon_box.pipeline --mode dry-run")
+
+    def test_backup_only_saves_the_backup_artifact_and_writes_nothing(self):
+        # E7: a quick backup before hand work.  The backup steps run (read-only
+        # backup, artifact sheets-backup usable by restore); the main step only
+        # prints a line and calls no pipeline mode.
+        for name in ("Back up the sheets before changing their layout",
+                     "Keep the pre-migration backup before changing the sheet"):
+            self.assertIn("env.STORE_MODE == 'backup-only'", step(name))
+        self.assertIn("name: sheets-backup", step("Keep the pre-migration backup"))
+        self.assertIn("--mode backup --backup-dir backups", step("Back up the sheets"))
+        out = self.run_case("backup-only", "false")
+        self.assertNotIn("pokemon_box", out)
+        self.assertIn("バックアップのみ", out)
+        for name in ("Keep the collected raw data", "Keep the pre-restore state",
+                     "Apply store and product display order", "Download backup for restore"):
+            self.assertNotIn("backup-only", step(name))
 
 
 class ScheduledPublishBehaviourTests(unittest.TestCase):

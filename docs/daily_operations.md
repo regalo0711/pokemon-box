@@ -260,6 +260,7 @@
 | `restore-dry-run` | **なし** | バックアップに戻した場合の差分を表示 | 復旧の前に必ず |
 | `restore` | あり | バックアップの状態に戻す | 開発者と相談した後だけ |
 | `migrate-dry-run`・`migrate` | ― | 旧レイアウトからの移行用（完了済み） | **使わない** |
+| `backup-only` | **なし** | 5枚（存在するシート）のバックアップを成果物 `sheets-backup` に保存するだけ | 商品マスタの大きな修正・K列やM1の変更など、手作業の**前に** |
 
 ### 5.4 publish-all（手動）
 
@@ -292,7 +293,7 @@
 **復旧は、バックアップの後に起きた変更（価格の更新、商品マスタの修正、ログの行）をすべて消します。必ず開発者と相談してから行ってください。**
 
 1. 戻したいバックアップを作った実行の**実行ID**を調べます。
-   - バックアップ（成果物 `sheets-backup`）を作るのは、`migrate`・`add-category-sheets`・`add-store-order` の実行だけです。通常の publish-all ではバックアップを作りません。
+   - バックアップ（成果物 `sheets-backup`）を作るのは、`backup-only`・`migrate`・`add-category-sheets`・`add-store-order` の実行だけです。通常の publish-all ではバックアップを作りません。手作業の前に `backup-only` を1回実行しておくと、その実行IDで戻せます。
    - 実行IDは、実行ページのURL `…/actions/runs/<実行ID>` の数字です。
 2. `store_mode = restore-dry-run`、`backup_run_id = <実行ID>` で実行し、ログに出る差分（`changes`）を確認します。
 3. `store_mode = restore`、同じ `backup_run_id` で実行します。
@@ -306,7 +307,7 @@
 
 | 成果物 | 作られる実行 | 内容 | 保存期間 |
 |---|---|---|---|
-| `sheets-backup` | migrate・add-category-sheets・add-store-order | 変更前のシートの値・数式・書式・非表示列など | 90日 |
+| `sheets-backup` | backup-only・migrate・add-category-sheets・add-store-order | 変更前のシートの値・数式・書式・非表示列など | 90日 |
 | `collected-data` | dry-run・publish-all（定期を含む） | 取得した原データ、照合結果、価格履歴のCSV（`history/`） | 90日 |
 | `dry-run-report` | dry-run | 試行の報告 | 30日 |
 | `sheets-pre-restore` | restore | 復旧の直前の状態 | 90日 |
