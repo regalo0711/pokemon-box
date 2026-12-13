@@ -5,8 +5,10 @@ row 1 holds the store-settings headings (A..) and, to their right, the
 表示順 cell pair.  Store rows follow until the run-log heading row
 (実行日時, 店舗, ...), so adding store rows above the log never overwrites it.
 """
+import re
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 from .sheet_schema import (LOG_HEADERS, LOG_SHEET, SETTINGS_HEADERS, column_letter,
                            display_time)
@@ -47,17 +49,22 @@ def read_layout(client, rows: list[list[object]] | None = None) -> dict:
     columns = _column_map(rows[0][:len(SETTINGS_HEADERS)], SETTINGS_HEADERS)
     log_row = _log_header_row(rows)
     stores: dict[str, tuple[int, list[object]]] = {}
+    # Rows with values but no store name (e.g. a note typed between the store
+    # rows and the run log) are left alone and reported; they never stop the
+    # run.  A store whose name was removed is then "missing" (that store only).
+    ignored: list[int] = []
     for n, row in enumerate(rows[1:log_row - 1], start=2):
         row = (row + [""] * len(SETTINGS_HEADERS))[:len(SETTINGS_HEADERS)]
         label = row[columns["店舗"]]
         if not label:
             if any(value not in (None, "") for value in row):
-                raise ValueError(f"store settings row {n} has no store name")
+                ignored.append(n)
             continue
         if label in stores:
             raise ValueError(f"duplicate store settings row: {label}")
         stores[label] = (n, row)
-    return {"columns": columns, "stores": stores, "log_row": log_row, "rows": rows}
+    return {"columns": columns, "stores": stores, "log_row": log_row, "rows": rows,
+            "ignored_rows": ignored}
 
 
 def store_settings(layout: dict, label: str) -> dict[str, object]:
@@ -80,8 +87,10 @@ def store_settings(layout: dict, label: str) -> dict[str, object]:
         if type(count) is not int or count < 0:
             raise ValueError(f"{label}: invalid previous count: {heading}")
         counts[heading] = count
+    alert = row[columns["件数急減警告"]]
     return {"label": label, "row_number": row_number, "columns": columns,
-            "enabled": enabled == "ON", "threshold": threshold, "counts": counts}
+            "enabled": enabled == "ON", "threshold": threshold, "counts": counts,
+            "drop_alert": alert if isinstance(alert, str) else ""}
 
 
 def homura_settings(client) -> dict[str, object]:
@@ -130,6 +139,90 @@ def check_count_drop(previous: dict, current: dict, threshold: float,
         if old and rate > threshold:
             warnings.append(CountDropWarning(scope, old, new, rate))
     return warnings
+
+
+# --- 件数急減警告 (H): kept until the counts recover -------------------------
+# One line per store/category scope:
+#   【発生中】発生 2026-12-13 09:07｜マサイ/pokemon/box/シュリンクあり: 前回10件、今回6件
+#   【回復済み】発生 2026-12-13 09:07／回復 2026-12-13 15:07｜…: 前回10件、今回9件
+# 前回 is the count before the drop.  A line stays 発生中 (also through
+# failed runs) until a successful count is back within the threshold of it;
+# a recovered line is shown for RECOVERED_KEEP, then removed.
+RECOVERED_KEEP = timedelta(hours=24)
+_ALERT = re.compile(r"^【(発生中|回復済み)】発生 (\d{4}-\d{2}-\d{2} \d{2}:\d{2})"
+                    r"(?:／回復 (\d{4}-\d{2}-\d{2} \d{2}:\d{2}))?｜(.+): 前回(\d+)件、今回(\d+)件$")
+_JST = ZoneInfo("Asia/Tokyo")
+
+
+@dataclass
+class DropAlert:
+    scope: str                 # 店舗/game/kind/状態
+    occurred: str              # display time (JST)
+    previous: int              # count before the drop
+    current: int
+    recovered: str = ""
+
+    @property
+    def line(self) -> str:
+        if self.recovered:
+            return (f"【回復済み】発生 {self.occurred}／回復 {self.recovered}｜{self.scope}: "
+                    f"前回{self.previous}件、今回{self.current}件")
+        return f"【発生中】発生 {self.occurred}｜{self.scope}: 前回{self.previous}件、今回{self.current}件"
+
+
+def parse_drop_alerts(text: str) -> list[DropAlert]:
+    """Alert lines of an H cell; any other text (old format, notes) is ignored."""
+    out = []
+    for line in str(text or "").splitlines():
+        m = _ALERT.match(line.strip())
+        if m:
+            state, occurred, recovered, scope, previous, current = m.groups()
+            out.append(DropAlert(scope, occurred, int(previous), int(current),
+                                 recovered or "" if state == "回復済み" else ""))
+    return out
+
+
+def update_drop_alerts(previous_text: str, warnings: list[CountDropWarning],
+                       counts: dict[str, int] | None, threshold: float,
+                       now: datetime) -> tuple[list[DropAlert], list[DropAlert]]:
+    """(alerts to show, alerts recovered in this run).
+
+    ``counts``: this run's complete counts by label (BOX condition labels and
+    「カテゴリ/状態」 labels), or None when the store was not collected —
+    then nothing recovers.  A new drop keeps the first occurrence time and
+    the count before the first drop of an ongoing alert."""
+    stamp = display_time(now)
+    alerts = {a.scope: a for a in parse_drop_alerts(previous_text)}
+    fresh = set()
+    for w in warnings:
+        scope = "/".join(w.scope)
+        old = alerts.get(scope)
+        if old is not None and not old.recovered:
+            old.current = w.current
+        else:
+            alerts[scope] = DropAlert(scope, stamp, w.previous, w.current)
+        fresh.add(scope)
+    recovered = []
+    for scope, alert in list(alerts.items()):
+        if scope in fresh:
+            continue
+        if alert.recovered:
+            try:
+                at = datetime.strptime(alert.recovered, "%Y-%m-%d %H:%M").replace(tzinfo=_JST)
+            except ValueError:
+                at = now
+            if now - at > RECOVERED_KEEP:
+                del alerts[scope]
+            continue
+        label = scope.split("/", 3)[-1]
+        if counts is None or label not in counts:
+            continue  # not counted this run: still an open alert
+        alert.current = counts[label]
+        if alert.current >= alert.previous * (1 - threshold):
+            alert.recovered = stamp
+            recovered.append(alert)
+    shown = sorted(alerts.values(), key=lambda a: (bool(a.recovered), a.scope))
+    return shown, recovered
 
 
 def update_store_status(client, settings: dict, counts: dict[str, int],
@@ -230,6 +323,11 @@ def write_run_records(client, statuses: list[tuple], entries: list[tuple], *,
         if found is None:  # the row was removed during the run: nothing to update
             continue
         fresh = {**settings, "row_number": found[0], "columns": layout["columns"]}
+        if callable(kwargs.get("warning")):
+            # 件数急減警告 is built from H as it is now (hand edits kept).
+            current = found[1][layout["columns"]["件数急減警告"]]
+            kwargs = {**kwargs, "warning": kwargs["warning"](
+                current if isinstance(current, str) else "")}
         update_store_status(collect, fresh, counts, fetched_at, status, **kwargs)
     data = collect.data
     if entries:
@@ -253,3 +351,20 @@ def previous_label_counts(client, shop: str,
                 and row[4] >= 0 and row[5]:
             counts[str(row[5])] = row[4]  # later rows are newer
     return counts
+
+
+def latest_log_detail(client, kind: str, status: str, allowed,
+                      rows: list[list[object]] | None = None) -> str | None:
+    """詳細 of the newest run-log row of ``kind``/``status`` whose 詳細 is one
+    of ``allowed`` (e.g. the last valid 表示順), or None.
+
+    ``rows``: 設定・ログ already read from A1 in this run (no new request)."""
+    if rows is None:
+        rows = client.get_values(f"'{LOG_SHEET}'!A1:F{LAST_ROW}")
+    header_row = _log_header_row(rows)
+    found = None
+    for row in rows[header_row:]:
+        row = (row + [""] * 6)[:6]
+        if row[2] == kind and row[3] == status and row[5] in allowed:
+            found = row[5]  # later rows are newer
+    return found

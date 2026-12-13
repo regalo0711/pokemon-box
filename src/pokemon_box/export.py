@@ -14,6 +14,8 @@ from statistics import median
 import math
 import re
 
+from collectors.common import MAX_PRICE
+
 from .models import (FetchStatus, PriceGroup, PriceRecord, comparison_condition,
                      output_group)
 from .normalize import loose_match_key, normalize_condition, normalize_name
@@ -61,6 +63,11 @@ class PublishReport:
     ambiguous: dict[str, list[str]] = field(default_factory=dict)
     excluded: dict[str, list[str]] = field(default_factory=dict)
     store_errors: dict[str, str] = field(default_factory=dict)
+    # Per store: 取得 / 照合 / 有効価格 / 状態不明 / 未照合 / 安全上限除外 /
+    # その他除外 of this sheet (see ``count_breakdown``).
+    counts: dict[str, dict[str, int]] = field(default_factory=dict)
+    sort: dict = field(default_factory=dict)       # 表示順 used and any warning
+    stopped: int = 0                               # OFF-store prices set aside
     # One entry per collected record: how it was matched and whether its
     # price is compared.  Saved as 照合後データ; not printed in the run log.
     resolution: list[dict] = field(default_factory=list)
@@ -78,8 +85,9 @@ def compare_store_columns(row: list[object], headings: list[str],
                           ) -> dict[str, object]:
     """Aggregate only successful prices with the same exact condition.
 
-    Stale, error, suspended, unlisted and unknown-condition cells are left out.
-    """
+    Stale, error, suspended, unlisted and unknown-condition cells are left out,
+    and so is any price at or above the safety cap (it stays in the cell's raw
+    data, never in 最高値・中央値)."""
     indexes = header_index(headings, spec.columns)
     result = {}
     for group, prefix in GROUP_PREFIX.items():
@@ -99,6 +107,8 @@ def compare_store_columns(row: list[object], headings: list[str],
             price = cell("price")
             if type(price) is not int or price <= 0:
                 raise ValueError(f"invalid published price: {shop.label}")
+            if price >= MAX_PRICE:
+                continue
             prices.append(price)
             conditions.add(comparison_condition(shop.shop_id, game, kind, condition,
                                                 raw_condition))
@@ -273,6 +283,25 @@ def _entry(record: PriceRecord, label: str, *, product_id: str = "", match: str,
 
 
 SORT_SETTING_RANGE = f"'{LOG_SHEET}'!A1:Z1"
+DEFAULT_SORT = "発売日が新しい順"
+# Run-log kind of the 表示順 (M1) memory: an "info" row whose 詳細 is the
+# option is written when a valid setting is first used or changed, so a later
+# invalid M1 can fall back to the last valid one.
+SORT_LOG_KIND = "表示順"
+
+
+def _sort_cell(row: list[list[object]]) -> tuple[str | None, str]:
+    """(valid option or None, the problem in Japanese) of row 1 as read."""
+    row = row[0] if row else []
+    count = row.count(SORT_SETTING_HEADER)
+    if count != 1:
+        return None, ("1行目に「表示順」の見出しがありません" if not count else
+                      f"1行目に「表示順」の見出しが{count}つあります")
+    index = row.index(SORT_SETTING_HEADER)
+    mode = row[index + 1] if index + 1 < len(row) else ""
+    if mode not in SORT_OPTIONS:
+        return None, f"値「{mode}」は4つの選択肢のどれでもありません"
+    return mode, ""
 
 
 def sort_setting(client) -> str:
@@ -281,14 +310,36 @@ def sort_setting(client) -> str:
 
 
 def _sort_mode(row: list[list[object]]) -> str:
-    row = row[0] if row else []
-    if row.count(SORT_SETTING_HEADER) != 1:
-        raise ValueError("display order setting is missing")
-    index = row.index(SORT_SETTING_HEADER)
-    mode = row[index + 1] if index + 1 < len(row) else ""
-    if mode not in SORT_OPTIONS:
-        raise ValueError(f"invalid display order: {mode}")
+    """The valid option of row 1 as read; raises if it is not valid."""
+    mode, problem = _sort_cell(row)
+    if mode is None:
+        raise ValueError("display order setting is missing" if "見出し" in problem
+                         else f"invalid display order: {problem}")
     return mode
+
+
+def resolve_sort_setting(client, row: list | None = None,
+                         log_rows: list | None = None) -> dict:
+    """The product order to use; an invalid 表示順 never stops publishing.
+
+    Valid M1 → that option.  Invalid → the last valid option recorded in the
+    run log, else 発売日が新しい順, with a warning for 設定・ログ.
+    ``row``: row 1 of 設定・ログ already read; ``log_rows``: 設定・ログ already
+    read from A1 (the log is read here only if M1 is invalid and it is None)."""
+    if row is None:
+        row = client.get_values(SORT_SETTING_RANGE)
+    mode, problem = _sort_cell(row)
+    if mode is not None:
+        return {"order": mode, "configured": True, "warning": ""}
+    from .sheet_logging import latest_log_detail
+    try:
+        last = latest_log_detail(client, SORT_LOG_KIND, "info", SORT_OPTIONS, rows=log_rows)
+    except Exception:  # an unreadable log only loses the memory
+        last = None
+    source = f"前回の有効な設定「{last}」" if last else f"既定の「{DEFAULT_SORT}」"
+    return {"order": last or DEFAULT_SORT, "configured": False, "last_valid": last,
+            "warning": f"「表示順」（M1）が不正です（{problem}）。{source}で並べ替えました"
+                       "（価格は反映済み）。M1を4つの選択肢から選び直してください"}
 
 
 def _tabs(client, spec: ComparisonSpec = BOX_SPEC) -> dict:
@@ -307,40 +358,52 @@ def _whole(tabs: dict, sheet: str, rows: int = 0) -> str:
 
 
 def _read_publish_inputs(client, tabs: dict, spec: ComparisonSpec, *, rows: int = 0,
-                         master_rows: int = 0) -> tuple[str, list, list]:
+                         master_rows: int = 0, log_rows: list | None = None,
+                         resolve: bool = True) -> tuple[dict | None, list, list]:
     """表示順, the comparison sheet and 商品マスタ in one request (values:batchGet).
 
     ``rows``/``master_rows``: read at least this many rows (rows written in
-    this run beyond the grid size known before the write)."""
+    this run beyond the grid size known before the write).  The 表示順 is
+    resolved (``resolve_sort_setting``; None if ``resolve`` is False): an
+    invalid M1 never stops a write.
+    ``log_rows``: 設定・ログ already read in this run (the remembered setting)."""
     setting, sheet, masters = get_many(client, [
         SORT_SETTING_RANGE, _whole(tabs, spec.sheet, rows), _whole(tabs, MASTER_SHEET, master_rows)])
-    mode = _sort_mode(setting)
+    sort = resolve_sort_setting(client, setting, log_rows) if resolve else None
     for name, values in ((spec.sheet, sheet), (MASTER_SHEET, masters)):
         if not values:
             raise ValueError(f"{name} is empty")
-    return mode, sheet, masters
+    return sort, sheet, masters
 
 
 def sort_comparison(client, spec: ComparisonSpec = BOX_SPEC, *,
-                    loaded: tuple | None = None) -> dict[str, int | str]:
+                    loaded: tuple | None = None, log_rows: list | None = None
+                    ) -> dict[str, int | str]:
     """Move complete product rows together, using master dates and stable ties.
 
+    Rows are identified by 商品ID, never by position: blank rows between
+    products are closed up and every product is written exactly once.
     ``loaded``: (tabs, mode, rows, masters) read right after this run's price
     write (its read-back), so they are not read again."""
+    sort = None
     if loaded is None:
         tabs = _tabs(client, spec)
-        mode, rows, masters = _read_publish_inputs(client, tabs, spec)
+        sort, rows, masters = _read_publish_inputs(client, tabs, spec, log_rows=log_rows)
+        mode = sort["order"]
     else:
         tabs, mode, rows, masters = loaded
+    if mode not in SORT_OPTIONS:
+        raise ValueError(f"invalid display order: {mode}")
     width = tabs[spec.sheet]["gridProperties"]["columnCount"]
     cols = header_index(rows[0], spec.columns)
     master_cols = header_index(masters[0], MASTER_COLUMNS)
     master_by_id, _, _ = _master_lookup(masters, master_cols)
     values = []
-    original_rows = []
+    # Every data row as it is now, blank rows included, by its row position.
+    current_rows = [(row + [""] * len(rows[0]))[:len(rows[0])] for row in rows[1:]]
     seen = set()
-    for row in rows[1:]:
-        row = (row + [""] * len(rows[0]))[:len(rows[0])]
+    for row in current_rows:
+        row = row[:]
         pid = row[cols["product_id"]]
         if not pid:
             if any(value not in (None, "") for value in row):
@@ -349,7 +412,6 @@ def sort_comparison(client, spec: ComparisonSpec = BOX_SPEC, *,
         if pid in seen or pid not in master_by_id:
             raise ValueError(f"duplicate or unmatched comparison product_id: {pid}")
         seen.add(pid)
-        original_rows.append(row[:])
         master = master_by_id[pid]
         display = master[master_cols["display_name"]]
         if not display:
@@ -374,16 +436,21 @@ def sort_comparison(client, spec: ComparisonSpec = BOX_SPEC, *,
         return (not valid_price, -price if valid_price else 0, name, pid)
 
     ordered = sorted(values, key=key)
+    # Products fill rows 2.. in order; rows below them that held a product
+    # or a gap become blank, so no product is left behind twice.
+    blank = [""] * len(rows[0])
+    target = ordered + [blank] * (len(current_rows) - len(ordered))
     updates = []
-    for i, row in enumerate(ordered, 2):
-        if i - 2 >= len(original_rows) or row != original_rows[i - 2]:
+    for i, row in enumerate(target, 2):
+        if i - 2 >= len(current_rows) or row != current_rows[i - 2]:
             updates.append({"range": f"'{spec.sheet}'!A{i}:{column_letter(len(rows[0]) - 1)}{i}",
                             "values": [row]})
     if updates:
         client.batch_update_values(updates)
-        actual = client.get_values(f"'{spec.sheet}'!A1:{column_letter(width - 1)}{len(ordered) + 1}")
+        actual = client.get_values(f"'{spec.sheet}'!A1:{column_letter(width - 1)}{len(target) + 1}")
         check = [(row + [""] * len(rows[0]))[:len(rows[0])] for row in actual[1:]]
-        if check != ordered:
+        check += [blank] * (len(target) - len(check))
+        if check != target:
             raise RuntimeError("comparison sort readback mismatch")
     # Sorting moves dates into rows that may never have held one, so the
     # 発売日 column keeps its yyyy/mm/dd display along with the prices.
@@ -392,7 +459,10 @@ def sort_comparison(client, spec: ComparisonSpec = BOX_SPEC, *,
                                  max(tabs[spec.sheet]["gridProperties"]["rowCount"],
                                      len(ordered) + 1),
                                  date_columns=(cols["release_date"],))
-    return {"order": mode, "products": len(ordered), "moved_rows": len(updates)}
+    result = {"order": mode, "products": len(ordered), "moved_rows": len(updates)}
+    if sort is not None:
+        result["sort"] = sort
+    return result
 
 
 def _failure_prefixes(run: ShopRun, spec: ComparisonSpec = BOX_SPEC) -> dict[str, str]:
@@ -414,10 +484,53 @@ def _failure_prefixes(run: ShopRun, spec: ComparisonSpec = BOX_SPEC) -> dict[str
     return result
 
 
-def publish_prices(client, runs: list[ShopRun], spec: ComparisonSpec = BOX_SPEC) -> dict:
+# Issue text of a price kept from a store that is now OFF (status "stale":
+# yellow, never in 最高値・中央値).  Only a fresh successful fetch after the
+# store is ON again makes the cell "success" again.
+STOPPED_ISSUE = "取得OFF（停止中）の前回価格。参考値で、最高値・中央値には含めない"
+
+
+def _over_cap(record: PriceRecord) -> bool:
+    """A successful price at or above the safety cap is never compared."""
+    return record.status == FetchStatus.SUCCESS and record.price >= MAX_PRICE
+
+
+def count_breakdown(entries: list[dict]) -> dict[str, dict[str, int]]:
+    """Per store: how this sheet's listings were used (from 照合後データ).
+
+    取得 = 有効価格 + 状態不明 + 未照合 + 安全上限除外 + その他除外;
+    照合 = listings given a product (matched or a new product row)."""
+    out: dict[str, dict[str, int]] = {}
+    for e in entries:
+        c = out.setdefault(e["shop"], dict.fromkeys(COUNT_KINDS, 0))
+        c["取得"] += 1
+        c["照合"] += bool(e["product_id"])
+        if e["compared"]:
+            c["有効価格"] += 1
+        elif e["match"] == "対象外" and e["condition"] == "unknown":
+            c["状態不明"] += 1
+        elif e["match"] == "未照合":
+            c["未照合"] += 1
+        elif e["reason"] == "安全上限による除外":
+            c["安全上限除外"] += 1
+        else:
+            c["その他除外"] += 1
+    return out
+
+
+COUNT_KINDS = ("取得", "照合", "有効価格", "状態不明", "未照合", "安全上限除外", "その他除外")
+
+
+def publish_prices(client, runs: list[ShopRun], spec: ComparisonSpec = BOX_SPEC, *,
+                   disabled=(), log_rows: list | None = None) -> dict:
     """Publish valid store states while retaining unsuccessful previous prices.
 
     Raises before any write on identity, structure or provenance corruption.
+    The 表示順 is taken from the read-back after the write; an invalid one
+    never stops the write (fallback and a warning in ``sort``).
+    ``disabled``: shop IDs that are OFF; their kept prices are set aside as
+    stopped (yellow, not aggregated) in this same write.  ``log_rows``:
+    設定・ログ already read in this run (the remembered 表示順).
     """
     if not runs:
         raise ValueError("no store runs to publish")
@@ -453,8 +566,10 @@ def publish_prices(client, runs: list[ShopRun], spec: ComparisonSpec = BOX_SPEC)
         prepared.append((run, attempted, _failure_prefixes(run, spec)))
         report.records += len(run.records)
 
+    disabled = [shop.shop_id for shop in SHOPS if shop.shop_id in set(disabled)
+                and shop.shop_id not in {run.shop_id for run, _, _ in prepared}]
     tabs = _tabs(client, spec)
-    _, rows, master_rows = _read_publish_inputs(client, tabs, spec)
+    _, rows, master_rows = _read_publish_inputs(client, tabs, spec, resolve=False)
     indexes = header_index(rows[0], spec.columns)
     master_indexes = header_index(master_rows[0], MASTER_COLUMNS)
     master_by_id, master_names, master_keys = _master_lookup(master_rows, master_indexes)
@@ -526,12 +641,13 @@ def publish_prices(client, runs: list[ShopRun], spec: ComparisonSpec = BOX_SPEC)
                 continue
             grouped[pid][run.shop_id][prefix] = items[0]
             r = items[0]
-            ok = r.status == FetchStatus.SUCCESS
+            ok = r.status == FetchStatus.SUCCESS and not _over_cap(r)
             report.resolution.append(_entry(
                 r, label, product_id=pid, match=how[id(r)], compared=ok,
-                reason="" if ok else {"unavailable": "明示的な未掲載", "suspended": "買取停止",
-                                      "over_limit": "安全上限による除外",
-                                      "error": "価格を採用できない"}[r.status.value]))
+                reason="" if ok else "安全上限による除外" if _over_cap(r) else
+                {"unavailable": "明示的な未掲載", "suspended": "買取停止",
+                 "over_limit": "安全上限による除外",
+                 "error": "価格を採用できない"}[r.status.value]))
         new_unmatched = [r for r in res.unmatched
                          if len(slots[(product_id(r.game_type, r.product_type, r.product_name),
                                        GROUP_PREFIX[r.price_group])]) == 1]
@@ -647,7 +763,7 @@ def publish_prices(client, runs: list[ShopRun], spec: ComparisonSpec = BOX_SPEC)
                     else:
                         put("status", "unlisted")
                         put("issue", "")
-                elif record.status == FetchStatus.SUCCESS:
+                elif record.status == FetchStatus.SUCCESS and not _over_cap(record):
                     put("price", record.price)
                     put("fetched_at", record.fetched_at.isoformat())
                     put("attempted_at", record.fetched_at.isoformat())
@@ -658,21 +774,29 @@ def publish_prices(client, runs: list[ShopRun], spec: ComparisonSpec = BOX_SPEC)
                     put("issue", "")
                     successful_times.append(record.fetched_at)
                 elif record.status in (FetchStatus.UNAVAILABLE, FetchStatus.SUSPENDED,
-                                       FetchStatus.OVER_LIMIT):
+                                       FetchStatus.OVER_LIMIT) or _over_cap(record):
+                    status = FetchStatus.OVER_LIMIT if _over_cap(record) else record.status
                     put("price", "")
                     put("attempted_at", record.fetched_at.isoformat())
-                    put("status", record.status.value)
+                    put("status", status.value)
                     put("source_url", record.source_url)
                     put("raw_name", record.raw_name)
                     put("raw_condition", record.raw_condition)
                     put("issue", {FetchStatus.UNAVAILABLE: "明示的な未掲載",
                                   FetchStatus.SUSPENDED: "明示的な買取停止",
                                   FetchStatus.OVER_LIMIT: "安全上限による除外（掲載価格は原データに保存）",
-                                  }[record.status])
+                                  }[status])
                 else:
                     put("attempted_at", record.fetched_at.isoformat())
                     put("status", "error")
                     put("issue", f"価格取得エラー: {record.source_url}")
+        for shop in disabled:
+            for prefix in spec.prefixes:
+                status_index = indexes[shop_key(shop, prefix, "status")]
+                if current[status_index] == "success":
+                    current[status_index] = "stale"
+                    current[indexes[shop_key(shop, prefix, "issue")]] = STOPPED_ISSUE
+                    report.stopped += 1
         if successful_times:
             latest = max(successful_times)
             current[indexes["updated_at"]] = display_time(latest)
@@ -717,15 +841,17 @@ def publish_prices(client, runs: list[ShopRun], spec: ComparisonSpec = BOX_SPEC)
     # One read-back of the whole sheet, 商品マスタ and 表示順: it verifies the
     # write and is what the sort below starts from (read after the write, so
     # hand edits made before it are kept).
-    mode, actual, masters_after = _read_publish_inputs(
+    sort, actual, masters_after = _read_publish_inputs(
         client, tabs, spec, rows=max(assigned.values(), default=1),
-        master_rows=len(master_rows) + len(new_master_ids))
+        master_rows=len(master_rows) + len(new_master_ids), log_rows=log_rows)
     for pid, row_number in assigned.items():
         row = (actual[row_number - 1] + [""] * len(rows[0]))[:len(rows[0])] \
             if row_number - 1 < len(actual) else None
         if row != expected[pid]:
             raise RuntimeError(f"comparison readback failed for {pid}")
-    sort_result = sort_comparison(client, spec, loaded=(tabs, mode, actual, masters_after))
+    report.sort = sort
+    sort_result = sort_comparison(client, spec, loaded=(tabs, sort["order"], actual, masters_after))
+    report.counts = count_breakdown(report.resolution)
     report.products = len(grouped)
     report.new_products = len(new_ids)
     report.unupdated_products = sum(pid not in grouped for pid in existing)

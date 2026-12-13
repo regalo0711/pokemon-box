@@ -54,23 +54,21 @@ class QualityAuditTests(unittest.TestCase):
                  for row in client.rows[1:]}
         self.assertEqual(after, before)
 
-    def test_invalid_sort_setting_fails_before_price_write(self):
+    def test_invalid_sort_setting_falls_back_instead_of_stopping_the_sort(self):
+        # 2026-12-13: an invalid 表示順 (M1) no longer stops anything; with no
+        # remembered valid setting the default 発売日が新しい順 is used.
         client = FakeSheets()
         publish_homura(client, [record("A", "シュリンクあり", 8000)])
         client.settings[0][1] = "invalid"
-        client.updates.clear()
-        with self.assertRaisesRegex(ValueError, "invalid display order"):
-            sort_comparison(client)
-        self.assertEqual(client.updates, [])
+        self.assertEqual(sort_comparison(client)["order"], "発売日が新しい順")
 
-    def test_invalid_sort_setting_does_not_partially_publish_prices(self):
+    def test_invalid_sort_setting_still_publishes_prices(self):
         client = FakeSheets()
         publish_homura(client, [record("A", "シュリンクあり", 8000)])
         client.settings[0][1] = "invalid"
-        client.updates.clear()
-        with self.assertRaisesRegex(ValueError, "invalid display order"):
-            publish_homura(client, [record("A", "シュリンクあり", 9000)])
-        self.assertEqual(client.updates, [])
+        publish_homura(client, [record("A", "シュリンクあり", 9000)])
+        indexes = header_index(client.rows[0], COMPARISON_COLUMNS)
+        self.assertEqual(client.rows[1][indexes["homura_first_price"]], 9000)
 
     def test_orphan_comparison_id_blocks_publish_before_mutation(self):
         client = FakeSheets()

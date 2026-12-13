@@ -30,6 +30,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .sheets import get_many
+from collectors.common import MAX_PRICE
 
 JST = timezone(timedelta(hours=9))
 TITLE_PREFIX = "BOX買取価格履歴_"
@@ -196,7 +197,9 @@ def build(run: dict, stores: list[dict], resolution: list[dict] | None, *,
                 or CONDITION_LABELS.get(
                     item.get("condition") or "", ""),
                 "raw_price": "" if raw_price is None else raw_price,
-                "price": price if type(price) is int and price > 0 else "",
+                # 採用価格 never holds a price at or above the safety cap;
+                # the published value stays in 原価格.
+                "price": price if type(price) is int and 0 < price < MAX_PRICE else "",
                 "status": STATUS_LABELS.get(status, status), "match": match,
                 "comparable": 1 if comparable and price else 0,
                 "source_url": item.get("source_url") or ""})
@@ -360,12 +363,15 @@ def _ensure_sheet(client, metadata: dict, name: str, header: list[str],
 
 
 def _present(client, name: str, run_id: str, attempt: int,
-             values: list | None = None) -> set[str]:
-    """Keys (seq / store) of this run already in the sheet; ``values``: A2:C read."""
+             values: list | None = None) -> Counter:
+    """Third key (行番号 or 店舗ID) of the rows already written for one run
+    attempt, with how many times each is there.  Other runs and attempts
+    (the same price observed at another time) are never counted.
+    ``values``: A2:C already read."""
     if values is None:
         values = client.get_values(f"'{name}'!A2:C")
-    return {str(v[2]) for v in values
-            if len(v) >= 3 and str(v[0]) == run_id and str(v[1]) == str(attempt)}
+    return Counter(str(v[2]) for v in values
+                   if len(v) >= 3 and str(v[0]) == run_id and str(v[1]) == str(attempt))
 
 
 def append(client, observations: list[dict], runs: list[dict], *,
@@ -403,8 +409,10 @@ def append(client, observations: list[dict], runs: list[dict], *,
         chunk = missing[start:start + APPEND_CHUNK]
         client.append_values(f"'{obs_name}'!A1",
                              [[row.get(k, "") for k, _ in OBS_COLUMNS] for row in chunk])
-    if len(_present(client, obs_name, run_id, attempt)) != len(observations):
+    written = _present(client, obs_name, run_id, attempt)
+    if set(written) != {str(o["seq"]) for o in observations}:
         raise HistoryError(f"{obs_name}: 実行{run_id}-{attempt}の行数が一致しません（欠損または重複）")
+    doubled = sorted((k for k, n in written.items() if n > 1), key=int)
     # 実行記録 is not written between the read above and here.
     have = _present(client, run_name, run_id, attempt, read.get((run_name, "A2:C"), []))
     new_runs = [r for r in runs if r["store_id"] not in have]
@@ -416,6 +424,10 @@ def append(client, observations: list[dict], runs: list[dict], *,
     cells = (_cells(metadata) + added + len(missing) * len(OBS_HEADER)
              + len(new_runs) * len(RUN_HEADER))
     warnings = []
+    if doubled:
+        # Never deleted or rewritten here; reported so the operator knows.
+        warnings.append(f"{obs_name}: 実行{run_id}-{attempt}の行番号 {'、'.join(doubled[:10])}"
+                        f"{'…' if len(doubled) > 10 else ''} が2回以上記録されています（削除はしていません）")
     if cells >= CELL_LIMIT * WARN_RATIOS[0]:
         level = "要切替" if cells >= CELL_LIMIT * WARN_RATIOS[1] else "注意"
         warnings.append(f"{level}: {title} のセル使用量 {cells:,}"
