@@ -353,6 +353,86 @@ class StoreSideTest(unittest.TestCase):
         self.assertEqual(len(result["store"]["unmatched"]), 1)
 
 
+class ReleaseDatePolicyTest(unittest.TestCase):
+    """発売日 of existing products: filled when blank, followed when the
+    official date changes only while it still equals what this program wrote,
+    never over a hand-typed value; identified by 型番/URL only."""
+
+    def rec(self, date, **kw):
+        return official("ブースターパック 頂上決戦【OP-02】", "頂上決戦【OP-02】", "one_piece_box",
+                        "one_piece", series_code="OP-02", release_date=date,
+                        official_url="https://www.onepiece-cardgame.com/products/op02.html", **kw)
+
+    def run_plan(self, rows, date, **kw):
+        return plan(rows, official_records=[self.rec(date, **kw)], enabled=True, now=NOW)
+
+    def test_blank_date_is_filled_with_a_note_token(self):
+        result = self.run_plan(master(), "2022-11-04")
+        (u,) = result["date_updates"]
+        self.assertEqual((u["before"], u["after"], u["reason"]), ("", "2022/11/04", "空欄を補完"))
+        self.assertEqual(len(result["writes"]), 2)
+        after = apply_in_memory(master(), result)
+        r = dict(zip(MASTER_COLUMNS, after[4]))
+        self.assertIsInstance(r["release_date"], int)
+        self.assertIn("公式発売日 2022/11/04", r["notes"])
+        again = self.run_plan(after, "2022-11-04")
+        self.assertEqual((again["date_updates"], again["date_conflicts"], again["writes"]), ([], [], []))
+        # The official date moves: the value this program wrote follows it.
+        moved = self.run_plan(after, "2022-11-11")
+        (u,) = moved["date_updates"]
+        self.assertEqual(u["reason"], "公式の発売日が変更")
+        r = dict(zip(MASTER_COLUMNS, apply_in_memory(after, moved)[4]))
+        self.assertIn("公式発売日 2022/11/11", r["notes"])
+        self.assertNotIn("2022/11/04", r["notes"])
+
+    def test_hand_typed_date_is_never_overwritten(self):
+        rows = master()
+        rows[4][MASTER_HEADERS.index("発売日")] = "2022/11/05"
+        result = self.run_plan(rows, "2022-11-04")
+        self.assertEqual(result["date_updates"], [])
+        (c,) = result["date_conflicts"]
+        self.assertIn("手入力を優先", c["reason"])
+        rows[4][MASTER_HEADERS.index("発売日")] = "未定"
+        self.assertEqual(self.run_plan(rows, "2022-11-04")["date_updates"], [])
+
+    def test_unconfirmed_official_date_or_name_only_match_changes_nothing(self):
+        self.assertEqual(self.run_plan(master(), "2022-11-04", release_date_status="未定")
+                         ["date_updates"], [])
+        result = plan(master(), official_records=[official("拡張パック「ムニキスゼロ」", "ムニキスゼロ")],
+                      enabled=True, now=NOW)
+        self.assertEqual(result["official"]["existing"][0]["product_id"],
+                         product_id("pokemon", "box", "ムニキスゼロ"))
+        self.assertEqual(result["date_updates"], [])
+
+    def test_off_writes_no_dates(self):
+        result = plan(master(), official_records=[self.rec("2022-11-04")], now=NOW)
+        self.assertEqual(len(result["date_updates"]), 1)
+        self.assertEqual(result["writes"], [])
+
+
+class RecencyTest(unittest.TestCase):
+    def test_parser_past_flag_keeps_old_products_out(self):
+        for flag in ({"recency": "past"}, {"is_past": True}, {"period": "過去"}):
+            rec = official("拡張パック「ニューワールド」", "ニューワールド", release_date=None,
+                           release_date_status="不明", **flag)
+            result = plan(master(), official_records=[rec], enabled=True, now=NOW)
+            self.assertEqual(outcomes(result), {"not_listed": ["ニューワールド"]}, flag)
+        # A store listing still brings it in.
+        rec = official("拡張パック「ニューワールド」", "ニューワールド", recency="past")
+        result = plan(master(), official_records=[rec], enabled=True, now=NOW,
+                      listings=[listing("homura", "ニューワールド", "ニューワールド")])
+        self.assertEqual(outcomes(result), {"auto_register": ["ニューワールド"]})
+
+    def test_unknown_release_date_is_registered_blank(self):
+        rec = official("拡張パック「ニューワールド」", "ニューワールド", release_date=None,
+                       release_date_status="未定")
+        result = plan(master(), official_records=[rec], enabled=True, now=NOW)
+        r = dict(zip(MASTER_COLUMNS, result["master_appends"][0]["values"]))
+        self.assertEqual(r["release_date"], "")
+        self.assertIn("発売日は空欄", r["notes"])
+        self.assertNotIn("公式発売日", r["notes"])
+
+
 class HelpersTest(unittest.TestCase):
     def test_helpers(self):
         self.assertEqual(series_code("【BOX】OP18 神の支配", "one_piece"), "OP-18")

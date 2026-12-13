@@ -97,6 +97,56 @@ _NOTE_CODE = re.compile(r"型番\s*[:：]?\s*([A-Za-z0-9][A-Za-z0-9\-]*)")
 _NOTE_JAN = re.compile(r"JAN\s*[:：]?\s*(\d{8,13})")
 _DATE = re.compile(r"(\d{4})-(\d{2})-(\d{2})")
 _UNKNOWN_DATE_STATUS = ("unknown", "tbd", "未定", "未発表", "未確定")
+# 備考 token holding the official release date this program wrote into 発売日
+# (「公式発売日 2027/02/27」).  発売日 is changed later only while it still equals
+# that token, so a date typed by hand is never overwritten.
+OFFICIAL_DATE_NOTE = "公式発売日"
+_NOTE_DATE = re.compile(OFFICIAL_DATE_NOTE + r" (\d{4}/\d{2}/\d{2})")
+_SERIAL_EPOCH = date(1899, 12, 30)
+
+
+def parser_recency(rec: dict) -> str:
+    """"past" / "new" when the official parser says so, else "" (decided here
+    from the release date).  Accepted keys: recency / period / past_or_new
+    ("past"/"new", 「過去」/「新規」) or is_past / is_new (bool)."""
+    for key in ("recency", "period", "past_or_new"):
+        value = str(rec.get(key) or "").strip().lower()
+        if value in ("past", "old", "過去", "過去商品"):
+            return "past"
+        if value in ("new", "upcoming", "recent", "新規", "新商品"):
+            return "new"
+    if rec.get("is_past") is True or rec.get("is_new") is False:
+        return "past"
+    if rec.get("is_new") is True or rec.get("is_past") is False:
+        return "new"
+    return ""
+
+
+def master_date(value) -> date | None:
+    """A 商品マスタ 発売日 cell (Sheets serial or YYYY/MM/DD, YYYY-MM-DD) as a
+    date; None when blank or not a date (e.g. 「未定」 typed by hand)."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)) and value > 0:
+        return date.fromordinal(_SERIAL_EPOCH.toordinal() + int(value))
+    found = re.fullmatch(r"\s*(\d{4})[/-](\d{1,2})[/-](\d{1,2})\s*", str(value or ""))
+    if not found:
+        return None
+    try:
+        return date(*map(int, found.groups()))
+    except ValueError:
+        return None
+
+
+def _official_date(rec: dict) -> date | None:
+    """The official release date only when it is a confirmed full date."""
+    found = _DATE.fullmatch(rec.get("release_date") or "")
+    if not found or str(rec.get("release_date_status") or "").lower() in _UNKNOWN_DATE_STATUS:
+        return None
+    try:
+        return date(*map(int, found.groups()))
+    except ValueError:
+        return None
 
 
 def _clean(name: str) -> str:
@@ -166,6 +216,7 @@ class Product:
     status: str
     release_date: object
     urls: set = field(default_factory=set)
+    notes: str = ""
 
     @property
     def names(self) -> list[str]:
@@ -208,6 +259,7 @@ class MasterIndex:
                     str(row[c["normalized_name"]] or ""), str(row[c["official_name"]] or ""),
                     _split_aliases(row[c["aliases"]]), str(row[c["registration_status"]] or ""),
                     row[c["release_date"]])
+        p.notes = str(row[c["notes"]] or "")
         self.products[pid] = p
         for name in p.names:
             self.by_name[(game, kind, _norm(name))].add(pid)
@@ -406,7 +458,9 @@ def _new_row(rec: dict, game: str, kind: str) -> dict:
     jan = re.sub(r"\D", "", str(rec.get("jan_code") or ""))
     if jan:
         notes.append(f"JAN: {jan}")
-    if not found:
+    if found:
+        notes.append(f"{OFFICIAL_DATE_NOTE} {'/'.join(found.groups())}")
+    else:
         notes.append("発売日は空欄（公式に発売日の記載なし）")
     if rec.get("raw_category_label"):
         notes.append(f"公式分類 {rec['raw_category_label']}")
@@ -600,6 +654,68 @@ def alias_problem(name: str, pid: str, game: str, kind: str, index: MasterIndex,
     return ""
 
 
+# --- 発売日 of existing products ---------------------------------------------------
+_STRONG_METHODS = ("型番", "公式URL", "JAN")
+
+
+def release_date_changes(decisions: list[Decision], index: MasterIndex) -> tuple[list, list]:
+    """(updates, conflicts) for 発売日 of existing products.
+
+    Only a product identified by 型番, 公式URL or JAN (never by name alone)
+    with a confirmed official date is considered:
+    * 発売日 blank → filled, and 備考 gets 「公式発売日 YYYY/MM/DD」;
+    * 発売日 equal to the official date → nothing;
+    * 発売日 different, but still equal to the 備考 token (this program wrote
+      it and nobody changed it) → the official date changed: both updated;
+    * otherwise (typed by hand, 「未定」 etc.) → never changed; a conflict
+      for the review list."""
+    updates, conflicts, seen = [], [], set()
+    for d in decisions:
+        if d.outcome != "existing" or not d.pid or d.pid in seen:
+            continue
+        if not any(m in d.method for m in _STRONG_METHODS):
+            continue
+        official = _official_date(d.record)
+        if official is None:
+            continue
+        seen.add(d.pid)
+        product = index.products[d.pid]
+        cell = product.release_date
+        current = master_date(cell)
+        if current == official:
+            continue
+        token = _NOTE_DATE.search(product.notes)
+        written = master_date(token.group(1)) if token else None
+        text = official.strftime("%Y/%m/%d")
+        if cell in ("", None) or (current is not None and written == current):
+            if token:
+                notes = product.notes.replace(token.group(0), f"{OFFICIAL_DATE_NOTE} {text}")
+            else:
+                notes = "。".join(x for x in (product.notes.rstrip("。"),
+                                              f"{OFFICIAL_DATE_NOTE} {text}") if x)
+            row = product.row_number
+            date_col, notes_col = index.cols["release_date"], index.cols["notes"]
+            from .master_import import release_serial
+            updates.append({
+                "product_id": d.pid, "display_name": product.display, "row_number": row,
+                "before": "" if cell in ("", None) else (current.strftime("%Y/%m/%d")
+                                                         if current else str(cell)),
+                "after": text, "reason": "空欄を補完" if cell in ("", None) else "公式の発売日が変更",
+                "writes": [
+                    {"range": f"'{MASTER_SHEET}'!{column_letter(date_col)}{row}",
+                     "values": [[release_serial(text)]]},
+                    {"range": f"'{MASTER_SHEET}'!{column_letter(notes_col)}{row}",
+                     "values": [[notes]]}]})
+        else:
+            shown = current.strftime("%Y/%m/%d") if current else str(cell)
+            conflicts.append({"product_id": d.pid, "display_name": product.display,
+                              "master": shown, "official": text,
+                              "official_url": d.record.get("official_url") or "",
+                              "reason": f"公式の発売日 {text} が商品マスタ（{shown}）と異なる。"
+                                        "手入力を優先し変更していない"})
+    return updates, conflicts
+
+
 # --- the plan -------------------------------------------------------------------
 REVIEW_HEADERS = ["検知日時", "店舗名", "店舗掲載名", "商品候補", "商品区分", "未照合理由",
                   "公式URL", "確認状態", "登録結果"]
@@ -678,6 +794,8 @@ def plan(master_rows: list[list], *, official_records=(), listings=(), enabled: 
         released = d.row["release_date"]
         if released and date(*map(int, released.split("/"))).toordinal() < cutoff:
             d.outcome, d.reason = "not_listed", f"過去の商品（発売日 {released}）で店舗掲載なし"
+        elif parser_recency(d.record) == "past":
+            d.outcome, d.reason = "not_listed", "公式側の判定で過去の商品、店舗掲載なし"
     parsed = [listing_from_dict(x) for x in listings]
     for listing in parsed:
         if not listing.in_scope or match_listing(listing, index)[0]:
@@ -750,7 +868,10 @@ def plan(master_rows: list[list], *, official_records=(), listings=(), enabled: 
             entry["reason"] += f"／公式商品は要確認: {hits[0].reason}"
         store["unmatched"].append(entry)
 
-    # 3. rows to write
+    # 3. 発売日 of existing products (see ``release_date_changes``)
+    date_updates, date_conflicts = release_date_changes(decisions, index)
+
+    # 4. rows to write
     alias_col = cols["aliases"]
     appends, updates = [], []
     for d in auto:
@@ -793,7 +914,7 @@ def plan(master_rows: list[list], *, official_records=(), listings=(), enabled: 
     master_appends = [{"row_number": start + i, "range": f"'{MASTER_SHEET}'!A{start + i}:{last}{start + i}",
                        "values": v} for i, v in enumerate(appends)]
 
-    # 4. review surface rows
+    # 5. review surface rows
     state_auto = "自動登録予定" if enabled else "自動登録OFF（書き込まない）"
     for d in sorted(decisions, key=lambda d: (d.outcome, d.pid, d.record.get("official_name") or "")):
         if d.outcome not in ("auto_register", "needs_review"):
@@ -819,7 +940,8 @@ def plan(master_rows: list[list], *, official_records=(), listings=(), enabled: 
     writes = []
     if enabled:
         writes = [{"range": a["range"], "values": [a["values"]]} for a in master_appends] + \
-                 [{"range": u["range"], "values": [[u["after"]]]} for u in updates]
+                 [{"range": u["range"], "values": [[u["after"]]]} for u in updates] + \
+                 [w for u in date_updates for w in u["writes"]]
     groups = defaultdict(list)
     for d in decisions:
         groups[d.outcome].append(d.summary())
@@ -830,6 +952,7 @@ def plan(master_rows: list[list], *, official_records=(), listings=(), enabled: 
                          ("existing", "auto_register", "needs_review", "excluded", "not_listed",
                           "duplicate")},
             "store": store, "master_appends": master_appends, "alias_updates": updates,
+            "date_updates": date_updates, "date_conflicts": date_conflicts,
             "review_rows": review, "writes": writes}
 
 
@@ -841,6 +964,10 @@ def apply_in_memory(master_rows: list[list], result: dict) -> list[list]:
     for n, row in enumerate(rows[1:], start=2):
         if n in by_row:
             row[cols["aliases"]] = by_row[n]["after"]
+    for u in result.get("date_updates", []):
+        row = rows[u["row_number"] - 1]
+        row[cols["release_date"]] = u["writes"][0]["values"][0][0]
+        row[cols["notes"]] = u["writes"][1]["values"][0][0]
     last = MasterIndex(rows).last_row
     rows = rows[:last]
     rows += [list(a["values"]) for a in result["master_appends"]]
