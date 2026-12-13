@@ -281,7 +281,9 @@ def review_entries(result: dict, *, registered: set, enabled: bool, failed: str,
         if pid in registered:
             outcome, status = f"登録済み（{pid}）", "success"
         elif failed:
-            outcome, status = f"登録失敗（{failed[:80]}）", "error"
+            # Fixed text: the same failure is not logged again every run
+            # (the cause is in the 公式確認 row and the Actions log).
+            outcome, status = "登録失敗（原因は同じ実行の「公式確認」の行）", "error"
         elif not enabled:
             outcome, status = "自動登録OFFのため未登録", "info"
         else:

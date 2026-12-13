@@ -317,7 +317,14 @@ class FailureIsolationTest(unittest.TestCase):
         self.assertTrue(result["publish"]["records"] > 0)
         (new,) = log_rows(client, oc.NEW_KIND)
         self.assertIn("登録失敗", new[5])
+        self.assertNotIn("simulated", new[5])
+        self.assertIn("simulated", log_rows(client, oc.CHECK_KIND)[0][5])
         self.assertEqual(log_rows(client, oc.CHECK_KIND)[0][3], "error")
+        # Retried and failing again: the review row is not repeated.
+        publish(client, at=AT + timedelta(hours=3),
+                fetch=fetchers(one_piece_result((op_record("OP-19", "応答"), "auto", ""))))
+        self.assertEqual(len(log_rows(client, oc.NEW_KIND)), 1)
+        self.assertEqual(len(log_rows(client, oc.CHECK_KIND)), 2)
 
     def test_a_row_inserted_while_writing_is_never_overwritten(self):
         client = setup()
@@ -380,6 +387,19 @@ class FailureIsolationTest(unittest.TestCase):
         # Existing IDs untouched.
         self.assertEqual(rows.index([r for r in rows if r[:1] == ["手入力の商品"]][0]),
                          len(rows) - 2)
+
+
+class LogTrimTest(unittest.TestCase):
+    def test_day_marker_and_new_product_rows_outlive_old_warnings(self):
+        from pokemon_box.sheet_logging import _retained_log
+        logs = [["2026-12-10 09:07", "全店舗", "件数急減", "warning", 0, f"w{n}"] for n in range(900)]
+        logs += [["2026-12-13 09:07", "公式サイト", "新商品", "success", 1, "OP-19"],
+                 ["2026-12-13 09:07", "公式サイト", "公式確認", "success", 0, "ok"]]
+        logs += [["2026-12-13 09:07", "全店舗", "全件取得", "success", 1, f"r{n}"] for n in range(80)]
+        kept = _retained_log(logs, 880)
+        self.assertIn(["2026-12-13 09:07", "公式サイト", "公式確認", "success", 0, "ok"], kept)
+        self.assertIn(["2026-12-13 09:07", "公式サイト", "新商品", "success", 1, "OP-19"], kept)
+        self.assertEqual(len(kept), 880)
 
 
 class BackupRestoreTest(unittest.TestCase):
