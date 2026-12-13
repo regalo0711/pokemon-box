@@ -58,7 +58,9 @@ REVIEW_KIND = "要確認"
 OFFICIAL_SHOP = "公式サイト"
 SETTINGS_KIND = "設定異常"
 CHECK_HOUR_JST = 9
-MODES = ("off", "auto", "force")
+# preview (dry-run only): the check now, whatever 新商品検知 and the day
+# marker say, never writing 商品マスタ; the plan is returned for the summary.
+MODES = ("off", "auto", "force", "preview")
 # Official records released before this many days ago are only counted (the
 # official back catalogue is never logged item by item or registered).
 RECENT_DAYS = master_registry.RECENT_DAYS
@@ -452,8 +454,20 @@ def run_check(client, *, mode: str, row1: list | None, log_rows: list | None,
     out = CheckResult()
     try:
         sw = switches(row1)
-        if mode in ("auto", "force"):
+        if mode in ("auto", "force", "preview"):
             out.entries += [(SETTINGS_KIND, "warning", 0, w, "全店舗") for w in sw.warnings]
+        if mode == "preview":
+            # Read-only look at what the check would do: register is forced
+            # OFF, so nothing is written to 商品マスタ whatever the switch says.
+            out.ran, out.reason = True, "プレビュー（商品マスタには書き込まない）"
+            _run(client, out, Switches(True, False, sw.warnings, sw.approved),
+                 log_rows=log_rows, collected=collected, now=now,
+                 fetchers=fetchers if fetchers is not None else default_fetchers(now, raw_dir),
+                 raw_dir=raw_dir)
+            out.summary["switches"] = {DETECT_HEADER: ON if sw.detect else OFF,
+                                       REGISTER_HEADER: ON if sw.register else OFF,
+                                       APPROVAL_HEADER: "・".join(sw.approved)}
+            return out
         if mode not in ("auto", "force"):
             out.reason = "この実行では公式確認を行わない"
             return out
@@ -549,7 +563,8 @@ def _run(client, out: CheckResult, sw: Switches, *, log_rows, collected, now, fe
                        "review_logged": len(shown), "review_already_logged": skipped,
                        "review_not_logged": len(fresh) - len(shown),
                        "store_listings": result["store"]["listings"],
-                       "store_unmatched": len(result["store"]["unmatched"])}
+                       "store_unmatched": len(result["store"]["unmatched"]),
+                       "plan": plan_rows(result, now)}
     out.state = "error" if problems else "success"
     out.entries.append((CHECK_KIND, out.state, len(registered),
                         _summary_text(sources, out.summary, sw, problems), OFFICIAL_SHOP))
@@ -563,6 +578,61 @@ def _run(client, out: CheckResult, sw: Switches, *, log_rows, collected, now, fe
                 default=str), encoding="utf-8")
         except Exception as exc:  # pragma: no cover - the artifact is optional
             print(f"::warning title=公式確認の保存::{type(exc).__name__}: {exc}")
+
+
+PLAN_HEADERS = ("判定", "商品名", "商品区分", "型番", "発売日", "公式URL", "理由")
+
+
+def plan_rows(result: dict, now: datetime, recent_days: int = RECENT_DAYS) -> list[dict]:
+    """The registration plan as rows (Japanese headings): every product that
+    would be registered, and the recent / undated official products that
+    need a review (the back catalogue is only counted)."""
+    rows = []
+    for outcome, label in (("auto_register", "自動登録する"), ("needs_review", "要確認")):
+        for s in result["official"][outcome]:
+            if outcome == "needs_review" and not _recent(s, now, recent_days):
+                continue
+            rows.append({"判定": label, "商品名": s["short_name"] or s["official_name"],
+                         "商品区分": _label_of(s), "型番": s.get("series_code") or "",
+                         "発売日": s.get("release_date") or "未定",
+                         "公式URL": s.get("official_url") or "",
+                         "理由": s.get("reason") or s.get("method") or ""})
+    return rows
+
+
+def preview_markdown(check: dict) -> str:
+    """The plan of a preview run as Markdown for the GitHub Actions summary."""
+    summary = check.get("summary") or {}
+    lines = ["## 公式サイトの新商品確認（プレビュー・商品マスタには書き込まない）", ""]
+    if not check.get("ran"):
+        return "\n".join(lines + [f"実行せず: {check.get('reason') or ''}", ""])
+    switches = summary.get("switches") or {}
+    if switches:
+        lines += ["現在の設定: " + "・".join(f"{k} {v or '（空欄）'}" for k, v in switches.items()), ""]
+    for key, value in (summary.get("sources") or {}).items():
+        state = "取得完了" if value.get("complete") else f"取得失敗（{value.get('error') or '不明'}）"
+        lines.append(f"- {SOURCE_LABELS.get(key, key)}: {value.get('records', 0)}件・{state}")
+    counts = summary.get("official") or {}
+    if counts:
+        lines.append(f"- 判定: 既存 {counts.get('existing', 0)}・自動登録する "
+                     f"{counts.get('auto_register', 0)}・要確認 {counts.get('needs_review', 0)}"
+                     f"・対象外 {counts.get('excluded', 0)}・旧商品（店舗掲載なし） "
+                     f"{counts.get('not_listed', 0)}")
+        lines.append(f"- 別名追加の予定 {len(summary.get('alias_updates') or [])}件・発売日更新の予定 "
+                     f"{len(summary.get('date_updates') or [])}件")
+    if check.get("state") == "error":
+        lines.append("- 一部失敗: 「公式確認」の詳細を参照（この実行では何も書き込んでいない）")
+    rows = summary.get("plan") or []
+    lines.append("")
+    if not rows:
+        lines.append("自動登録・要確認の対象はありません。")
+    else:
+        lines.append("| " + " | ".join(PLAN_HEADERS) + " |")
+        lines.append("|" + "---|" * len(PLAN_HEADERS))
+        for row in rows:
+            cells = [str(row.get(h, "")).replace("|", "／").replace("\n", " ") for h in PLAN_HEADERS]
+            lines.append("| " + " | ".join(cells) + " |")
+    return "\n".join(lines + [""])
 
 
 def result_index(master: list) -> int:

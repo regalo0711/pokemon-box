@@ -117,7 +117,8 @@ def _category_report(memory, result) -> dict:
 
 
 def rehearse(live, *, enable=("masai", "lounge"), factory=None, raw_dir=None,
-             run_info=None, categories=(), category_factory=None) -> dict:
+             run_info=None, categories=(), category_factory=None,
+             official_check: str = "off", official_fetchers=None) -> dict:
     document = create_backup(live)              # the only access to the official sheet
     memory = MemorySheets.from_backup(document["backup"])
     report = {"source_title": document["backup"]["title"],
@@ -162,7 +163,15 @@ def rehearse(live, *, enable=("masai", "lounge"), factory=None, raw_dir=None,
         from .category_sheets import add_category_sheets
         report["category_sheets"] = add_category_sheets(memory)
         kwargs.update(categories=tuple(categories), category_factory=category_factory)
+    if official_check != "off":
+        # Only "preview" here: the official check on the in-memory copy, which
+        # never writes 商品マスタ (and the live sheet is never written at all).
+        if official_check != "preview":
+            raise ValueError("dry-run runs the official check only as preview")
+        kwargs.update(official_check="preview", official_fetchers=official_fetchers)
     result = run_all(memory, raw_dir=raw_dir, run_info=run_info, **kwargs)
+    if official_check != "off":
+        report["official_check"] = result.get("official")
     if categories:
         report["categories"] = _category_report(memory, result)
     publish = result["publish"] or {}

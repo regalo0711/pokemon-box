@@ -32,6 +32,7 @@ from typing import Callable, Iterable
 from urllib.parse import parse_qs, urlencode, urljoin, urlparse
 from urllib.request import Request, urlopen
 
+from .master_registry import recent_auto_problem, series_prefix
 from .normalize import loose_match_key, normalize_name
 
 BASE_URL = "https://www.pokemon-card.com"
@@ -771,7 +772,10 @@ def master_rows_from_grid(grid: list[list]) -> list[dict]:
 #   upcoming  release_date >= run date, or 発売日 未定 (no year before the
 #             run year in its text)                -> 1. auto_register
 #   recent    run date - RECENT_DAYS <= release_date < run date
-#                                                  -> 2. review
+#             -> 1. auto_register when master_registry.recent_auto_problem
+#                finds nothing (confirmed date, <= RECENT_AUTO_DAYS ago,
+#                certain match, series code whose prefix a known record
+#                has, no similar official record); otherwise 2. review
 #   past      release_date < run date - RECENT_DAYS
 #             with a store listing of exactly that name -> 3. store_listed
 #             without                              -> 4. official_only
@@ -783,7 +787,8 @@ def master_rows_from_grid(grid: list[list]) -> list[dict]:
 # ambiguity) and a short name; otherwise it becomes review.  An ambiguous
 # match of a past product with no store listing stays official_only, so the
 # back catalogue never floods the review list.  A product announced and
-# released before any run saw it lands in recent (review), never in auto.
+# released before any run saw it lands in recent: auto only under the
+# recent rule above, else review.  A passed 予定 date is never confirmed.
 # store_listed is only a candidate: master_registry.plan does the certain
 # store match and the write.
 
@@ -878,6 +883,35 @@ def _record_keys(record: dict) -> set:
     return keys
 
 
+def _recent_problem(record: dict, today: date, group: str, certain: bool,
+                    known_prefixes: set, detection: dict, fetch_complete: bool) -> str:
+    """master_registry.recent_auto_problem for a recent Pokémon record (the
+    planner checks the same rule again against 商品マスタ)."""
+    try:
+        released = date.fromisoformat(record.get("release_date") or "")
+    except ValueError:
+        released = None
+    mine_key = record.get("official_key") or official_key(record)
+    keys = {k for k in (loose_match_key(n) for n in (record.get("official_name"),
+                                                      record.get("short_name")) if n) if len(k) >= 3}
+    code = (record.get("series_code") or "").upper()
+    similar = []
+    for other_group in ("known", "new", "ambiguous"):
+        for other in detection.get(other_group, ()):
+            if (other.get("official_key") or official_key(other)) == mine_key:
+                continue
+            theirs = {k for k in (loose_match_key(n) for n in (other.get("official_name"),
+                                                                other.get("short_name")) if n)
+                      if len(k) >= 3}
+            if (code and (other.get("series_code") or "").upper() == code) or any(
+                    a == b or a in b or b in a for a in keys for b in theirs):
+                similar.append(other.get("short_name") or other.get("official_name") or "?")
+    return recent_auto_problem(
+        released=released, status=record.get("release_date_status"), today=today, code=code,
+        known_prefixes=known_prefixes, certain=certain and bool(record.get("short_name")),
+        fetch_complete=fetch_complete, similar=similar)
+
+
 def registration_policy(detection: dict, *, today: date, listing_names: Iterable[str] = (),
                         recent_days: int = RECENT_DAYS, fetch_complete: bool = True,
                         max_auto: int = MAX_AUTO_PER_RUN) -> dict:
@@ -895,6 +929,8 @@ def registration_policy(detection: dict, *, today: date, listing_names: Iterable
             for key in _record_keys(record):
                 owners.setdefault(key, set()).add(record.get("official_key") or official_key(record))
     out = {action: [] for action in ACTIONS}
+    known_prefixes = {series_prefix(r.get("series_code") or "")
+                      for r in detection.get("known", ())} - {""}
 
     def put(record: dict, phase: str | None, action: str, reason: str) -> None:
         out[action].append({**record, "release_phase": phase, "policy": action,
@@ -916,7 +952,15 @@ def registration_policy(detection: dict, *, today: date, listing_names: Iterable
                     put(record, phase, ACTION_REVIEW, "発売前の新商品だが要確認: " + (
                         record.get("ambiguity") or "略称がない"))
             elif phase == PHASE_RECENT:
-                put(record, phase, ACTION_REVIEW, f"発売から{recent_days}日以内の商品（範囲を確認）")
+                # First seen after its release (a failed fetch, a late run):
+                # registered only under master_registry's one recent rule.
+                problem = _recent_problem(record, today, group, certain, known_prefixes,
+                                          detection, fetch_complete)
+                if problem:
+                    put(record, phase, ACTION_REVIEW, problem)
+                else:
+                    put(record, phase, ACTION_AUTO, f"発売後に検知した新商品（発売日 "
+                        f"{record['release_date']}）。確定日・型番・既存系列・類似なし")
             elif phase == PHASE_UNKNOWN:
                 put(record, phase, ACTION_REVIEW, "発売日が不明（新旧を判断できない）")
             else:

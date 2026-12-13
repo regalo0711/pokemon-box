@@ -366,11 +366,50 @@ class PastVsNewPolicyTests(unittest.TestCase):
                          detect_new_products(self.records, MASTER, run_date=date(2026, 12, 13)))
 
     def test_recent_is_review_and_past_is_store_only(self):
-        recent = actions(detect_new_products(self.records, MASTER, run_date=date(2031, 3, 1)))
-        self.assertEqual((recent["OP-41"], recent["EB-22"]), ("review", "review"))
+        # OP-41 released 14 days before (≤ RECENT_AUTO_DAYS, OP in the master):
+        # auto under the recent rule; EB-22 42 days before: review.
+        detection = detect_new_products(self.records, MASTER, run_date=date(2031, 3, 1))
+        recent = actions(detection)
+        self.assertEqual((recent["OP-41"], recent["EB-22"]), ("auto", "review"))
+        reasons = {e["record"]["series_code"]: e["registration"]["reason"]
+                   for e in detection["new"]}
+        self.assertIn("42日前", reasons["EB-22"])
         old = actions(detect_new_products(self.records, MASTER, run_date=date(2032, 1, 1)))
         self.assertEqual((old["OP-41"], old["EB-22"], old["PEB-07"]),
                          ("store_only", "store_only", "store_only"))
+
+    def test_first_seen_ten_days_after_release_is_auto(self):
+        # The official fetch failed from release (2031-02-15) for 10 days.
+        detection = detect_new_products(self.records, MASTER, run_date=date(2031, 2, 25))
+        acts = actions(detection)
+        self.assertEqual(acts["OP-41"], "auto")
+        self.assertEqual(acts["EB-22"], "review")      # 38 days: > RECENT_AUTO_DAYS
+        self.assertEqual(acts["PEB-07"], "review")     # upcoming, new series
+        reason = next(e["registration"]["reason"] for e in detection["new"]
+                      if e["record"]["series_code"] == "OP-41")
+        self.assertIn("発売後に検知", reason)
+
+    def test_recent_first_of_series_planned_near_duplicate_incomplete_are_review(self):
+        # PEB-07 released 10 days before, but no PEB product in 商品マスタ yet.
+        detection = detect_new_products(self.records, MASTER, run_date=date(2031, 4, 22))
+        self.assertEqual(actions(detection)["PEB-07"], "review")
+        self.assertIn("新しい型番系列（PEB）", detection["new"][0]["registration"]["reason"])
+        # 発売日 only planned (未定) although the run is after it: never auto.
+        planned = [dict(r, release_date=None, release_date_status="未定")
+                   if r["series_code"] == "OP-41" else r for r in self.records]
+        self.assertEqual(actions(detect_new_products(planned, MASTER, run_date=date(2031, 2, 25)))
+                         ["OP-41"], "review")
+        # A second official record with a near-identical name: both review.
+        op41 = next(r for r in self.records if r["series_code"] == "OP-41")
+        twin = dict(op41, series_code="OP-42", official_name=op41["official_name"].replace(
+            "霧の灯台", "霧の灯台 特装版"), short_name="霧の灯台 特装版【OP-42】",
+            official_url=op41["official_url"] + "?v=2")
+        acts = actions(detect_new_products(self.records + [twin], MASTER, run_date=date(2031, 2, 25)))
+        self.assertEqual((acts["OP-41"], acts["OP-42"]), ("review", "review"))
+        # Incomplete fetch.
+        acts = actions(detect_new_products(self.records, MASTER, run_date=date(2031, 2, 25),
+                                           fetch_ok=False))
+        self.assertEqual(acts["OP-41"], "review")
 
     def test_first_full_fetch_is_never_all_new(self):
         # Empty 商品マスタ: every prefix is new to it -> nothing is auto.
