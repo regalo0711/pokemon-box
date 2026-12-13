@@ -23,6 +23,7 @@ from .sheet_schema import (BOX_SPEC, COMPARISON_COLUMNS, COMPARISON_SHEET, LOG_S
                            SORT_SETTING_HEADER, column_letter, display_time,
                            header_index, product_label, published_display_name,
                            ComparisonSpec, shop_key)
+from .sheets import get_many
 from .shops import GROUP_PREFIXES, SHOP_BY_ID, SHOPS
 
 GROUP_PREFIX = {PriceGroup.FIRST: "first", PriceGroup.SECOND: "second"}
@@ -271,9 +272,15 @@ def _entry(record: PriceRecord, label: str, *, product_id: str = "", match: str,
             "compared": compared, "reason": reason}
 
 
+SORT_SETTING_RANGE = f"'{LOG_SHEET}'!A1:Z1"
+
+
 def sort_setting(client) -> str:
     """Read the operator's display order from the 表示順 cell pair in row 1."""
-    row = client.get_values(f"'{LOG_SHEET}'!A1:Z1")
+    return _sort_mode(client.get_values(SORT_SETTING_RANGE))
+
+
+def _sort_mode(row: list[list[object]]) -> str:
     row = row[0] if row else []
     if row.count(SORT_SETTING_HEADER) != 1:
         raise ValueError("display order setting is missing")
@@ -293,23 +300,40 @@ def _tabs(client, spec: ComparisonSpec = BOX_SPEC) -> dict:
     return tabs
 
 
-def _read(client, tabs: dict, sheet: str) -> list[list[object]]:
+def _whole(tabs: dict, sheet: str, rows: int = 0) -> str:
     grid = tabs[sheet]["gridProperties"]
-    rows = client.get_values(f"'{sheet}'!A1:{column_letter(grid['columnCount'] - 1)}"
-                             f"{grid['rowCount']}")
-    if not rows:
-        raise ValueError(f"{sheet} is empty")
-    return rows
+    return (f"'{sheet}'!A1:{column_letter(grid['columnCount'] - 1)}"
+            f"{max(grid['rowCount'], rows)}")
 
 
-def sort_comparison(client, spec: ComparisonSpec = BOX_SPEC) -> dict[str, int | str]:
-    """Move complete product rows together, using master dates and stable ties."""
-    mode = sort_setting(client)
-    tabs = _tabs(client, spec)
+def _read_publish_inputs(client, tabs: dict, spec: ComparisonSpec, *, rows: int = 0,
+                         master_rows: int = 0) -> tuple[str, list, list]:
+    """表示順, the comparison sheet and 商品マスタ in one request (values:batchGet).
+
+    ``rows``/``master_rows``: read at least this many rows (rows written in
+    this run beyond the grid size known before the write)."""
+    setting, sheet, masters = get_many(client, [
+        SORT_SETTING_RANGE, _whole(tabs, spec.sheet, rows), _whole(tabs, MASTER_SHEET, master_rows)])
+    mode = _sort_mode(setting)
+    for name, values in ((spec.sheet, sheet), (MASTER_SHEET, masters)):
+        if not values:
+            raise ValueError(f"{name} is empty")
+    return mode, sheet, masters
+
+
+def sort_comparison(client, spec: ComparisonSpec = BOX_SPEC, *,
+                    loaded: tuple | None = None) -> dict[str, int | str]:
+    """Move complete product rows together, using master dates and stable ties.
+
+    ``loaded``: (tabs, mode, rows, masters) read right after this run's price
+    write (its read-back), so they are not read again."""
+    if loaded is None:
+        tabs = _tabs(client, spec)
+        mode, rows, masters = _read_publish_inputs(client, tabs, spec)
+    else:
+        tabs, mode, rows, masters = loaded
     width = tabs[spec.sheet]["gridProperties"]["columnCount"]
-    rows = _read(client, tabs, spec.sheet)
     cols = header_index(rows[0], spec.columns)
-    masters = _read(client, tabs, MASTER_SHEET)
     master_cols = header_index(masters[0], MASTER_COLUMNS)
     master_by_id, _, _ = _master_lookup(masters, master_cols)
     values = []
@@ -365,7 +389,8 @@ def sort_comparison(client, spec: ComparisonSpec = BOX_SPEC) -> dict[str, int | 
     # 発売日 column keeps its yyyy/mm/dd display along with the prices.
     client.format_number_columns(tabs[spec.sheet]["sheetId"],
                                  [cols[k] for k in spec.price_fields],
-                                 tabs[spec.sheet]["gridProperties"]["rowCount"],
+                                 max(tabs[spec.sheet]["gridProperties"]["rowCount"],
+                                     len(ordered) + 1),
                                  date_columns=(cols["release_date"],))
     return {"order": mode, "products": len(ordered), "moved_rows": len(updates)}
 
@@ -428,12 +453,9 @@ def publish_prices(client, runs: list[ShopRun], spec: ComparisonSpec = BOX_SPEC)
         prepared.append((run, attempted, _failure_prefixes(run, spec)))
         report.records += len(run.records)
 
-    sort_setting(client)
     tabs = _tabs(client, spec)
-    count = tabs[spec.sheet]["gridProperties"]["columnCount"]
-    rows = _read(client, tabs, spec.sheet)
+    _, rows, master_rows = _read_publish_inputs(client, tabs, spec)
     indexes = header_index(rows[0], spec.columns)
-    master_rows = _read(client, tabs, MASTER_SHEET)
     master_indexes = header_index(master_rows[0], MASTER_COLUMNS)
     master_by_id, master_names, master_keys = _master_lookup(master_rows, master_indexes)
     for pid, master in master_by_id.items():
@@ -692,15 +714,23 @@ def publish_prices(client, runs: list[ShopRun], spec: ComparisonSpec = BOX_SPEC)
                         "values": [master_row]})
     if updates:
         client.batch_update_values(updates)
-    actual = client.get_values(
-        f"'{spec.sheet}'!A1:{column_letter(count - 1)}{max(assigned.values(), default=1)}")
+    # One read-back of the whole sheet, 商品マスタ and 表示順: it verifies the
+    # write and is what the sort below starts from (read after the write, so
+    # hand edits made before it are kept).
+    mode, actual, masters_after = _read_publish_inputs(
+        client, tabs, spec, rows=max(assigned.values(), default=1),
+        master_rows=len(master_rows) + len(new_master_ids))
     for pid, row_number in assigned.items():
-        row = (actual[row_number - 1] + [""] * len(rows[0]))[:len(rows[0])]
+        row = (actual[row_number - 1] + [""] * len(rows[0]))[:len(rows[0])] \
+            if row_number - 1 < len(actual) else None
         if row != expected[pid]:
             raise RuntimeError(f"comparison readback failed for {pid}")
-    sort_result = sort_comparison(client, spec)
+    sort_result = sort_comparison(client, spec, loaded=(tabs, mode, actual, masters_after))
     report.products = len(grouped)
     report.new_products = len(new_ids)
     report.unupdated_products = sum(pid not in grouped for pid in existing)
     report.moved_rows = sort_result["moved_rows"]
-    return report.as_dict()
+    # The store order of the sheet as read back: 店舗表示順 needs no new read
+    # for a sheet that is already in the configured order.
+    order = spec.store_order_of([str(h) for h in actual[0]])
+    return {**report.as_dict(), "store_order": list(order) if order else None}

@@ -20,7 +20,7 @@ from .export import ShopRun, publish_prices
 from .models import FetchStatus
 from .sheet_logging import (COUNT_HEADINGS, LABEL_COUNT_KIND, append_run_log,
                             check_count_drop, previous_label_counts, read_layout,
-                            store_settings, update_store_status)
+                            store_settings, write_run_records)
 from .shops import SHOPS, Shop
 from .sheet_schema import LOG_SHEET, SPEC_BY_KEY, ComparisonSpec
 
@@ -86,7 +86,7 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
                      if label not in COUNT_HEADINGS.values() and label not in result.failures}
             if extra:
                 scope = lambda label: (shop.label, "pokemon", "box", label)  # noqa: E731
-                previous = previous_label_counts(client, shop.label)
+                previous = previous_label_counts(client, shop.label, layout["rows"])
                 warnings += check_count_drop(
                     {scope(k): v for k, v in previous.items() if k in extra},
                     {scope(k): v for k, v in extra.items()}, settings["threshold"])
@@ -121,7 +121,8 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
                                 result.fetched_at))
 
     specs, category_runs = _collect_categories(
-        client, categories, category_factory, enabled, collected, outcomes, context, now)
+        client, categories, category_factory, enabled, collected, outcomes, context, now,
+        log_rows=layout["rows"])
 
     from .raw_export import save_collected, save_matched
     saved = None
@@ -170,10 +171,17 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
     if raw_dir is not None and collected:
         _save_history(raw_dir, run_info, outcomes, collected, enabled,
                       resolution if summary is not None or category_summaries else None)
+    # Store statuses and log rows are kept here and written together at the
+    # end (one read and one write of 設定・ログ instead of one pair per row).
+    statuses: list[tuple] = []
+    entries: list[tuple] = []
+
+    def log(kind, status, count, detail, *, shop):
+        entries.append((kind, status, count, detail, shop))
     for label, outcome in outcomes.items():
         if label not in context:
             if outcome.state == "error":  # e.g. an invalid settings row
-                append_run_log(client, "設定異常", "error", 0, outcome.detail, shop=label)
+                log("設定異常", "error", 0, outcome.detail, shop=label)
             continue
         settings, fetched_at = context[label]
         complete = {k: v for k, v in outcome.counts.items() if k not in outcome.failures}
@@ -181,49 +189,55 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
                                  [f"{k}: {v}" for k, v in outcome.category_failures.items()])
         error_text = "; ".join([outcome.detail] if outcome.state == "error" else
                                [f"{k}: {v}" for k, v in outcome.failures.items()])
-        update_store_status(client, settings, complete, fetched_at, outcome.state,
-                            warning=warning_text, error=error_text)
+        statuses.append((settings, complete, fetched_at, outcome.state,
+                         {"warning": warning_text, "error": error_text}))
         if outcome.state == "error":
-            append_run_log(client, "取得失敗", "error", 0, outcome.detail, shop=label)
+            log("取得失敗", "error", 0, outcome.detail, shop=label)
             continue
         total = sum(outcome.counts.values())
         if outcome.detail:  # raw-only store
-            append_run_log(client, "原データのみ", outcome.state, 0, outcome.detail, shop=label)
+            log("原データのみ", outcome.state, 0, outcome.detail, shop=label)
         else:
-            append_run_log(client, "全件取得", outcome.state, total,
-                           f"件数 {outcome.counts}", shop=label)
+            log("全件取得", outcome.state, total,
+                f"件数 {outcome.counts}", shop=label)
         for category, count in outcome.counts.items():
             if category not in COUNT_HEADINGS.values() and category not in outcome.failures:
-                append_run_log(client, LABEL_COUNT_KIND, "info", count, category, shop=label)
+                log(LABEL_COUNT_KIND, "info", count, category, shop=label)
         for category, count in outcome.category_counts.items():
-            append_run_log(client, LABEL_COUNT_KIND, "info", count, category, shop=label)
+            log(LABEL_COUNT_KIND, "info", count, category, shop=label)
         for w in outcome.warnings:
-            append_run_log(client, "件数急減", "warning", w.current, w.detail, shop=label)
+            log("件数急減", "warning", w.current, w.detail, shop=label)
         for scope, reason in outcome.category_failures.items():
-            append_run_log(client, "取得異常", "error", 0, f"{label}/{scope}: {reason}", shop=label)
+            log("取得異常", "error", 0, f"{label}/{scope}: {reason}", shop=label)
         for category, reason in outcome.failures.items():
-            append_run_log(client, "取得異常", "error", outcome.counts.get(category, 0),
-                           f"{label}/pokemon/box/{category}: {reason}", shop=label)
+            log("取得異常", "error", outcome.counts.get(category, 0),
+                f"{label}/pokemon/box/{category}: {reason}", shop=label)
         notes = {(r.raw_name, r.raw_condition): r.note
                  for r in (collected.get(_shop_id(label), {}).get("result") or _EMPTY).raw}
         if outcome.over_limit:
-            append_run_log(client, "安全上限除外", "info", len(outcome.over_limit),
-                           "掲載価格1,000万円以上（取得失敗ではない。原データに保存）: "
-                           + "、".join(r.raw_name for r in outcome.over_limit[:10])
-                           + ("…" if len(outcome.over_limit) > 10 else ""), shop=label)
+            log("安全上限除外", "info", len(outcome.over_limit),
+                "掲載価格1,000万円以上（取得失敗ではない。原データに保存）: "
+                + "、".join(r.raw_name for r in outcome.over_limit[:10])
+                + ("…" if len(outcome.over_limit) > 10 else ""), shop=label)
         for record in outcome.item_errors[:20]:
             note = notes.get((record.raw_name, record.raw_condition)) or "価格を採用できない"
-            append_run_log(client, "商品取得異常", "error", 1,
-                           f"{record.raw_name}/{record.raw_condition}: {note}", shop=label)
+            log("商品取得異常", "error", 1,
+                f"{record.raw_name}/{record.raw_condition}: {note}", shop=label)
     for key, result in category_summaries.items():
         spec = SPEC_BY_KEY[key]
         if "error" in result:
-            append_run_log(client, "カテゴリ反映停止", "error", 0,
-                           f"{spec.sheet}: {result['error']}", shop="全店舗")
+            log("カテゴリ反映停止", "error", 0,
+                f"{spec.sheet}: {result['error']}", shop="全店舗")
         elif "skipped" in result:
-            append_run_log(client, "カテゴリ未設定", "info", 0,
-                           f"{spec.sheet}: {result['skipped']}", shop="全店舗")
-    store_order = _apply_store_order(client) if (summary is not None or category_summaries) else None
+            log("カテゴリ未設定", "info", 0,
+                f"{spec.sheet}: {result['skipped']}", shop="全店舗")
+    known = {spec.sheet: tuple(r["store_order"])
+             for spec, r in ((SPEC_BY_KEY["box"], summary or {}),
+                             *((SPEC_BY_KEY[k], v) for k, v in category_summaries.items()))
+             if r.get("store_order")}
+    store_order = (_apply_store_order(client, entries, known)
+                   if (summary is not None or category_summaries) else None)
+    write_run_records(client, statuses, entries)
     return {"publish": summary, "categories": category_summaries, "store_order": store_order,
             "stores": {label: {"state": o.state, "detail": o.detail, "counts": o.counts,
                                "failures": o.failures,
@@ -235,12 +249,16 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
                        for label, o in outcomes.items()}}
 
 
-def _apply_store_order(client) -> dict:
+def _apply_store_order(client, log: list | None = None, known: dict | None = None) -> dict:
     """Apply 店舗表示順 after publishing.  Never stops the run: a bad setting
-    or a sheet that cannot be reordered is logged and the order is kept."""
+    or a sheet that cannot be reordered is logged and the order is kept.
+
+    ``log``: the run's log rows, written later in one request (default:
+    written here).  ``known``: {sheet: store order} read back by this run's
+    publish, so a sheet already in order is not read again."""
     from .store_order import apply_configured_order
     try:
-        result = apply_configured_order(client)
+        result = apply_configured_order(client, known_orders=known)
     except Exception as exc:
         result = {"configured": None, "warnings": [], "sheets": {},
                   "errors": {LOG_SHEET: f"{type(exc).__name__}: {exc}"}}
@@ -252,6 +270,9 @@ def _apply_store_order(client) -> dict:
     if changed:
         entries.append(("success", len(changed), f"{'・'.join(changed)} に反映: {result['order']}"))
     for status, count, detail in entries:
+        if log is not None:
+            log.append(("店舗表示順", status, count, detail, "全店舗"))
+            continue
         try:
             append_run_log(client, "店舗表示順", status, count, detail, shop="全店舗")
         except Exception as exc:  # the prices are already published
@@ -267,7 +288,8 @@ def _merged_listings(box_raw, categories) -> list:
 
 
 def _collect_categories(client, keys, category_factory, enabled, collected, outcomes,
-                        context, now) -> tuple[list[ComparisonSpec], dict[str, list[ShopRun]]]:
+                        context, now, log_rows=None
+                        ) -> tuple[list[ComparisonSpec], dict[str, list[ShopRun]]]:
     """Collect the added categories of every enabled store (never raises).
 
     Counts are kept per store, category and price group (e.g.
@@ -332,7 +354,7 @@ def _collect_categories(client, keys, category_factory, enabled, collected, outc
         if counts:
             from .sheet_logging import check_count_drop, previous_label_counts
             try:
-                previous = previous_label_counts(client, shop.label)
+                previous = previous_label_counts(client, shop.label, log_rows)
                 kinds = {spec.failure_scopes[0]: (spec.game, spec.kind) for spec in specs}
                 key = lambda label: (shop.label, *kinds[label.split("/")[0]], label)  # noqa: E731
                 outcome.warnings += check_count_drop(

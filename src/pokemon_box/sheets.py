@@ -53,6 +53,23 @@ class SheetsClient:
         result = self._request(f"/values/{encoded}?valueRenderOption={render}")
         return result.get("values", [])
 
+    def batch_get_values(self, ranges: list[str],
+                         render: str = "UNFORMATTED_VALUE") -> list[list[list[object]]]:
+        """Read several ranges in one request (values:batchGet); one value
+        list per range, in the order given."""
+        if not ranges:
+            raise ValueError("non-empty ranges are required")
+        if render not in ("UNFORMATTED_VALUE", "FORMULA"):
+            raise ValueError("unsupported value render option")
+        query = urllib.parse.urlencode([("ranges", r) for r in ranges]
+                                       + [("valueRenderOption", render)],
+                                       quote_via=urllib.parse.quote, safe="")
+        result = self._request(f"/values:batchGet?{query}")
+        found = result.get("valueRanges", [])
+        if len(found) != len(ranges):
+            raise RuntimeError(f"values:batchGet returned {len(found)} of {len(ranges)} ranges")
+        return [item.get("values", []) for item in found]
+
     STRUCTURE_FIELDS = ("properties.title,sheets(properties,conditionalFormats,"
                         "protectedRanges,merges,data(columnMetadata(hiddenByUser,pixelSize),"
                         "rowMetadata(hiddenByUser,pixelSize),rowData.values.dataValidation))")
@@ -124,3 +141,12 @@ class SheetsClient:
         return self._request(f"/values/{encoded_range}:append?valueInputOption=RAW"
                              "&insertDataOption=INSERT_ROWS",
                              method="POST", payload={"values": values})
+
+
+def get_many(client, ranges: list[str]) -> list[list[list[object]]]:
+    """Several ranges in one read request when the client supports
+    values:batchGet; simple stand-ins are read range by range."""
+    batch = getattr(client, "batch_get_values", None)
+    if batch is not None:
+        return batch(list(ranges))
+    return [client.get_values(r) for r in ranges]

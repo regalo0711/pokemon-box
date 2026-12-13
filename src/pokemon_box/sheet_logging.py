@@ -33,10 +33,15 @@ def _log_header_row(rows: list[list[object]]) -> int:
     return matches[0]
 
 
-def read_layout(client) -> dict:
-    """Read store rows once; parsing of each store row is done separately."""
-    width = column_letter(len(SETTINGS_HEADERS) - 1)
-    rows = client.get_values(f"'{LOG_SHEET}'!A1:{width}{LAST_ROW}")
+def read_layout(client, rows: list[list[object]] | None = None) -> dict:
+    """Read store rows once; parsing of each store row is done separately.
+
+    ``rows``: 設定・ログ already read from A1 (at least A:J, up to LAST_ROW).
+    The rows are kept in the layout so the run log (A:F) read with them can
+    be used without another request."""
+    if rows is None:
+        width = column_letter(len(SETTINGS_HEADERS) - 1)
+        rows = client.get_values(f"'{LOG_SHEET}'!A1:{width}{LAST_ROW}")
     if not rows:
         raise ValueError("store settings are empty")
     columns = _column_map(rows[0][:len(SETTINGS_HEADERS)], SETTINGS_HEADERS)
@@ -52,7 +57,7 @@ def read_layout(client) -> dict:
         if label in stores:
             raise ValueError(f"duplicate store settings row: {label}")
         stores[label] = (n, row)
-    return {"columns": columns, "stores": stores, "log_row": log_row}
+    return {"columns": columns, "stores": stores, "log_row": log_row, "rows": rows}
 
 
 def store_settings(layout: dict, label: str) -> dict[str, object]:
@@ -160,25 +165,86 @@ def update_homura_status(client, settings: dict, counts: dict[str, int],
 def append_run_log(client, kind: str, status: str, count: int,
                    detail: str, *, shop: str = "ホムラ",
                    now: datetime | None = None) -> None:
-    rows = client.get_values(f"'{LOG_SHEET}'!A1:F{LAST_ROW}")
+    append_run_logs(client, [(kind, status, count, detail, shop)], now=now)
+
+
+def _log_update(rows: list[list[object]], entries: list[tuple], now: datetime | None) -> dict:
+    """The one value range that appends ``entries`` (kind, status, count,
+    detail, shop) below the existing log, read as ``rows`` from A1."""
     header_row = _log_header_row(rows)
     logs = rows[header_row:]
     timestamp = display_time(now or datetime.now(timezone.utc))
-    entry = [timestamp, shop, kind, status, count, detail[:500]]
+    new = [[timestamp, shop, kind, status, count, str(detail)[:500]]
+           for kind, status, count, detail, shop in entries]
     capacity = LAST_ROW - header_row
-    if len(logs) >= capacity:
+    new = new[-capacity:]
+    if len(logs) + len(new) > capacity:
         # Keep the newest entries; nothing above the log heading is touched.
-        retained = [(row + [""] * 6)[:6] for row in logs[-(capacity - 1):]]
-        client.update_values(f"'{LOG_SHEET}'!A{header_row + 1}:F{LAST_ROW}",
-                             retained + [entry])
-    else:
-        next_row = header_row + 1 + len(logs)
-        client.update_values(f"'{LOG_SHEET}'!A{next_row}:F{next_row}", [entry])
+        keep = capacity - len(new)
+        retained = [(row + [""] * 6)[:6] for row in logs[len(logs) - keep:]] if keep else []
+        return {"range": f"'{LOG_SHEET}'!A{header_row + 1}:F{LAST_ROW}",
+                "values": retained + new}
+    first = header_row + 1 + len(logs)
+    return {"range": f"'{LOG_SHEET}'!A{first}:F{first + len(new) - 1}", "values": new}
 
 
-def previous_label_counts(client, shop: str) -> dict[str, int]:
-    """Latest logged count per extra condition label of one store."""
+def append_run_logs(client, entries: list[tuple], *, now: datetime | None = None) -> None:
+    """Append several log rows with one read and one write.
+
+    The log is read right before the write, so rows the staff added or
+    edited by hand are never overwritten."""
+    if not entries:
+        return
     rows = client.get_values(f"'{LOG_SHEET}'!A1:F{LAST_ROW}")
+    update = _log_update(rows, entries, now)
+    client.update_values(update["range"], update["values"])
+
+
+class _CollectWrites:
+    """Stand-in client that keeps value writes for one combined request."""
+
+    def __init__(self):
+        self.data: list[dict] = []
+
+    def batch_update_values(self, data: list[dict], input_option: str = "RAW") -> dict:
+        self.data.extend(data)
+        return {}
+
+
+def write_run_records(client, statuses: list[tuple], entries: list[tuple], *,
+                      now: datetime | None = None) -> None:
+    """Write every store status and every run-log row of a run in one read
+    and one write (values:batchUpdate).
+
+    ``statuses``: (settings, counts, fetched_at, status, kwargs) as for
+    ``update_store_status``; ``entries``: (kind, status, count, detail, shop).
+    設定・ログ is read right before the write: the store rows are found again
+    by store name and the log is appended after its current last row, so
+    nothing edited by hand during the run is overwritten."""
+    if not statuses and not entries:
+        return
+    layout = read_layout(client)
+    collect = _CollectWrites()
+    for settings, counts, fetched_at, status, kwargs in statuses:
+        found = layout["stores"].get(settings["label"])
+        if found is None:  # the row was removed during the run: nothing to update
+            continue
+        fresh = {**settings, "row_number": found[0], "columns": layout["columns"]}
+        update_store_status(collect, fresh, counts, fetched_at, status, **kwargs)
+    data = collect.data
+    if entries:
+        data.append(_log_update(layout["rows"], entries, now))
+    if data:
+        client.batch_update_values(data)
+
+
+def previous_label_counts(client, shop: str,
+                          rows: list[list[object]] | None = None) -> dict[str, int]:
+    """Latest logged count per extra condition label of one store.
+
+    ``rows``: 設定・ログ already read from A1 in this run (read-only use)."""
+    if rows is None:
+        rows = client.get_values(f"'{LOG_SHEET}'!A1:F{LAST_ROW}")
     header_row = _log_header_row(rows)
     counts: dict[str, int] = {}
     for row in rows[header_row:]:
