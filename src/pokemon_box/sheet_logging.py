@@ -225,6 +225,26 @@ def update_drop_alerts(previous_text: str, warnings: list[CountDropWarning],
     return shown, recovered
 
 
+CELL_TEXT = 500           # usual length of the text cells written here
+CELL_HARD_LIMIT = 45000   # below the 50,000 characters a Sheets cell holds
+
+
+def fit_alert_text(text: str, limit: int = CELL_TEXT) -> str:
+    """件数急減警告 (H) within ``limit`` by whole lines; an open 【発生中】
+    alert is never cut (it is the memory of the alert, audit M7) — recovered
+    alerts and other lines are left out first."""
+    if len(text) <= limit:
+        return text
+    lines = text.split("\n")
+    chosen = {n for n, line in enumerate(lines) if line.startswith("【発生中】")}
+    size = sum(len(lines[n]) + 1 for n in chosen)
+    for n, line in enumerate(lines):
+        if n not in chosen and size + len(line) + 1 <= limit + 1:
+            chosen.add(n)
+            size += len(line) + 1
+    return "\n".join(line for n, line in enumerate(lines) if n in chosen)[:CELL_HARD_LIMIT]
+
+
 def update_store_status(client, settings: dict, counts: dict[str, int],
                         fetched_at: datetime | None, status: str, *,
                         warning: str | None = None, error: str | None = None) -> None:
@@ -240,7 +260,7 @@ def update_store_status(client, settings: dict, counts: dict[str, int],
         if category in counts:
             values[heading] = counts[category]
     if warning is not None:
-        values["件数急減警告"] = warning[:500]
+        values["件数急減警告"] = fit_alert_text(warning)
     if error is not None:
         values["エラー詳細"] = error[:500]
     row = settings["row_number"]

@@ -65,5 +65,22 @@ class PartialMarkTests(unittest.TestCase):
         self.assertEqual(missing, ["マサイ"])
 
 
+class AlertCellTests(unittest.TestCase):
+    """M7: many alerts never cut an open one out of H."""
+
+    def test_open_alerts_survive_and_recovered_ones_go_first(self):
+        from pokemon_box.sheet_logging import fit_alert_text, parse_drop_alerts
+        open_ = [f"【発生中】発生 2026-12-13 09:07｜マサイ/pokemon/box/状態{n}: 前回100件、今回10件"
+                 for n in range(12)]
+        done = [f"【回復済み】発生 2026-12-12 09:07／回復 2026-12-13 09:07｜ホムラ/pokemon/box/状態{n}: "
+                f"前回10件、今回10件" for n in range(3)]
+        text = "\n".join(open_ + done + ["ワンピースBOX/未開封: 取得失敗"])
+        self.assertGreater(len(text), 500)
+        fitted = fit_alert_text(text)
+        alerts = parse_drop_alerts(fitted)
+        self.assertEqual(len([a for a in alerts if not a.recovered]), 12)
+        self.assertEqual(fit_alert_text("短い"), "短い")
+
+
 if __name__ == "__main__":
     unittest.main()
