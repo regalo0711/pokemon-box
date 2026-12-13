@@ -257,7 +257,16 @@ class MemorySheets:
             elif kind == "appendDimension":
                 name = names[body["sheetId"]]
                 key = "column_counts" if body["dimension"] == "COLUMNS" else "row_counts"
+                old = getattr(self, key)[name]
                 getattr(self, key)[name] += body["length"]
+                if body["dimension"] == "COLUMNS":
+                    # Like Google Sheets: appended columns take the input rules
+                    # of the last column (seen in production run #61).
+                    validation = self.meta[name]["validation"]
+                    for (r, c), rule in list(validation.items()):
+                        if c == old - 1:
+                            for n in range(old, old + body["length"]):
+                                validation[(r, n)] = copy.deepcopy(rule)
             elif kind == "updateDimensionProperties":
                 rng = body["range"]
                 if "pixelSize" in body["fields"] and rng["dimension"] == "COLUMNS":

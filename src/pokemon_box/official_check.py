@@ -665,41 +665,94 @@ def _summary_text(sources: dict, summary: dict, sw: Switches, problems: list) ->
 
 
 # --- one-time setup ------------------------------------------------------------------
+SORT_HEADER = "表示順"  # L1; its dropdown sits in M1 (store_order)
+
+
+def _validation_cells(client) -> dict:
+    """{(row, col): rule} of 設定・ログ, read the way the backup reads it."""
+    doc = client.get_structure([LOG_SHEET])
+    sheet = next(s for s in doc["sheets"] if s["properties"]["title"] == LOG_SHEET)
+    out = {}
+    for r, row in enumerate(((sheet.get("data") or [{}])[0]).get("rowData", [])):
+        for c, cell in enumerate(row.get("values", [])):
+            if cell.get("dataValidation"):
+                out[(r, c)] = cell["dataValidation"]
+    return out
+
+
 def add_settings(client) -> dict:
-    """Write the setting headings with their initial values (新商品検知 OFF,
-    商品マスタ自動登録 OFF, 自動登録の承認 blank) into O1:P1, Q1:R1, S1:T1 of
-    設定・ログ, only when none of the headings exists and those cells (rows
-    above the run log) are empty.  Nothing else changes."""
+    """Make 設定・ログ row 1 carry the 新商品検知 / 商品マスタ自動登録 / 自動登録の
+    承認 settings; safe to run any number of times.
+
+    - A setting whose heading exists keeps its cell and value (ON stays ON, the
+      approval list stays).  Only missing settings are written, with their
+      initial values (OFF, OFF, blank), into their usual cells O1:P1, Q1:R1,
+      S1:T1, and only if those cells (rows above the run log) are empty.
+    - Missing columns are appended at the right edge (no cell moves).  Google
+      Sheets copies the last column's input rule (M1: the 表示順 dropdown) into
+      appended columns: those copies, and copies of that dropdown already in
+      N1..T1, are removed.  No other input rule is touched.
+    - Nothing to do → no write at all.
+    The result lists every cell written or cleared, for the caller's check."""
     from .sheet_logging import read_layout
     rows = client.get_values(f"'{LOG_SHEET}'!A1:Z{LAST_ROW}")
     layout = read_layout(client, rows)
     row1 = [str(v).strip() for v in (rows[0] if rows else [])]
-    present = [h for h, _, _ in SETTING_CELLS if h in row1]
-    if len(present) == len(SETTING_CELLS):
-        return {"added": False, "reason": "already present"}
-    if present:
-        raise ValueError(f"only some settings exist ({present}); fix 設定・ログ row 1 by hand")
-    tabs = {s["properties"]["title"]: s["properties"] for s in client.metadata()["sheets"]}
-    columns = tabs[LOG_SHEET]["gridProperties"]["columnCount"]
-    last_col = max(c for _, c, _ in SETTING_CELLS) + 1
+    for header, _, _ in SETTING_CELLS:
+        if row1.count(header) > 1:
+            raise ValueError(f"「{header}」の見出しが1行目に{row1.count(header)}つあります。手で1つにしてください")
+    missing = [(h, col, v) for h, col, v in SETTING_CELLS if h not in row1]
+    before = switches(row1)
     for n, row in enumerate(rows[:layout["log_row"] - 1], start=1):
-        for _, col, _ in SETTING_CELLS:
+        for _, col, _ in missing:
             for c in (col, col + 1):
                 if c < len(row) and row[c] not in ("", None):
                     raise ValueError(f"{LOG_SHEET}!{column_letter(c)}{n} is not empty")
-    if columns <= last_col:
-        # 設定・ログ usually ends at M: add empty columns at the right edge only
-        # (no existing cell moves; a restore from the earlier backup removes them).
+    props = {s["properties"]["title"]: s["properties"] for s in client.metadata()["sheets"]}
+    sid = props[LOG_SHEET]["sheetId"]
+    columns = props[LOG_SHEET]["gridProperties"]["columnCount"]
+    needed = max((col + 2 for _, col, _ in missing), default=0)
+    columns_added = max(0, needed - columns)
+    if columns_added:
         client.batch_update([{"appendDimension": {
-            "sheetId": tabs[LOG_SHEET]["sheetId"], "dimension": "COLUMNS",
-            "length": last_col + 1 - columns}}])
+            "sheetId": sid, "dimension": "COLUMNS", "length": columns_added}}])
+
+    # Copies of the 表示順 dropdown to its right in row 1 (up to T1), and any rule
+    # in the columns just appended: never wanted on the settings.
+    validation = _validation_cells(client)
+    sort_col = row1.index(SORT_HEADER) + 1 if SORT_HEADER in row1 else None
+    sort_rule = validation.get((0, sort_col)) if sort_col is not None else None
+    last = max(col + 1 for _, col, _ in SETTING_CELLS)
+    stray = sorted(
+        (r, c) for (r, c), rule in validation.items()
+        if (columns_added and c >= columns)
+        or (r == 0 and sort_rule is not None and rule == sort_rule and sort_col < c <= last))
+    if stray:
+        client.batch_update([{"setDataValidation": {"range": {
+            "sheetId": sid, "startRowIndex": r, "endRowIndex": r + 1,
+            "startColumnIndex": c, "endColumnIndex": c + 1}}} for r, c in stray])
+
     data = [{"range": f"'{LOG_SHEET}'!{column_letter(col)}1:{column_letter(col + 1)}1",
-             "values": [[header, value]]} for header, col, value in SETTING_CELLS]
-    client.batch_update_values(data)
-    check = client.get_values(f"'{LOG_SHEET}'!A1:Z1")
-    sw = switches(check[0] if check else [])
-    if sw.detect or sw.register or sw.warnings or sw.approved or not all(
-            h in [str(v) for v in check[0]] for h, _, _ in SETTING_CELLS):
-        raise RuntimeError(f"settings read-back differs: {check}")
-    return {"added": True, "cells": [d["range"] for d in data],
-            "columns_added": max(0, last_col + 1 - columns)}
+             "values": [[header, value]]} for header, col, value in missing]
+    if data:
+        client.batch_update_values(data)
+    changed = bool(data or stray or columns_added)
+    if changed:
+        check = client.get_values(f"'{LOG_SHEET}'!A1:Z1")
+        row = [str(v).strip() for v in (check[0] if check else [])]
+        sw = switches(row)
+        added = {h for h, _, _ in missing}
+        expected = (False if DETECT_HEADER in added else before.detect,
+                    False if REGISTER_HEADER in added else before.register,
+                    [] if APPROVAL_HEADER in added else before.approved)
+        if (not all(h in row for h, _, _ in SETTING_CELLS)
+                or (sw.detect, sw.register, sw.approved) != expected):
+            raise RuntimeError(f"settings read-back differs: {check}")
+        if any(k in _validation_cells(client) for k in stray):
+            raise RuntimeError("copied input rules are still on the settings cells")
+    return {"added": bool(missing), "settings_added": [h for h, _, _ in missing],
+            "kept": [h for h, _, _ in SETTING_CELLS if h in row1],
+            "cells": [d["range"] for d in data], "columns_added": columns_added,
+            "validation_cleared": [f"{column_letter(c)}{r + 1}" for r, c in stray],
+            "validation_cleared_keys": [f"{r},{c}" for r, c in stray],
+            "reason": "" if changed else "already present"}

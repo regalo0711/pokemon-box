@@ -987,11 +987,14 @@ def add_store_order_from_backup(client, path: Path) -> dict:
 
 
 def add_official_settings_from_backup(client, path: Path) -> dict:
-    """Add the 新商品検知 / 商品マスタ自動登録 (OFF) / 自動登録の承認 (blank)
-    settings to 設定・ログ row 1, only if the saved backup still equals the
-    sheets; afterwards nothing but those cells may differ."""
+    """Add whichever of the 新商品検知 / 商品マスタ自動登録 / 自動登録の承認
+    settings 設定・ログ row 1 lacks (``official_check.add_settings``: existing
+    settings and their values are kept), only if the saved backup still equals
+    the sheets.  Afterwards every difference from the backup must be one the
+    step reported — the cells it wrote, the empty columns it appended, the
+    copied 表示順 dropdowns it removed — or the run fails, naming the cells."""
     from .backup import BackupError, create_backup, load_backup
-    from .official_check import SETTING_CELLS, add_settings
+    from .official_check import add_settings
     from .restore import compare
 
     backup = load_backup(path)
@@ -999,27 +1002,58 @@ def add_official_settings_from_backup(client, path: Path) -> dict:
         raise BackupError("sheet changed after the backup; take a new backup")
     result = add_settings(client)
     after = create_backup(client)["backup"]
-    cols = {c for _, col, _ in SETTING_CELLS for c in (col, col + 1)}
-
-    def outside(doc):
-        sheet = doc["sheets"][LOG_SHEET]
-        values = [[v for c, v in enumerate(row) if not (n == 0 and c in cols)]
-                  for n, row in enumerate(sheet["values"])]
-        # column_count is checked above (only the appended empty columns may differ)
-        return {"sheets": {LOG_SHEET: {**sheet, "values": values, "column_count": 0}}}
-    allowed = {f"{LOG_SHEET}: values"}
-    if result.get("columns_added"):  # only the empty columns appended at the right edge
-        allowed.add(f"{LOG_SHEET}: column_count")
-        expected = backup["sheets"][LOG_SHEET]["column_count"] + result["columns_added"]
-        if after["sheets"][LOG_SHEET]["column_count"] != expected:
-            raise RuntimeError(f"{LOG_SHEET} column count after adding the settings is "
-                               f"{after['sheets'][LOG_SHEET]['column_count']}, expected {expected}")
-    other = [p for p in compare(backup, after) if p not in allowed]
-    if compare(outside(backup), outside(after)):
-        other.append(f"{LOG_SHEET}: cells outside the new settings")
-    if other:
-        raise RuntimeError(f"unexpected change while adding the settings: {other}")
+    unexpected = settings_change_problems(backup, after, result)
+    if unexpected:
+        raise RuntimeError(f"unexpected change while adding the settings: {unexpected}")
     return {"backup": str(path), **result}
+
+
+def settings_change_problems(backup: dict, after: dict, result: dict) -> list[str]:
+    """Differences between ``backup`` and ``after`` that ``add_settings`` did
+    not report, as cell addresses (e.g. 「設定・ログ!N1 入力規則」)."""
+    from .restore import compare
+    from .sheet_schema import column_letter
+    before_log, after_log = backup["sheets"][LOG_SHEET], after["sheets"][LOG_SHEET]
+    written = set()
+    for rng in result.get("cells", []):  # 'sheet'!O1:P1
+        first, last = rng.split("!")[1].split(":")
+        written |= {c for c in range(_col_index(first), _col_index(last) + 1)}
+    problems = []
+    rows = max(len(before_log["values"]), len(after_log["values"]))
+    for r in range(rows):
+        old = before_log["values"][r] if r < len(before_log["values"]) else []
+        new = after_log["values"][r] if r < len(after_log["values"]) else []
+        for c in range(max(len(old), len(new))):
+            o = old[c] if c < len(old) else ""
+            n = new[c] if c < len(new) else ""
+            if str(o) != str(n) and not (r == 0 and c in written):
+                problems.append(f"{LOG_SHEET}!{column_letter(c)}{r + 1} 値 {o!r}→{n!r}")
+    cleared = set(result.get("validation_cleared_keys", []))
+    old_v, new_v = before_log["data_validation"], after_log["data_validation"]
+    for key in sorted(set(old_v) | set(new_v)):
+        if old_v.get(key) == new_v.get(key):
+            continue
+        if key in cleared and key not in new_v:
+            continue  # a copied 表示順 dropdown the step removed
+        r, c = map(int, key.split(","))
+        problems.append(f"{LOG_SHEET}!{column_letter(c)}{r + 1} 入力規則")
+    expected_cols = before_log["column_count"] + result.get("columns_added", 0)
+    if after_log["column_count"] != expected_cols:
+        problems.append(f"{LOG_SHEET} 列数 {after_log['column_count']}（想定 {expected_cols}）")
+    same = {"values": [], "data_validation": {}, "column_count": 0, "formulas": {}}
+    rest = compare({"sheets": {**backup["sheets"], LOG_SHEET: {**before_log, **same}}},
+                   {"sheets": {**after["sheets"], LOG_SHEET: {**after_log, **same}}})
+    if before_log["formulas"] != after_log["formulas"]:
+        rest.append(f"{LOG_SHEET}: formulas")
+    return problems + rest
+
+
+def _col_index(cell: str) -> int:
+    letters = "".join(ch for ch in cell if ch.isalpha())
+    n = 0
+    for ch in letters:
+        n = n * 26 + ord(ch.upper()) - 64
+    return n - 1
 
 
 def migrate_from_backup(client, path: Path) -> dict:
