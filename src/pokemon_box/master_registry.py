@@ -130,6 +130,11 @@ def parser_recency(rec: dict) -> str:
 
 RECENT_DAYS = 120
 MAX_AUTO_PER_RUN = 5
+# official_pokemon policies → actions here.  store_listed: the parser found
+# one exact, unique store listing (registered); official_only: a past product
+# no store lists (never registered, never on the review list).
+_POKEMON_POLICY = {"auto_register": "auto", "review": "review", "store_listed": "auto",
+                   "official_only": "official_only", "known": "none", "out_of_scope": "none"}
 _JST = timezone(timedelta(hours=9))
 
 
@@ -142,9 +147,12 @@ def registration_action(rec: dict, now: datetime, recent_days: int = RECENT_DAYS
     upcoming (release ≥ today JST) → auto; recent (≤ ``recent_days`` before)
     → review; older → store_only (registered only when a store lists it);
     no confirmed date → review.  A parser 「past」 flag → store_only."""
-    given = rec.get("registration")
+    given = rec.get("registration")  # official_onepiece.detect_new_products
     if isinstance(given, dict) and given.get("action") in ("auto", "review", "store_only", "none"):
         return given["action"], str(given.get("reason") or "")
+    policy = rec.get("policy")  # official_pokemon.registration_policy
+    if policy in _POKEMON_POLICY:
+        return _POKEMON_POLICY[policy], str(rec.get("policy_reason") or "")
     if parser_recency(rec) == "past":
         return "store_only", "公式側の判定で過去の商品。店舗の掲載があるときだけ登録"
     released = _official_date(rec)
@@ -872,6 +880,9 @@ def plan(master_rows: list[list], *, official_records=(), listings=(), enabled: 
             continue
         if action == "store_only":
             d.outcome, d.reason = "not_listed", why or "過去の商品で店舗掲載なし"
+        elif action == "official_only":
+            d.outcome, d.reason = "not_listed", why or "過去の商品で店舗掲載なし（公式情報のみ）"
+            d.method = "official_only"  # the parser already checked the listings
         elif action == "review":
             d.outcome, d.reason = "needs_review", why or "公式側の判定で要確認"
         else:
@@ -888,7 +899,8 @@ def plan(master_rows: list[list], *, official_records=(), listings=(), enabled: 
         if not listing.in_scope or match_listing(listing, index)[0]:
             continue
         hits, _ = _official_for_listing(listing, decisions)
-        if len({id(d) for d in hits}) == 1 and hits[0].outcome == "not_listed":
+        if len({id(d) for d in hits}) == 1 and hits[0].outcome == "not_listed" \
+                and hits[0].method != "official_only":
             hits[0].outcome, hits[0].reason, hits[0].method = "auto_register", "", "新規（店舗掲載あり）"
     auto = sorted((d for d in decisions if d.outcome == "auto_register"), key=lambda d: d.pid)
 

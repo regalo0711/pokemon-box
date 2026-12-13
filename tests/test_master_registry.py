@@ -470,6 +470,19 @@ class PastVsNewPolicyTest(unittest.TestCase):
         self.assertEqual(outcomes(plan(master(), official_records=[rec], now=NOW)),
                          {"auto_register": ["昔【OP-28】"]})
 
+    def test_pokemon_policy_values(self):
+        def rec(name, policy, date="2025-01-01"):
+            return official(f"拡張パック「{name}」", name, release_date=date, policy=policy,
+                            policy_reason=f"理由 {policy}")
+        recs = [rec("アップ", "auto_register", "2027-01-01"), rec("リセント", "review", "2026-11-01"),
+                rec("ストア", "store_listed"), rec("オフィシャル", "official_only")]
+        stores = [listing("homura", "オフィシャル", "オフィシャル")]
+        result = plan(master(), official_records=recs, listings=stores, now=NOW)
+        self.assertEqual(outcomes(result), {"auto_register": ["アップ", "ストア"],
+                                            "needs_review": ["リセント"],
+                                            "not_listed": ["オフィシャル"]})
+        self.assertEqual(result["official"]["needs_review"][0]["reason"], "理由 review")
+
     def test_first_of_a_new_series_needs_an_approval(self):
         peb = official("プレミアムエクストラブースター 夢の一枚【PEB-01】", "夢の一枚【PEB-01】",
                        "one_piece_box", "one_piece", series_code="PEB-01", release_date="2027-04-24",
