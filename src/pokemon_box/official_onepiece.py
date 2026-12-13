@@ -133,6 +133,9 @@ def booster_word(official_name: str | None) -> str | None:
     return m.group(1) if m else None
 
 
+_TENTATIVE_RE = re.compile(r"予定|以降|順次|ごろ|頃|上旬|中旬|下旬|延期")
+
+
 def parse_release(text: str | None, datetime_attr: str | None = None):
     """Return (release_date ISO or None, status, raw text).
 
@@ -140,6 +143,10 @@ def parse_release(text: str | None, datetime_attr: str | None = None):
     a month/season.  不明: nothing about the release date is shown.
     """
     raw = _text(text) if text else ""
+    if raw and _TENTATIVE_RE.search(raw):
+        # 「2026年12月1日発売予定」「（予定）」「以降順次」…: not a confirmed date,
+        # even when a full date is written (the same rule as ポケカ公式).
+        return None, "未定", raw
     if datetime_attr:
         m = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})", datetime_attr.strip())
         if m and _valid_date(*m.groups()):

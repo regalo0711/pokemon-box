@@ -180,6 +180,17 @@ class RunAllTests(unittest.TestCase):
         self.assertIn("結果 反映完了", rows[0][5])
         self.assertEqual(timing["record"]["fetch_started"], NOW)
 
+    def test_a_broken_timing_record_never_fails_the_published_run(self):
+        """Review F: an absurd job start (year 1) makes the slot maths raise;
+        prices stay published, the run log is written, no 定期実行 row."""
+        from datetime import datetime, timezone
+        timing = {"job_started_at": datetime(1, 1, 1, tzinfo=timezone.utc),
+                  "process_started_at": jst(2026, 12, 13, 10, 43, 20)}
+        calls, log, client = self.publish(timing)
+        self.assertFalse([r for r in log if r[2] == "定期実行"])
+        self.assertTrue([r for r in log if r[2] != "定期実行"])
+        self.assertNotIn("record", timing)
+
     def test_the_next_scheduled_run_after_a_skipped_slot_says_so(self):
         timing = {"job_started_at": jst(2026, 12, 13, 10, 42, 58),
                   "process_started_at": jst(2026, 12, 13, 10, 43)}

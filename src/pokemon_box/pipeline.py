@@ -194,7 +194,9 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
                     else "書き込み停止")
             failure = [(kind, "error", 0, str(exc), "全店舗")]
             if timing is not None:
-                failure.append(_schedule_entry(timing, layout["rows"], now(), kind))
+                entry = _schedule_entry(timing, layout["rows"], now(), kind)
+                if entry is not None:
+                    failure.append(entry)
             try:
                 append_run_logs(client, failure)
             except Exception as log_error:  # pragma: no cover - logged to stdout
@@ -337,8 +339,10 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
     # Stamped with the run's clock: the 「公式確認」 day marker and the repeat check use it.
     logged_at = now()
     if timing is not None:
-        entries.append(_schedule_entry(timing, layout["rows"], logged_at,
-                                       _run_result(outcomes, category_summaries, summary)))
+        entry = _schedule_entry(timing, layout["rows"], logged_at,
+                                _run_result(outcomes, category_summaries, summary))
+        if entry is not None:
+            entries.append(entry)
     record_error = write_run_records(
         client, statuses, drop_repeated_entries(entries, layout["rows"], logged_at),
         now=logged_at)
@@ -369,8 +373,18 @@ def _run_result(outcomes: dict, category_summaries: dict, summary) -> str:
     return "反映完了"
 
 
-def _schedule_entry(timing: dict, log_rows, at: datetime, result: str) -> tuple:
-    """The 定期実行 run-log row; the record is kept in ``timing`` for the summary."""
+def _schedule_entry(timing: dict, log_rows, at: datetime, result: str):
+    """The 定期実行 run-log row (None if it cannot be built: the timing record
+    never fails a run or hides its real error); the record is kept in
+    ``timing`` for the summary."""
+    try:
+        return _build_schedule_entry(timing, log_rows, at, result)
+    except Exception as exc:
+        print(f"::warning title=定期実行の記録::{type(exc).__name__}: {exc}（価格の反映には影響なし）")
+        return None
+
+
+def _build_schedule_entry(timing: dict, log_rows, at: datetime, result: str) -> tuple:
     from .schedule_timing import build_record, log_entry
     record = build_record(job_started_at=timing.get("job_started_at"),
                           process_started_at=timing["process_started_at"],

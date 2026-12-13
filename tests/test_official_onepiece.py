@@ -81,6 +81,10 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(parse_release("2027年春発売予定"), (None, "未定", "2027年春発売予定"))
         self.assertEqual(parse_release("2027年2月"), (None, "未定", "2027年2月"))
         self.assertEqual(parse_release("未定"), (None, "未定", "未定"))
+        # a full date still marked 予定 is not a confirmed date (review F)
+        for raw in ("2026年12月1日発売予定", "2026年12月1日（予定）", "2026年12月1日以降順次発売"):
+            self.assertEqual(parse_release(raw)[:2], (None, "未定"), raw)
+            self.assertEqual(parse_release(raw, "2026-12-01")[:2], (None, "未定"), raw)
         self.assertEqual(parse_release(None), (None, "不明", None))
         self.assertEqual(parse_release("2027.02.30"), (None, "未定", "2027.02.30"))
 
