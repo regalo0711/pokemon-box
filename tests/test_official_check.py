@@ -357,6 +357,15 @@ class BackupRestoreTest(unittest.TestCase):
         restore(client, backup, discard_changes=True)
         self.assertNotIn(oc.DETECT_HEADER, client.grids[LOG][0])
 
+    def test_switch_or_approval_changed_after_the_backup_is_a_change_not_a_mapping_error(self):
+        for heading, value, cell in ((oc.DETECT_HEADER, "ON", "P1"), (oc.REGISTER_HEADER, "ON", "R1"),
+                                     (oc.APPROVAL_HEADER, "EB", "T1")):
+            client = setup(detect="OFF", register="OFF")
+            backup = create_backup(client)
+            row = client.grids[LOG][0]
+            row[row.index(heading) + 1] = value
+            self.assertIn(cell, {c["cell"] for c in plan_restore(client, backup)["changes"]})
+
     def test_add_settings_is_idempotent_and_refuses_occupied_cells(self):
         client = scenario()
         client.column_counts[LOG] = 26

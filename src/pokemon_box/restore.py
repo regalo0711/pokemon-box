@@ -110,13 +110,15 @@ _SETTING_VALUE = "\x00設定値"
 
 def _setting_values_masked(row: list) -> list:
     """設定・ログ row 1 with the value right of each setting heading (表示順 /
-    商品マスタ自動登録) replaced by one marker: those cells are settings the
-    staff change, not headings, so they never decide the column mapping
-    (audit M9).  A changed value is still listed as a change of the cell."""
-    from .master_registry import SETTING_HEADER
+    新商品検知 / 商品マスタ自動登録 / 自動登録の承認) replaced by one marker:
+    those cells are settings the staff change, not headings, so they never
+    decide the column mapping (audit M9).  A changed value is still listed as
+    a change of the cell."""
+    from .official_check import APPROVAL_HEADER, DETECT_HEADER, REGISTER_HEADER
+    headings = (SORT_SETTING_HEADER, DETECT_HEADER, REGISTER_HEADER, APPROVAL_HEADER)
     out = list(row)
     for i, value in enumerate(row[:-1]):
-        if str(value) in (SORT_SETTING_HEADER, SETTING_HEADER):
+        if str(value) in headings:
             out[i + 1] = _SETTING_VALUE
     return out
 
