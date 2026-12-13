@@ -262,22 +262,58 @@ def append_run_log(client, kind: str, status: str, count: int,
     append_run_logs(client, [(kind, status, count, detail, shop)], now=now)
 
 
+# Run-log retention (E14).  The log holds rows up to LAST_ROW.  When it is
+# full, rows are removed down to TRIM_ROOM free rows, in this order:
+#   1. the oldest ordinary rows (success / info / skipped ...),
+#   2. then the oldest error / warning rows (failures are kept longest),
+#   never the newest 状態別件数 row of each store/condition or the newest
+#   表示順 info row (they are the memory the next run reads).
+# The price-history file (実行記録) keeps every run; this only bounds the sheet.
+TRIM_ROOM = 100
+_KEPT_LONGER = ("error", "warning")
+_MEMORY_KINDS = (LABEL_COUNT_KIND, "表示順")
+
+
+def _retained_log(logs: list[list[object]], budget: int) -> list[list[object]]:
+    """At most ``budget`` of ``logs`` (oldest first), chosen by the rule above."""
+    rows = [(row + [""] * 6)[:6] for row in logs]
+    if len(rows) <= budget:
+        return rows
+    memory = set()
+    seen = set()
+    for n in range(len(rows) - 1, -1, -1):
+        _, shop, kind, status, _, detail = rows[n]
+        key = (shop, kind, detail) if kind == LABEL_COUNT_KIND else (kind, status)
+        if kind in _MEMORY_KINDS and status == "info" and key not in seen:
+            seen.add(key)
+            memory.add(n)
+    rank = {n: (2 if n in memory else 1 if rows[n][3] in _KEPT_LONGER else 0)
+            for n in range(len(rows))}
+    order = sorted(range(len(rows)), key=lambda n: (rank[n], n))  # removed first
+    drop = set(order[:len(rows) - budget])
+    return [row for n, row in enumerate(rows) if n not in drop]
+
+
 def _log_update(rows: list[list[object]], entries: list[tuple], now: datetime | None) -> dict:
     """The one value range that appends ``entries`` (kind, status, count,
     detail, shop) below the existing log, read as ``rows`` from A1."""
     header_row = _log_header_row(rows)
     logs = rows[header_row:]
+    while logs and all(v in ("", None) for v in logs[-1]):
+        logs = logs[:-1]  # rows blanked by an earlier trim are free again
     timestamp = display_time(now or datetime.now(timezone.utc))
     new = [[timestamp, shop, kind, status, count, str(detail)[:500]]
            for kind, status, count, detail, shop in entries]
     capacity = LAST_ROW - header_row
     new = new[-capacity:]
     if len(logs) + len(new) > capacity:
-        # Keep the newest entries; nothing above the log heading is touched.
-        keep = capacity - len(new)
-        retained = [(row + [""] * 6)[:6] for row in logs[len(logs) - keep:]] if keep else []
+        # Full: trim once to TRIM_ROOM rows below the end (not on every run)
+        # and blank the freed rows; nothing above the log heading is touched.
+        budget = max(0, capacity - TRIM_ROOM - len(new))
+        retained = _retained_log(logs, budget)
+        blank = [[""] * 6] * (capacity - len(retained) - len(new))
         return {"range": f"'{LOG_SHEET}'!A{header_row + 1}:F{LAST_ROW}",
-                "values": retained + new}
+                "values": retained + new + blank}
     first = header_row + 1 + len(logs)
     return {"range": f"'{LOG_SHEET}'!A{first}:F{first + len(new) - 1}", "values": new}
 

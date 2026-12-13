@@ -1,7 +1,7 @@
 import unittest
 from datetime import datetime, timezone
 
-from pokemon_box.sheet_logging import (append_run_log, check_count_drop,
+from pokemon_box.sheet_logging import (TRIM_ROOM, append_run_log, check_count_drop,
                                        homura_settings, update_homura_status)
 from pokemon_box.sheet_schema import LOG_HEADERS, SETTINGS_HEADERS
 
@@ -74,12 +74,11 @@ class SheetLoggingTests(unittest.TestCase):
         append_run_log(client, "取得異常", "error", 0, "0件",
                        now=datetime(2026, 12, 10, tzinfo=timezone.utc))
         self.assertEqual(client.last[0], "'設定・ログ'!A6:F1000")
-        self.assertEqual(len(client.last[1]), 995)
-        self.assertEqual(client.last[1][-1][2], "取得異常")
+        self.assertEqual(len(client.last[1]), 995)  # freed rows are blanked
+        written = [r for r in client.last[1] if any(r)]
+        self.assertEqual(len(written), 995 - TRIM_ROOM)  # room for the next runs
+        self.assertEqual(written[-1][2], "取得異常")
 
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class StatusDisplayTests(unittest.TestCase):
@@ -93,3 +92,7 @@ class StatusDisplayTests(unittest.TestCase):
         self.assertEqual(status_label("skipped"), "対象外（skipped）")
         self.assertEqual(status_label("unknown"), "unknown")  # never guessed
         self.assertEqual(status_label(""), "")
+
+
+if __name__ == "__main__":
+    unittest.main()

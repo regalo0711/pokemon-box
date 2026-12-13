@@ -8,9 +8,10 @@ import urllib.parse
 from datetime import datetime, timezone
 from unittest import mock
 
-from pokemon_box.sheet_logging import (LAST_ROW, _log_header_row, append_run_logs, read_layout,
-                                       store_settings, write_run_records)
-from pokemon_box.sheet_schema import LOG_SHEET
+from pokemon_box.sheet_logging import (LAST_ROW, TRIM_ROOM, _log_header_row, append_run_logs,
+                                       read_layout, store_settings, write_run_records)
+from pokemon_box.sheet_logging import latest_log_detail, previous_label_counts
+from pokemon_box.sheet_schema import LOG_SHEET, SORT_OPTIONS
 from pokemon_box.sheets import SheetsClient, get_many
 
 from test_multi_shop import workbook
@@ -221,11 +222,70 @@ class RunRecordTests(unittest.TestCase):
         for n in range(capacity):
             sheet.grids[LOG_SHEET].append(["t", "店", "k", "info", n, f"old{n}"])
         append_run_logs(sheet, [("k", "info", 0, f"new{n}", "店") for n in range(3)], now=T)
-        logs = self.logs(sheet)
-        self.assertEqual(len(logs), capacity)
+        logs = [r for r in self.logs(sheet) if any(r)]
+        self.assertEqual(len(logs), capacity - TRIM_ROOM)  # room left for later runs (E14)
         self.assertEqual([r[5] for r in logs[-4:]], [f"old{capacity - 1}", "new0", "new1", "new2"])
-        self.assertEqual(logs[0][5], "old3")
+        self.assertEqual(logs[0][5], f"old{TRIM_ROOM + 3}")
         self.assertEqual(_log_header_row(sheet.grids[LOG_SHEET]), header)  # heading untouched
+
+
+class LogRetentionTests(unittest.TestCase):
+    """E14: the run log is bounded; failures and the memory rows stay longest."""
+
+    def fill(self, rows):
+        sheet = workbook()
+        header = _log_header_row(sheet.grids[LOG_SHEET])
+        capacity = LAST_ROW - header
+        sheet.grids[LOG_SHEET] += [list(r) for r in rows(capacity)]
+        return sheet, header, capacity
+
+    def written(self, sheet):
+        rows = sheet.grids[LOG_SHEET]
+        return [r[:6] for r in rows[_log_header_row(rows):] if any(r)]
+
+    def test_failures_outlive_ordinary_rows(self):
+        def rows(capacity):
+            old_errors = [["t", "北斎", "取得失敗", "error", 0, f"err{n}"] for n in range(50)]
+            old_warn = [["t", "マサイ", "件数急減", "warning", 1, f"warn{n}"] for n in range(10)]
+            ordinary = [["t", "ホムラ", "全件取得", "success", 1, f"ok{n}"]
+                        for n in range(capacity - 60)]
+            return old_errors + old_warn + ordinary
+        sheet, _, capacity = self.fill(rows)
+        append_run_logs(sheet, [("全件取得", "success", 1, "new", "ホムラ")], now=T)
+        details = [r[5] for r in self.written(sheet)]
+        self.assertEqual(len(details), capacity - TRIM_ROOM)
+        for n in range(50):
+            self.assertIn(f"err{n}", details)  # every old failure is still there
+        self.assertIn("warn9", details)
+        self.assertNotIn("ok0", details)
+        self.assertEqual(details[-1], "new")
+        self.assertEqual(details[:2], ["err0", "err1"])  # order kept
+
+    def test_the_memory_rows_are_never_trimmed(self):
+        def rows(capacity):
+            memory = [["t", "ラウンジ", "状態別件数", "info", 7, "未開封"],
+                      ["t", "全店舗", "表示順", "info", 0, "商品名順"]]
+            return memory + [["t", "北斎", "取得失敗", "error", 0, f"e{n}"]
+                             for n in range(capacity - 2)]
+        sheet, _, _ = self.fill(rows)
+        append_run_logs(sheet, [("全件取得", "success", 1, "new", "ホムラ")], now=T)
+        rows = sheet.grids[LOG_SHEET]
+        self.assertEqual(previous_label_counts(None, "ラウンジ", rows), {"未開封": 7})
+        self.assertEqual(latest_log_detail(None, "表示順", "info", SORT_OPTIONS, rows=rows),
+                         "商品名順")
+        self.assertNotIn("e0", [r[5] for r in self.written(sheet)])  # oldest failure went
+
+    def test_after_a_trim_the_next_runs_only_append(self):
+        sheet, header, capacity = self.fill(
+            lambda capacity: [["t", "店", "k", "info", n, f"old{n}"] for n in range(capacity)])
+        append_run_logs(sheet, [("k", "info", 0, "first", "店")], now=T)
+        writes = []
+        original = sheet.update_values
+        sheet.update_values = lambda r, v: writes.append((r, v)) or original(r, v)
+        append_run_logs(sheet, [("k", "info", 0, "second", "店")], now=T)
+        first_free = header + 1 + capacity - TRIM_ROOM
+        self.assertEqual(writes[0][0], f"'{LOG_SHEET}'!A{first_free}:F{first_free}")
+        self.assertEqual([r[5] for r in self.written(sheet)][-2:], ["first", "second"])
 
 
 if __name__ == "__main__":
