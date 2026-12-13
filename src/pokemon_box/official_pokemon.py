@@ -788,6 +788,11 @@ def master_rows_from_grid(grid: list[list]) -> list[dict]:
 # store match and the write.
 
 RECENT_DAYS = 120  # same window as master_registry.RECENT_DAYS
+# Guards (same as official_onepiece): an incomplete fetch, or more than
+# MAX_AUTO_PER_RUN auto candidates in one run (first fetch, a changed page or
+# a changed date field), turns every auto_register into review.
+MAX_AUTO_PER_RUN = 5
+INCOMPLETE_FETCH_REASON = "公式一覧の取得が不完全なため自動登録しない"
 
 PHASE_UPCOMING = "upcoming"
 PHASE_RECENT = "recent"
@@ -874,7 +879,8 @@ def _record_keys(record: dict) -> set:
 
 
 def registration_policy(detection: dict, *, today: date, listing_names: Iterable[str] = (),
-                        recent_days: int = RECENT_DAYS) -> dict:
+                        recent_days: int = RECENT_DAYS, fetch_complete: bool = True,
+                        max_auto: int = MAX_AUTO_PER_RUN) -> dict:
     """Sort a detect_new_products result into the five policy outcomes.
 
     ``listing_names``: product names stores list now (raw or cleaned); a
@@ -923,6 +929,16 @@ def registration_policy(detection: dict, *, today: date, listing_names: Iterable
                 else:
                     put(record, phase, ACTION_REVIEW, "過去の商品で店舗掲載あり、照合が不確実: " + (
                         record.get("ambiguity") or "同名の公式商品が複数"))
+    guard = None
+    if not fetch_complete:
+        guard = INCOMPLETE_FETCH_REASON
+    elif len(out[ACTION_AUTO]) > max_auto:
+        guard = (f"自動登録の候補が一度に{len(out[ACTION_AUTO])}件（上限{max_auto}件）。"
+                 "初回取得や公式ページの変化の可能性があるため確認する")
+    if guard:
+        out[ACTION_REVIEW] += [dict(r, policy=ACTION_REVIEW, policy_reason=guard)
+                               for r in out[ACTION_AUTO]]
+        out[ACTION_AUTO] = []
     for action in ACTIONS:
         out[action].sort(key=lambda r: (r.get("release_date") or "9999", r.get("official_name") or "",
                                         r.get("official_url") or ""))
@@ -960,7 +976,8 @@ def run_check(master_rows: list[dict], *, previous: list[dict] | None = None,
         records = merge_history(previous or [], fetched["records"])
         detection = detect_new_products(records, master_rows)
         policy = registration_policy(detection, today=today, listing_names=listing_names,
-                                     recent_days=recent_days)
+                                     recent_days=recent_days,
+                                     fetch_complete=fetched["status"] == "ok")
     except Exception as exc:  # detection must not break the caller either
         fetched["errors"].append({"product_type": None, "page": None,
                                   "message": f"照合に失敗: {type(exc).__name__}: {exc}"})
