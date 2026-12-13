@@ -1,0 +1,113 @@
+{
+ "result": 1,
+ "errMsg": "",
+ "thisPage": 1,
+ "maxPage": 1,
+ "hitCnt": 8,
+ "products": [
+  {
+   "productTitle": "スペシャルBOX ポケモンセンターサンプル",
+   "productType": "その他の商品",
+   "tumbsImg": "",
+   "releaseDate": "2029年 7月 7日（土）",
+   "priceTxt": "100円（税込）",
+   "description": "",
+   "beginnerFlg": 0,
+   "storesAvailable": "",
+   "link_cardList": "",
+   "link_detailPage": "",
+   "link_pokemonCenter": ""
+  },
+  {
+   "productTitle": "スペシャルカードセット ダミーex",
+   "productType": "その他の商品",
+   "tumbsImg": "",
+   "releaseDate": "2029年 1月 5日（金）",
+   "priceTxt": "100円（税込）",
+   "description": "",
+   "beginnerFlg": 0,
+   "storesAvailable": "",
+   "link_cardList": "",
+   "link_detailPage": "/ex/zz3/#anchor-release",
+   "link_pokemonCenter": ""
+  },
+  {
+   "productTitle": "ジャンボカードコレクション ダミー",
+   "productType": "その他の商品",
+   "tumbsImg": "",
+   "releaseDate": "2020年 2月 2日（日）",
+   "priceTxt": "100円（税込）",
+   "description": "",
+   "beginnerFlg": 0,
+   "storesAvailable": "",
+   "link_cardList": "",
+   "link_detailPage": "/info/900002.html",
+   "link_pokemonCenter": ""
+  },
+  {
+   "productTitle": "エネルギーパック 草エネルギー",
+   "productType": "その他の商品",
+   "tumbsImg": "",
+   "releaseDate": "2019年 1月 1日（火）",
+   "priceTxt": "100円（税込）",
+   "description": "",
+   "beginnerFlg": 0,
+   "storesAvailable": "",
+   "link_cardList": "",
+   "link_detailPage": "",
+   "link_pokemonCenter": ""
+  },
+  {
+   "productTitle": "ポケモンカードゲーム Example",
+   "productType": "その他の商品",
+   "tumbsImg": "",
+   "releaseDate": "2028年 3月 3日（金）",
+   "priceTxt": "100円（税込）",
+   "description": "",
+   "beginnerFlg": 0,
+   "storesAvailable": "",
+   "link_cardList": "",
+   "link_detailPage": "/ex/example/",
+   "link_pokemonCenter": ""
+  },
+  {
+   "productTitle": "コレクションファイルセット ダミー",
+   "productType": "その他の商品",
+   "tumbsImg": "",
+   "releaseDate": "2028年 1月 1日（土）",
+   "priceTxt": "100円（税込）",
+   "description": "",
+   "beginnerFlg": 0,
+   "storesAvailable": "",
+   "link_cardList": "",
+   "link_detailPage": "/info/900003.html",
+   "link_pokemonCenter": ""
+  },
+  {
+   "productTitle": "スペシャルBOX テスト&amp;サンプルピカチュウ",
+   "productType": "その他の商品",
+   "tumbsImg": "",
+   "releaseDate": "2016年 6月 6日（月）",
+   "priceTxt": "100円（税込）",
+   "description": "",
+   "beginnerFlg": 0,
+   "storesAvailable": "",
+   "link_cardList": "",
+   "link_detailPage": "",
+   "link_pokemonCenter": ""
+  },
+  {
+   "productTitle": "99th ANNIVERSARY COLLECTION スペシャルセット",
+   "productType": "その他の商品",
+   "tumbsImg": "",
+   "releaseDate": "2095年10月10日（月）",
+   "priceTxt": "100円（税込）",
+   "description": "",
+   "beginnerFlg": 0,
+   "storesAvailable": "",
+   "link_cardList": "",
+   "link_detailPage": "/ex/99th/products/#anchor-box-1",
+   "link_pokemonCenter": ""
+  }
+ ]
+}

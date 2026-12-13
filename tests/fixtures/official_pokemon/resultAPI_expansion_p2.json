@@ -1,0 +1,48 @@
+{
+ "result": 1,
+ "errMsg": "",
+ "thisPage": 2,
+ "maxPage": 2,
+ "hitCnt": 7,
+ "products": [
+  {
+   "productTitle": "第1弾拡張パック",
+   "productType": "拡張パック",
+   "tumbsImg": "",
+   "releaseDate": "2001年 3月 3日（土）",
+   "priceTxt": "100円（税込）",
+   "description": "",
+   "beginnerFlg": 0,
+   "storesAvailable": "",
+   "link_cardList": "",
+   "link_detailPage": "",
+   "link_pokemonCenter": ""
+  },
+  {
+   "productTitle": "コンセプトパック「サンプル　コレクション」",
+   "productType": "拡張パック",
+   "tumbsImg": "",
+   "releaseDate": "2015年 2月 2日（月）",
+   "priceTxt": "100円（税込）",
+   "description": "",
+   "beginnerFlg": 0,
+   "storesAvailable": "",
+   "link_cardList": "",
+   "link_detailPage": "",
+   "link_pokemonCenter": ""
+  },
+  {
+   "productTitle": "拡張パック「ミラーゼロ」",
+   "productType": "拡張パック",
+   "tumbsImg": "",
+   "releaseDate": "2029年 1月 5日（金）",
+   "priceTxt": "100円（税込）",
+   "description": "",
+   "beginnerFlg": 0,
+   "storesAvailable": "",
+   "link_cardList": "",
+   "link_detailPage": "/ex/zz3",
+   "link_pokemonCenter": ""
+  }
+ ]
+}
