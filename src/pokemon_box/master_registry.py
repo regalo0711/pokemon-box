@@ -130,6 +130,54 @@ def parser_recency(rec: dict) -> str:
 
 RECENT_DAYS = 120
 MAX_AUTO_PER_RUN = 5
+# A product first seen only after its release (an official fetch that failed
+# for days, a delayed run) is still registered automatically when
+# ``recent_auto_problem`` finds nothing against it and it was released at
+# most this many days ago; older recent products stay on the review list.
+RECENT_AUTO_DAYS = 30
+CONFIRMED_DATE_STATUS = ("確定", "confirmed")
+
+
+def series_prefix(code: str) -> str:
+    """Leading letters of a series code: OP-14 → OP, PRB-02 → PRB, M2a → M, SV9a → SV."""
+    found = re.match(r"[A-Z]+", str(code or "").strip().upper())
+    return found.group(0) if found else ""
+
+
+def recent_auto_problem(*, released: date | None, status, today: date, code: str,
+                        known_prefixes, approved=(), certain: bool = True,
+                        fetch_complete: bool = True, similar=()) -> str:
+    """Why a product released before ``today`` (JST) may NOT be registered
+    automatically; "" when it may.  One rule for both parsers and the planner:
+    ALL of — the fetch was complete; the official release date is a confirmed
+    full date (never 予定/未定/a month or season, even if it has passed);
+    released at most RECENT_AUTO_DAYS days ago; category and master match are
+    certain (``certain``); the record has an exact series code; no other
+    official record or master product looks alike (``similar``); and the code's
+    prefix already exists in 商品マスタ (or the code/prefix is approved in
+    「自動登録の承認」) — the first product of a new series is checked once."""
+    if not fetch_complete:
+        return "公式一覧の取得が不完全なため自動登録しない"
+    if released is None or str(status or "").strip().lower() not in CONFIRMED_DATE_STATUS:
+        return f"発売日が確定日ではない（{status or '不明'}）。確認してから登録"
+    days = (today - released).days
+    if days > RECENT_AUTO_DAYS:
+        return (f"発売済み（発売日 {released.isoformat()}、{days}日前。発売後の自動登録は"
+                f"{RECENT_AUTO_DAYS}日以内のみ）。確認してから登録")
+    if not certain:
+        return "発売済みで、分類または商品マスタとの照合が確実でない"
+    if not code:
+        return "発売済みで型番がない（型番で同定できない）。確認してから登録"
+    similar = sorted({s for s in similar if s})
+    if similar:
+        return "発売済みで、似た公式商品・既存商品あり: " + "、".join(similar)
+    prefix = series_prefix(code)
+    approved = {str(a).upper() for a in approved or ()}
+    if prefix not in set(known_prefixes or ()) and not ({prefix, code.upper(),
+                                                         code.upper().replace("-", "")} & approved):
+        return (f"発売済みで、新しい型番系列（{prefix or code}）の最初の商品。"
+                "BOX買取の対象か一度確認する")
+    return ""
 # official_pokemon policies → actions here.  store_listed: the parser found
 # one exact, unique store listing (registered); official_only: a past product
 # no store lists (never registered, never on the review list).
@@ -145,8 +193,10 @@ def registration_action(rec: dict, now: datetime, recent_days: int = RECENT_DAYS
     The parser's own decision (``registration`` = {action, reason}) wins; the
     same stateless rule is applied here for a record without one:
     upcoming (release ≥ today JST) → auto; recent (≤ ``recent_days`` before)
-    → review; older → store_only (registered only when a store lists it);
-    no confirmed date → review.  A parser 「past」 flag → store_only."""
+    → auto only if ``recent_auto_problem`` finds nothing (checked in ``plan``),
+    else review; older → store_only (registered only when a store lists it);
+    no confirmed date → review.
+    A parser 「past」 flag → store_only."""
     given = rec.get("registration")  # official_onepiece.detect_new_products
     if isinstance(given, dict) and given.get("action") in ("auto", "review", "store_only", "none"):
         return given["action"], str(given.get("reason") or "")
@@ -163,7 +213,9 @@ def registration_action(rec: dict, now: datetime, recent_days: int = RECENT_DAYS
     if released >= today:
         return "auto", f"これから発売（発売日 {released.isoformat()}）"
     if (today - released).days <= recent_days:
-        return "review", f"発売済み（発売日 {released.isoformat()}、{recent_days}日以内）。確認してから登録"
+        # Tentative: ``plan`` decides with the one recent rule
+        # (recent_auto_problem: e.g. more than RECENT_AUTO_DAYS → review).
+        return "auto", f"発売後に検知（発売日 {released.isoformat()}）"
     return "store_only", f"過去の商品（発売日 {released.isoformat()}）。店舗の掲載があるときだけ登録"
 
 
@@ -497,6 +549,45 @@ def match_official(rec: dict, index: MasterIndex, shared_urls: frozenset = froze
         return Decision(rec, "needs_review", "似た名前の既存商品あり: " + "、".join(near),
                         game=game, kind=kind)
     return Decision(rec, "new", "", game=game, kind=kind)
+
+
+def _upcoming_undated(rec: dict, released: date | None) -> bool:
+    """A parser's auto for a product without a date that is not yet released
+    (Pokémon 「発売日未定」 without a year): the upcoming rule, not the recent one."""
+    return released is None and rec.get("release_phase") == "upcoming"
+
+
+def _known_prefixes(index: MasterIndex, decisions: list) -> dict[str, set]:
+    """Series-code prefixes already in 商品マスタ, per game: codes of master
+    rows (name or 備考 型番) and codes of official records that matched an
+    existing master product in this check (Pokémon rows carry no code)."""
+    out: dict[str, set] = defaultdict(set)
+    for (game, _, code) in index.by_series:
+        if series_prefix(code):
+            out[game].add(series_prefix(code))
+    for d in decisions:
+        if d.outcome == "existing" and d.game:
+            prefix = series_prefix(series_code(d.record.get("series_code") or "", d.game))
+            if prefix:
+                out[d.game].add(prefix)
+    return out
+
+
+def _similar_official(d: Decision, decisions: list) -> list[str]:
+    """Other official records of this check (same game, not excluded) with the
+    same series code or a name equal to / containing / contained in this one."""
+    code = series_code(d.record.get("series_code") or "", d.game)
+    mine = {k for k in (_key(n) for n in _record_names(d.record)) if len(k) >= 3}
+    found = []
+    for other in decisions:
+        if other is d or other.outcome in ("excluded", "duplicate") \
+                or (other.record.get("game") or other.game) != d.game:
+            continue
+        theirs = {k for k in (_key(n) for n in _record_names(other.record)) if len(k) >= 3}
+        same_code = code and series_code(other.record.get("series_code") or "", d.game) == code
+        if same_code or any(a == b or a in b or b in a for a in mine for b in theirs):
+            found.append(other.record.get("short_name") or other.record.get("official_name") or "?")
+    return found
 
 
 def _near_duplicates(keys: list[str], game: str, kind: str, index: MasterIndex) -> list[str]:
@@ -871,8 +962,27 @@ def plan(master_rows: list[list], *, official_records=(), listings=(), enabled: 
     # Past vs new (see ``registration_action``); an approved series code
     # turns a review into a registration (never an incomplete fetch).
     approved = {a for a in (approval_key(x) for x in approved_codes) if a}
+    today = now.astimezone(_JST).date()
+    known_prefixes = _known_prefixes(index, decisions)
     for d in auto:
         action, why = registration_action(d.record, now, recent_days)
+        released = _official_date(d.record)
+        if action == "auto" and d.record.get("policy") != "store_listed" \
+                and (released is None or released < today) \
+                and not _upcoming_undated(d.record, released):
+            # Released already (first seen late): the one recent rule decides.
+            problem = recent_auto_problem(
+                released=released, status=d.record.get("release_date_status"), today=today,
+                code=series_code(d.record.get("series_code") or "", d.game),
+                known_prefixes=known_prefixes.get(d.game, set()), approved=approved,
+                certain=True, fetch_complete=not d.record.get("fetch_incomplete"),
+                similar=_similar_official(d, decisions))
+            if problem:
+                action, why = "review", problem
+            else:
+                why = (f"発売後に検知（発売日 {released.isoformat()}、{(today - released).days}日前）。"
+                       "確定日・型番・既存系列・類似なしのため自動登録")
+                d.method = "新規（発売後の検知）"
         if d.record.get("fetch_incomplete"):
             # A list that did not load completely never registers anything,
             # whatever the parser decided and whatever was approved.

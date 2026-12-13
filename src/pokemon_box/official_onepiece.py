@@ -32,6 +32,7 @@ import urllib.request
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
+from .master_registry import recent_auto_problem
 from .normalize import loose_match_key, normalize_name
 from .sheet_schema import MASTER_COLUMNS
 
@@ -539,7 +540,11 @@ def _master_names(view: dict) -> set[str]:
 #   upcoming : release_date >= run date (JST)          -> auto
 #              (review instead when 商品マスタ has no product of that series
 #               prefix yet: the first product of a new line is checked once)
-#   recent   : run date - RECENT_DAYS <= release_date < run date -> review
+#   recent   : run date - RECENT_DAYS <= release_date < run date
+#              -> auto when master_registry.recent_auto_problem finds nothing
+#                 (confirmed date, <= RECENT_AUTO_DAYS ago, series code with a
+#                 prefix already in 商品マスタ, no similar official record),
+#                 else review
 #   past     : release_date < run date - RECENT_DAYS   -> store_only
 #              (registered only when a store lists it; master_registry does that)
 #   undated  : 発売日 未定/不明                          -> review
@@ -577,7 +582,29 @@ def release_window(release_date: str | None, run_date: date) -> str:
     return "past"
 
 
-def _registration(entry: dict, bucket: str, run_date: date, master_prefixes: set) -> dict:
+def _similar(entry: dict, entries: list[dict]) -> list[str]:
+    """Other official records (not excluded) with the same series code or a
+    name equal to / containing / contained in this one."""
+    record = entry["record"]
+    code = record.get("series_code")
+    keys = {k for k in (loose_match_key(n) for n in (record.get("official_name"),
+                                                      record.get("short_name")) if n) if len(k) >= 3}
+    found = []
+    for other in entries:
+        if other is entry:
+            continue
+        theirs = other["record"]
+        names = {k for k in (loose_match_key(n) for n in (theirs.get("official_name"),
+                                                          theirs.get("short_name")) if n)
+                 if len(k) >= 3}
+        if (code and theirs.get("series_code") == code) or any(
+                a == b or a in b or b in a for a in keys for b in names):
+            found.append(theirs.get("short_name") or theirs.get("official_name") or "?")
+    return found
+
+
+def _registration(entry: dict, bucket: str, run_date: date, master_prefixes: set,
+                  similar=(), fetch_ok: bool = True) -> dict:
     record = entry["record"]
     window = release_window(record.get("release_date"), run_date)
     out = {"action": "none", "reason": "", "release_window": window}
@@ -595,8 +622,17 @@ def _registration(entry: dict, bucket: str, run_date: date, master_prefixes: set
         else:
             out.update(action="auto", reason=f"これから発売（発売日 {record['release_date']}）")
     elif window == "recent":
-        out.update(action="review", reason=(f"発売済み（発売日 {record['release_date']}、"
-                                            f"{RECENT_DAYS}日以内）。確認してから登録"))
+        # First seen after its release: master_registry's one recent rule.
+        problem = recent_auto_problem(
+            released=date.fromisoformat(record["release_date"]),
+            status=record.get("release_date_status"), today=run_date,
+            code=record.get("series_code") or "", known_prefixes=master_prefixes,
+            fetch_complete=fetch_ok, similar=similar)
+        if problem:
+            out.update(action="review", reason=problem)
+        else:
+            out.update(action="auto", reason=(f"発売後に検知（発売日 {record['release_date']}）。"
+                                              "確定日・型番・既存系列・類似なし"))
     elif window == "past":
         out.update(action="store_only", reason=(f"過去の商品（発売日 {record['release_date']}）。"
                                                 "店舗の掲載があるときだけ登録"))
@@ -690,9 +726,12 @@ def detect_new_products(records: list[dict], master_rows: list[dict], *,
         checked = [r.get("last_checked") for r in records if r.get("last_checked")]
         run_date = run_date_of(max(checked) if checked else None)
     master_prefixes = {c.split("-")[0] for m in masters for c in m["codes"]}
+    others = [e for bucket in ("new", "known", "ambiguous") for e in out[bucket]]
     for bucket, entries in out.items():
         for entry in entries:
-            entry["registration"] = _registration(entry, bucket, run_date, master_prefixes)
+            entry["registration"] = _registration(
+                entry, bucket, run_date, master_prefixes, fetch_ok=fetch_ok,
+                similar=_similar(entry, others) if bucket == "new" else ())
     auto = [e for e in out["new"] if e["registration"]["action"] == "auto"]
     guard = None
     if not fetch_ok:

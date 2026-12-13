@@ -466,9 +466,16 @@ class PastVsNewPolicyTest(unittest.TestCase):
         result = plan(master(), official_records=[rec], now=NOW)
         self.assertEqual(result["official"]["needs_review"][0]["reason"],
                          "新しい型番系列（X）の最初の商品")
-        rec = self.op("OP-28", "昔", "2025-01-01", registration={"action": "auto", "reason": "x"})
+        rec = self.op("OP-30", "未来", "2027-02-27", registration={"action": "auto", "reason": "x"})
         self.assertEqual(outcomes(plan(master(), official_records=[rec], now=NOW)),
-                         {"auto_register": ["昔【OP-28】"]})
+                         {"auto_register": ["未来【OP-30】"]})
+        # A parser auto for a product released long ago is checked by the
+        # one recent rule here (released > RECENT_AUTO_DAYS ago → review).
+        rec = self.op("OP-28", "昔", "2025-01-01", registration={"action": "auto", "reason": "x"},
+                      release_date_status="確定")
+        result = plan(master(), official_records=[rec], now=NOW)
+        self.assertEqual(outcomes(result), {"needs_review": ["昔【OP-28】"]})
+        self.assertIn("30日以内のみ", result["official"]["needs_review"][0]["reason"])
 
     def test_unknown_condition_listing_neither_registers_nor_becomes_an_alias(self):
         rec = official("拡張パック「ニューワールド」", "ニューワールド", recency="past")
@@ -490,6 +497,75 @@ class PastVsNewPolicyTest(unittest.TestCase):
                                             "needs_review": ["リセント"],
                                             "not_listed": ["オフィシャル"]})
         self.assertEqual(result["official"]["needs_review"][0]["reason"], "理由 review")
+
+    # --- the one recent rule (recent_auto_problem) in the planner ----------------
+    def recent(self, code, name, day="2026-12-03", **kw):
+        kw.setdefault("release_date_status", "確定")
+        return self.op(code, name, day, **kw)
+
+    def test_first_seen_ten_days_after_release_is_auto(self):
+        # 2026-12-03 release, the official fetch failed until 2026-12-13.
+        for given in ({}, {"registration": {"action": "auto", "reason": "parser"}}):
+            result = plan(master(), official_records=[self.recent("OP-15", "夜明け", **given)],
+                          now=NOW, enabled=True)
+            self.assertEqual(outcomes(result), {"auto_register": ["夜明け【OP-15】"]}, given)
+            self.assertEqual(len(result["master_appends"]), 1)
+            self.assertEqual(result["official"]["auto_register"][0]["method"], "新規（発売後の検知）")
+
+    def test_recent_rule_review_branches(self):
+        cases = {
+            "31日前": self.recent("OP-15", "夜明け", "2026-11-12"),
+            "未定": self.recent("OP-15", "夜明け", "", release_date_status="未定"),
+            "新しい型番系列（PEB）": self.recent("PEB-01", "夢の一枚"),
+            "取得が不完全": self.recent("OP-15", "夜明け", fetch_incomplete=True),
+        }
+        for want, rec in cases.items():
+            result = plan(master(), official_records=[rec], now=NOW)
+            self.assertEqual(list(outcomes(result)), ["needs_review"], want)
+            self.assertIn(want, result["official"]["needs_review"][0]["reason"], want)
+        # exactly RECENT_AUTO_DAYS before: still auto
+        self.assertEqual(list(outcomes(plan(master(), official_records=[
+            self.recent("OP-15", "夜明け", "2026-11-13")], now=NOW))), ["auto_register"])
+
+    def test_recent_near_duplicate_of_another_official_record_is_review(self):
+        recs = [self.recent("OP-15", "夜明け"), self.recent("OP-16", "夜明けの海")]
+        result = plan(master(), official_records=recs, now=NOW)
+        self.assertEqual(outcomes(result), {"needs_review": ["夜明け【OP-15】", "夜明けの海【OP-16】"]})
+        self.assertTrue(all("似た公式商品" in d["reason"] for d in result["official"]["needs_review"]))
+
+    def test_recent_first_of_series_is_auto_once_approved(self):
+        result = plan(master(), official_records=[self.recent("PEB-01", "夢の一枚")], now=NOW,
+                      approved_codes=["PEB"])
+        self.assertEqual(outcomes(result), {"auto_register": ["夢の一枚【PEB-01】"]})
+
+    def test_recent_pokemon_box_needs_a_known_series_prefix(self):
+        new = official("拡張パック「ニューダミー」", "ニューダミー", release_date="2026-12-03",
+                       series_code="TS2")
+        known = official("拡張パック「ムニキスゼロ」", "ムニキスゼロ", release_date="2026-10-01",
+                         series_code="TS1")
+        self.assertEqual(outcomes(plan(master(), official_records=[new, known], now=NOW)),
+                         {"auto_register": ["ニューダミー"], "existing": ["ムニキスゼロ"]})
+        result = plan(master(), official_records=[new], now=NOW)
+        self.assertIn("新しい型番系列（TS）", result["official"]["needs_review"][0]["reason"])
+        nocode = dict(new, series_code=None)
+        result = plan(master(), official_records=[nocode, known], now=NOW)
+        self.assertIn("型番がない", result["official"]["needs_review"][0]["reason"])
+
+    def test_recent_autos_count_toward_the_per_run_cap(self):
+        names = ["あかつき", "いなずま", "うずしお", "えんばん", "おおぞら", "かげろう"]
+        recs = [self.recent(f"OP-{20 + n}", name) for n, name in enumerate(names)]
+        result = plan(master(), official_records=recs, now=NOW)
+        self.assertEqual(len(result["official"]["needs_review"]), 6)
+        self.assertTrue(all("上限" in d["reason"] for d in result["official"]["needs_review"]))
+        result = plan(master(), official_records=recs[:5], now=NOW)
+        self.assertEqual(len(result["official"]["auto_register"]), 5)
+
+    def test_past_back_catalogue_is_never_registered_in_bulk(self):
+        recs = [self.recent(f"OP-{20 + n}", f"むかし{n:02d}", "2025-0%d-01" % (1 + n % 9))
+                for n in range(30)]
+        result = plan(master(), official_records=recs, now=NOW, enabled=True)
+        self.assertEqual(list(outcomes(result)), ["not_listed"])
+        self.assertEqual(result["master_appends"], [])
 
     def test_first_of_a_new_series_needs_an_approval(self):
         peb = official("プレミアムエクストラブースター 夢の一枚【PEB-01】", "夢の一枚【PEB-01】",

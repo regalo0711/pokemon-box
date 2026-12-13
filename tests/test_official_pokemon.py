@@ -491,6 +491,69 @@ class PolicyTest(unittest.TestCase):
         self.assertEqual(op.listing_names_from_collected(data), ["X セット", "X セット"])
 
 
+def coded(title, released, code):
+    return dict(item(title, released, "expansion"), series_code=code)
+
+
+class RecentAutoRuleTest(unittest.TestCase):
+    """A BOX first seen after its release (fetch failed / run late): auto only
+    under master_registry.recent_auto_problem, else review."""
+    KNOWN = ("拡張パック「アルファフレイム」", "2026年10月 2日（金）", "TS1")  # in MASTER
+
+    def got(self, records, **kw):
+        detection = op.detect_new_products(records, MASTER)
+        result = op.registration_policy(detection, today=TODAY, **kw)
+        return {r["official_name"]: (r["policy"], r["policy_reason"])
+                for action in op.ACTIONS for r in result[action]}
+
+    def test_first_seen_ten_days_after_release_is_auto(self):
+        # The official fetch failed for 10 days: first seen on 2026-12-13.
+        got = self.got([coded(*self.KNOWN), coded("拡張パック「ニューダミー」", "2026年12月 3日（木）", "TS2")])
+        self.assertEqual(got["拡張パック「アルファフレイム」"][0], "known")
+        self.assertEqual(got["拡張パック「ニューダミー」"][0], "auto_register")
+        self.assertIn("発売後に検知", got["拡張パック「ニューダミー」"][1])
+
+    def test_released_more_than_recent_auto_days_ago_is_review(self):
+        got = self.got([coded(*self.KNOWN), coded("拡張パック「ニューダミー」", "2026年11月12日（木）", "TS2")])
+        self.assertEqual(got["拡張パック「ニューダミー」"][0], "review")   # 31 days
+        self.assertIn("31日前", got["拡張パック「ニューダミー」"][1])
+        got = self.got([coded(*self.KNOWN), coded("拡張パック「ニューダミー」", "2026年11月13日（金）", "TS2")])
+        self.assertEqual(got["拡張パック「ニューダミー」"][0], "auto_register")  # exactly 30 days
+
+    def test_first_of_a_series_is_review(self):
+        got = self.got([coded("拡張パック「ニューダミー」", "2026年12月 3日（木）", "TS2")])
+        self.assertEqual(got["拡張パック「ニューダミー」"][0], "review")
+        self.assertIn("新しい型番系列（TS）", got["拡張パック「ニューダミー」"][1])
+
+    def test_passed_planned_date_is_review(self):
+        got = self.got([coded(*self.KNOWN), coded("拡張パック「ニューダミー」", "2026年12月 3日発売予定", "TS2")])
+        self.assertEqual(got["拡張パック「ニューダミー」"][0], "review")
+
+    def test_near_duplicate_official_records_are_review(self):
+        got = self.got([coded(*self.KNOWN), coded("拡張パック「ニューダミー」", "2026年12月 3日（木）", "TS2"),
+                        coded("拡張パック「ニューダミーex」", "2026年12月 3日（木）", "TS3")])
+        self.assertEqual({got["拡張パック「ニューダミー」"][0], got["拡張パック「ニューダミーex」"][0]},
+                         {"review"})
+        self.assertIn("似た公式商品", got["拡張パック「ニューダミー」"][1])
+
+    def test_without_series_code_or_with_incomplete_fetch_is_review(self):
+        got = self.got([coded(*self.KNOWN), coded("拡張パック「ニューダミー」", "2026年12月 3日（木）", None)])
+        self.assertIn("型番がない", got["拡張パック「ニューダミー」"][1])
+        got = self.got([coded(*self.KNOWN), coded("拡張パック「ニューダミー」", "2026年12月 3日（木）", "TS2")],
+                       fetch_complete=False)
+        self.assertEqual(got["拡張パック「ニューダミー」"],
+                         ("review", op.INCOMPLETE_FETCH_REASON))
+
+    def test_recent_autos_count_toward_the_per_run_cap(self):
+        records = [coded(*self.KNOWN)] + [
+            coded(f"拡張パック「ベツモノ{chr(0x30A2 + 2 * n)}{chr(0x30AB + 2 * n)}」",
+                  "2026年12月 3日（木）", f"TS{n + 2}") for n in range(op.MAX_AUTO_PER_RUN + 1)]
+        got = self.got(records)
+        actions = [v[0] for k, v in got.items() if "アルファ" not in k]
+        self.assertEqual(actions, ["review"] * (op.MAX_AUTO_PER_RUN + 1))
+        self.assertTrue(all("上限" in v[1] for k, v in got.items() if "アルファ" not in k))
+
+
 class DailyFetchTest(unittest.TestCase):
     def test_daily_fetch_uses_date_lower_of_the_review_window(self):
         calls = []
