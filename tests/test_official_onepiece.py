@@ -4,7 +4,7 @@ from datetime import date
 from pathlib import Path
 
 from pokemon_box.official_onepiece import (
-    RECORD_FIELDS, build_record, canonical_url, classify, classify_with_basis, detect_new_products,
+    RECORD_FIELDS, build_record, daily_check, canonical_url, classify, classify_with_basis, detect_new_products,
     MAX_AUTO_PER_RUN, RECENT_DAYS, fetch_official_products, merge_seen, release_window, run_date_of, parse_detail_page, parse_list_page, parse_release,
     parse_series_codes, short_name_of, summarize, url_slug)
 
@@ -402,6 +402,31 @@ class PastVsNewPolicyTests(unittest.TestCase):
         fetched = {"ok": True, "error": None, "records": self.records}
         summary = summarize(fetched, detect_new_products(self.records, MASTER))
         self.assertEqual((summary["auto"], summary["review"], summary["store_only"]), (2, 1, 0))
+
+
+
+class DailyCheckTests(unittest.TestCase):
+    def test_boosters_only_and_few_requests(self):
+        calls = []
+        result = daily_check(MASTER, opener=pages_opener(
+            {1: "list_boosters_p1.html", 2: "list_boosters_p2.html"}, calls), now=NOW, sleep=lambda s: None)
+        self.assertTrue(result["ok"], result["error"])
+        self.assertEqual(result["requests"], 2)
+        self.assertTrue(all("subcategory=boosters" in url for url in calls))
+        self.assertEqual((result["summary"]["auto"], result["summary"]["review"]), (2, 1))
+
+    def test_failure_is_a_result_and_never_auto(self):
+        def opener(url, timeout):
+            if url.endswith("page=2"):
+                raise OSError("reset")
+            return fixture("list_boosters_p1.html")
+        result = daily_check(MASTER, opener=opener, now=NOW, sleep=lambda s: None)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["summary"]["auto"], 0)
+        down = daily_check(MASTER, opener=lambda u, t: (_ for _ in ()).throw(OSError("down")),
+                           now=NOW, sleep=lambda s: None)
+        self.assertFalse(down["ok"])
+        self.assertEqual(down["requests"], 1)
 
 
 if __name__ == "__main__":

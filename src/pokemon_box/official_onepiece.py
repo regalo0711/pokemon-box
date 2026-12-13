@@ -393,7 +393,7 @@ def fetch_official_products(subcategory: str = "boosters", *, opener=None, delay
     """
     now = now or _now_iso()
     result = {"ok": False, "error": None, "subcategory": subcategory, "pages_fetched": 0,
-              "listed": 0, "records": [], "fetched_at": now}
+              "requests": 0, "listed": 0, "records": [], "fetched_at": now}
     try:
         if subcategory not in SUBCATEGORIES:
             result["error"] = f"未対応の分類: {subcategory}"
@@ -408,6 +408,7 @@ def fetch_official_products(subcategory: str = "boosters", *, opener=None, delay
             if page > 1:
                 sleep(delay)
             url = LIST_URL.format(subcategory=subcategory, page=page)
+            result["requests"] += 1
             try:
                 page_html = opener(url, timeout)
             except (urllib.error.URLError, OSError, ValueError) as exc:
@@ -444,6 +445,32 @@ def fetch_official_products(subcategory: str = "boosters", *, opener=None, delay
         result["ok"] = False
         result["error"] = f"想定外のエラー: {type(exc).__name__}: {exc}"
     return result
+
+
+DAILY_MAX_PAGES = 5   # boosters index is 3 pages (2026-12); stop well before "all" (16)
+
+
+def daily_check(master_rows: list[dict], *, opener=None, delay: float = 3.0,
+                now: str | None = None, sleep=time.sleep,
+                previous: list[dict] | None = None, raw_dir: str | Path | None = None) -> dict:
+    """Cheap daily check: the ブースター index only (about 3 requests, no detail
+    pages), then new-product detection with the past-vs-new policy.  Never
+    raises.  Returns {"ok", "error", "requests", "fetch", "detection",
+    "summary"}; a failed or partial fetch still returns, with every auto
+    candidate turned into review."""
+    fetched = fetch_official_products("boosters", opener=opener, delay=delay,
+                                      max_pages=DAILY_MAX_PAGES, now=now, sleep=sleep,
+                                      previous=previous, raw_dir=raw_dir)
+    try:
+        detection = detect_new_products(fetched["records"], master_rows,
+                                        run_date=run_date_of(fetched["fetched_at"]),
+                                        fetch_ok=bool(fetched["ok"]))
+    except Exception as exc:  # noqa: BLE001 - never raise into the pipeline
+        detection = {"new": [], "known": [], "ambiguous": [], "excluded": []}
+        fetched = dict(fetched, ok=False,
+                       error=f"照合で想定外のエラー: {type(exc).__name__}: {exc}")
+    return {"ok": fetched["ok"], "error": fetched["error"], "requests": fetched.get("requests", 0),
+            "fetch": fetched, "detection": detection, "summary": summarize(fetched, detection)}
 
 
 # ------------------------------------------------------------ new detection
