@@ -373,9 +373,23 @@ class PolicyTest(unittest.TestCase):
                  "2026年 8月15日（土）": "recent",   # exactly 120 days before
                  "2026年 8月14日（金）": "past",     # 121 days before
                  "2027年春発売予定": "upcoming", "発売日未定": "upcoming",
-                 "2021年冬ごろ発送予定": "unknown", "": "unknown"}
+                 "2021年冬ごろ発送予定": "past", "": "unknown",
+                 # a planned date that has passed is judged by that date
+                 "2026年12月20日発売予定": "upcoming", "2026年12月下旬発売予定": "upcoming",
+                 "2026年12月11日発売予定": "recent", "2026年11月発売予定": "recent",
+                 "2026年3月7日発売予定": "past", "2026年3月下旬発売予定": "past",
+                 "2026年秋発売予定": "recent", "2026年冬発売予定": "upcoming",
+                 "2026年発売予定": "upcoming"}
         for text, want in cases.items():
             self.assertEqual(op.release_phase(item("スペシャルセット ダミー", text), TODAY), want, text)
+
+    def test_passed_planned_date_is_never_auto(self):
+        for text in ("2026年3月7日発売予定", "2026年12月11日発売予定", "2026年11月下旬発売予定"):
+            records = [item("スターターセットTEST 予定のダミーex", text)]
+            got = self.policy(records)["スターターセットTEST 予定のダミーex"]
+            self.assertNotEqual(got[0], "auto_register", text)
+        got = self.policy([item("スターターセットTEST 予定のダミーex", "2027年2月5日発売予定")])
+        self.assertEqual(got["スターターセットTEST 予定のダミーex"], ("auto_register", "upcoming"))
 
     def test_five_outcomes(self):
         records = [item("スターターセットTEST 新しいダミーex", "2027年 2月 5日（金）"),

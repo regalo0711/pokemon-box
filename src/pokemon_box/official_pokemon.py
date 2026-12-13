@@ -825,10 +825,41 @@ def release_phase(record: dict, today: date, recent_days: int = RECENT_DAYS) -> 
             return PHASE_RECENT
         return PHASE_PAST
     if record.get("release_date_status") == STATUS_UNDECIDED:
-        years = [int(y) for y in re.findall(r"(\d{4})\s*年", record.get("release_date_text") or "")]
-        if not years or max(years) >= today.year:
+        latest = _latest_planned_day(record.get("release_date_text") or "")
+        if latest is None:  # no year at all (発売日未定): not released yet
             return PHASE_UPCOMING
+        if latest >= today:
+            return PHASE_UPCOMING
+        # A planned date (予定/上旬/…) that has already passed is judged by
+        # that date like a confirmed one: recent or past, never auto.
+        if latest >= today - timedelta(days=recent_days):
+            return PHASE_RECENT
+        return PHASE_PAST
     return PHASE_UNKNOWN
+
+
+def _latest_planned_day(text: str) -> date | None:
+    """Latest day a planned-date text can mean (2026年3月7日発売予定 -> that
+    day; 2026年3月下旬 -> 3/31; 2026年秋 -> 11/30;
+    2026年冬 -> 2027/2/28; 2026年 -> 12/31), or None without a year.
+    The latest day keeps a passed plan in the recent window as long as
+    possible (review, not official_only)."""
+    value = _clean(text)
+    days = []
+    for y, m, d in _DATE.findall(value):
+        try:
+            days.append(date(int(y), int(m), int(d)))
+        except ValueError:
+            pass
+    for y, m in re.findall(r"(\d{4})\s*年\s*(\d{1,2})\s*月(?!\s*\d{1,2}\s*日)", value):
+        y, m = int(y), int(m)
+        if 1 <= m <= 12:
+            days.append((date(y + (m == 12), m % 12 + 1, 1)) - timedelta(days=1))
+    for y, season in re.findall(r"(\d{4})\s*年(?!\s*\d{1,2}\s*月)\s*(春|夏|秋|冬)?", value):
+        y = int(y)
+        days.append({"春": date(y, 5, 31), "夏": date(y, 8, 31), "秋": date(y, 11, 30),
+                     "冬": date(y + 1, 2, 28)}.get(season, date(y, 12, 31)))
+    return max(days) if days else None
 
 
 def _record_keys(record: dict) -> set:
