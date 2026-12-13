@@ -403,5 +403,143 @@ class Rerun(unittest.TestCase):
         self.assertEqual(by_attempt, {"1": {"publish-failed"}, "2": {"publish"}})
 
 
+
+# --- Round-2 probes (audit I) kept as regression tests ---------------------
+
+class HistoryImportRerun(unittest.TestCase):
+    def test_third_import_after_a_lost_response_writes_nothing(self):
+        from test_history_bulk import FakeBook, do, make_unit
+        book = FakeBook(lose_response_at=1)
+        units = [make_unit("48742159859"),
+                 make_unit("48759352229", at="2026-12-11T10:00:00+09:00")]
+        do(units, book, apply=True)
+        do(units, book, apply=True)
+        third = do(units, book, apply=True)
+        self.assertEqual(third["write_requests"], 0)
+        self.assertTrue(third["verify"]["ok"])
+
+
+class OfficialPolicy(unittest.TestCase):
+    def _rec(self, n, text):
+        from pokemon_box import official_pokemon as op
+        d, status = op.parse_release_date(text)
+        return {"official_name": f"拡張パック「テスト{n}」", "short_name": f"テスト{n}",
+                "category": "box", "release_date": d, "release_date_status": status,
+                "release_date_text": text, "official_key": f"k{n}"}
+
+    def test_a_past_date_still_labelled_yotei_is_not_auto(self):
+        from datetime import date
+        from pokemon_box import official_pokemon as op
+        policy = op.registration_policy({"new": [self._rec(1, "2026年3月7日発売予定")]},
+                                        today=date(2026, 12, 13))
+        self.assertEqual(policy["auto_register"], [])
+
+    def test_many_auto_candidates_in_one_run_are_capped_like_onepiece(self):
+        from datetime import date
+        from pokemon_box import official_onepiece as oo, official_pokemon as op
+        recs = [self._rec(n, "発売日未定") for n in range(40)]
+        policy = op.registration_policy({"new": recs}, today=date(2026, 12, 13))
+        self.assertLessEqual(len(policy["auto_register"]), oo.MAX_AUTO_PER_RUN)
+
+    def test_onepiece_check_never_raises_on_garbage(self):
+        from pokemon_box import official_onepiece as oo
+        for bad in (lambda u, t: None, lambda u, t: 1 / 0, lambda u, t: "<html></html>"):
+            r = oo.daily_check([], opener=bad, sleep=lambda s: None,
+                               now="2026-12-13T09:00:00+09:00")
+            self.assertFalse(r["ok"])
+
+    def test_pokemon_check_never_raises_on_garbage(self):
+        from datetime import date
+        from pokemon_box import official_pokemon as op
+        for bad in (lambda u: None, lambda u: 1 / 0, lambda u: b"{}", lambda u: b"[]"):
+            r = op.run_check([], opener=bad, sleep=lambda s: None, mode="daily",
+                             today=date(2026, 12, 13))
+            self.assertNotEqual(r["status"], "ok")
+
+
+class OfficialRegistration(unittest.TestCase):
+    def test_approval_never_registers_from_an_incomplete_fetch(self):
+        from datetime import date
+        from pokemon_box import official_onepiece as oo
+        from test_official_check import fetchers, op_record, publish, setup
+        rec = op_record("ZZ-01", "架空")
+        det = oo.detect_new_products([rec], [], run_date=date(2026, 12, 13), fetch_ok=False)
+        self.assertEqual(det["new"][0]["registration"]["action"], "review")
+        client = setup(approval="ZZ")
+        op = {"ok": False, "error": "取得失敗（2ページ目）: URLError", "requests": 2,
+              "fetch": {"ok": False, "records": [rec]}, "detection": det}
+        with contextlib.redirect_stdout(io.StringIO()):
+            result = publish(client, fetch=fetchers(op=op))
+        self.assertEqual(result["official"]["registered"], [])
+
+    def test_switches_absent_never_fetch_or_log(self):
+        from test_api_calls import scenario
+        from test_official_check import LOG as LOG_SHEET, fetchers, log_rows, publish
+        client = scenario()
+        client.column_counts[LOG_SHEET] = 26
+        calls = []
+        result = publish(client, fetch=fetchers(calls=calls))
+        self.assertEqual(calls, [])
+        self.assertFalse(result["official"]["ran"])
+        self.assertEqual([r for r in log_rows(client)
+                          if r[2] in ("公式確認", "設定異常", "新商品", "要確認")], [])
+
+    def test_a_row_inserted_by_staff_between_plan_and_write_is_kept(self):
+        from pokemon_box.export import product_id
+        from pokemon_box.sheet_schema import MASTER_COLUMNS
+        from test_official_check import fetchers, master_by_id, one_piece_result, op_record, \
+            publish, setup
+        client = setup()
+        before = master_by_id(client)
+        original = client.batch_update_values
+        state = {"done": False}
+
+        def racing(data, *a, **k):
+            if not state["done"] and any("商品マスタ" in d["range"] for d in data):
+                state["done"] = True
+                grid = client.grids["商品マスタ"]
+                grid.insert(1, list(grid[1]))    # staff inserts a row at the top
+                idx = header_index(grid[0], MASTER_COLUMNS)
+                grid[1][idx["product_id"]] = product_id(grid[1][idx["game_type"]],
+                                                        grid[1][idx["product_type"]], "てにゅうりょく")
+                grid[1][idx["normalized_name"]] = "てにゅうりょく"
+                grid[1][idx["display_name"]] = "手入力の新規行"
+            return original(data, *a, **k)
+        client.batch_update_values = racing
+        with contextlib.redirect_stdout(io.StringIO()):
+            publish(client, fetch=fetchers(one_piece_result((op_record("OP-19", "応答"), "auto", ""))))
+        self.assertEqual(set(before) - set(master_by_id(client)), set())
+
+
+class LogTrimAndRestore(unittest.TestCase):
+    def test_todays_official_success_marker_survives_a_trim(self):
+        from pokemon_box import sheet_logging as sl
+        logs = [["2026-12-10 09:07", "全店舗", "件数急減", "warning", 0, f"w{n}"] for n in range(900)]
+        logs += [["2026-12-13 09:07", "公式サイト", "公式確認", "success", 0, "ok"]]
+        logs += [["2026-12-13 09:07", "全店舗", "要確認", "warning", 1, f"r{n}"] for n in range(80)]
+        kept = sl._retained_log(logs, 980 - 100)
+        self.assertTrue(any(r[2] == "公式確認" and r[3] == "success" for r in kept))
+
+    def _flip(self, header, value):
+        from pokemon_box.backup import create_backup
+        from test_official_check import LOG as LOG_SHEET, setup
+        client = setup(detect="OFF", register="OFF", approval="")
+        backup = create_backup(client)
+        row = client.grids[LOG_SHEET][0]
+        row[row.index(header) + 1] = value
+        return client, backup
+
+    def test_backup_restores_after_the_official_switches_change(self):
+        from pokemon_box import official_check as oc
+        from pokemon_box.restore import plan_restore
+        for header, value, cell in ((oc.DETECT_HEADER, "ON", "P1"),
+                                    (oc.APPROVAL_HEADER, "EB", "T1"),
+                                    (oc.REGISTER_HEADER, "ON", "R1")):
+            with self.subTest(cell=cell):
+                client, backup = self._flip(header, value)
+                steps = plan_restore(client, backup)
+                self.assertIn(cell, {c["cell"] for c in steps["changes"]})
+
+
 if __name__ == "__main__":
     unittest.main()
