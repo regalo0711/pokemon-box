@@ -37,6 +37,7 @@ from zoneinfo import ZoneInfo
 
 from .sheet_schema import (LOG_SHEET, MASTER_COLUMNS, MASTER_SHEET, SETTINGS_HEADERS,
                            SORT_SETTING_HEADER, SPECS, ComparisonSpec, column_letter)
+from .models import FetchStatus
 from .shops import SHOP_BY_ID
 
 UPDATED_LABEL = "最終更新："
@@ -68,9 +69,11 @@ def store_outcome(runs, summary: dict | None, extra_failed=()) -> tuple[list[str
         if label in errors:
             missing.append(label)
             continue
-        if run.records:
+        # Only error records (nothing usable) is not an update (audit M3).
+        fresh = [r for r in run.records if r.status != FetchStatus.ERROR]
+        if fresh:
             updated.append(label)
-        if run.failures:
+        if run.failures or (run.records and not fresh):
             missing.append(label)
     missing += [label for label in extra_failed if label not in missing]
     return updated, missing

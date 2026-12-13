@@ -47,5 +47,23 @@ class RecordFailureTests(unittest.TestCase):
         self.assertTrue(any(r[2] == "全件取得" for r in logs(client)))
 
 
+class PartialMarkTests(unittest.TestCase):
+    """M3: a store whose records are all errors is not counted as updated."""
+
+    def test_only_error_records_mark_the_store_not_updated(self):
+        from pokemon_box.export import ShopRun
+        from pokemon_box.layout import store_outcome
+        from pokemon_box.models import FetchStatus
+        bad = rec("masai", "ブラックボルト", "シュリンクあり", None, status=FetchStatus.ERROR)
+        good = rec("homura", "ブラックボルト", "シュリンクあり", 9000)
+        mixed = [rec("lounge", "ブラックボルト", "シュリンクなし", 8000),
+                 rec("lounge", "ホワイトフレア", "シュリンクなし", None, status=FetchStatus.ERROR)]
+        updated, missing = store_outcome([ShopRun("masai", [bad], {}, T2),
+                                          ShopRun("homura", [good], {}, T2),
+                                          ShopRun("lounge", mixed, {}, T2)], {})
+        self.assertEqual(updated, ["ホムラ", "ラウンジ"])
+        self.assertEqual(missing, ["マサイ"])
+
+
 if __name__ == "__main__":
     unittest.main()
