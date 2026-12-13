@@ -314,6 +314,21 @@ def restore(client, document: dict, *, discard_changes: bool = False,
                 requests.append({"setDataValidation": {"range": {
                     "sheetId": sid, "startRowIndex": r, "endRowIndex": r + 1,
                     "startColumnIndex": c, "endColumnIndex": c + 1}, "rule": rule}})
+    # The 最終更新 shown under 商品名 belongs to the replaced prices: show that
+    # the sheet was restored instead (format and note only; A1's value stays).
+    from datetime import datetime, timedelta, timezone
+    from .sheet_schema import SPEC_BY_KEY
+    restored = datetime.now(timezone(timedelta(hours=9))).strftime("%Y/%m/%d %H:%M")
+    for spec in {s.sheet: s for s in SPEC_BY_KEY.values()}.values():
+        if spec.sheet in meta and spec.sheet in backup["sheets"]:
+            requests.append({"repeatCell": {
+                "range": {"sheetId": meta[spec.sheet]["sheetId"], "startRowIndex": 0,
+                          "endRowIndex": 1, "startColumnIndex": 0, "endColumnIndex": 1},
+                "cell": {"userEnteredFormat": {"numberFormat": {
+                             "type": "TEXT", "pattern": f'@"\n復元：{restored}"'}},
+                         "note": f"バックアップから復元：{restored}（日本時間）。"
+                                 "価格はバックアップ時点のものです。次の正常な反映で最終更新に戻ります。"},
+                "fields": "userEnteredFormat.numberFormat,note"}})
     client.batch_update(requests)
 
     # 4. Read back: everything restorable must equal the backup.

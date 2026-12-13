@@ -66,7 +66,9 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
             if not store_settings(layout, shop.label)["enabled"]:
                 disabled.add(shop.shop_id)
         except ValueError:
-            pass
+            # 設定異常: the store is not collected, so its kept price must not
+            # stay in 最高値・中央値 either (same as OFF).
+            disabled.add(shop.shop_id)
     runs: list[ShopRun] = []
     outcomes: dict[str, StoreOutcome] = {}
     context = {}

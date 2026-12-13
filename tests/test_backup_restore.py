@@ -364,6 +364,20 @@ class ColumnOrderTests(unittest.TestCase):
         migrate(client)
         self.check_layout(client)
 
+    def test_restore_marks_the_update_time_under_the_product_name_as_restored(self):
+        client = decorated_legacy()
+        document = create_backup(client, now=NOW)
+        migrate(client)
+        restore(client, document, discard_changes=True)
+        stamps = [r["repeatCell"] for r in client.requests
+                  if isinstance(r, dict) and "repeatCell" in r
+                  and "note" in r["repeatCell"]["cell"]]
+        self.assertTrue(stamps)
+        for cell in (s["cell"] for s in stamps):
+            self.assertIn("復元", cell["note"])
+            self.assertTrue(cell["userEnteredFormat"]["numberFormat"]["pattern"].startswith('@"\n復元：'))
+        self.assertEqual(client.grids[COMPARISON_SHEET][0][0], "商品名")
+
 
 class BackupBeforeMigrationTests(unittest.TestCase):
     def test_backup_records_source_and_migration_refuses_if_sheet_changed(self):

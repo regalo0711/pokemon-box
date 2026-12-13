@@ -185,6 +185,18 @@ class OffStoreTests(unittest.TestCase):
         self.assertEqual(row[idx["first_highest"]], 8100)
 
 
+    def test_store_with_an_invalid_settings_row_is_set_aside_too(self):
+        # 「停止」 is neither ON nor OFF: the store is not collected (設定異常),
+        # so its kept price must leave 最高値・中央値 like an OFF store's.
+        set_enabled(self.client, "マサイ", "停止")
+        fakes = {"homura": FakeCollector(self.homura())}
+        out = run_all(self.client, only=("homura", "masai"),
+                      factory=lambda s: fakes[s.shop_id], now=lambda: T2)
+        self.assertEqual(out["stores"]["マサイ"]["state"], "error")
+        row = cells(self.client, "ブラックボルト")
+        self.assertEqual((row["first_highest"], row["first_median"]), (9100, 9100))
+        self.assertEqual(row["masai_first_status"], "stale")
+
 class PriceCapTests(unittest.TestCase):
     """5-3: the 10,000,000-yen cap also holds where prices are aggregated."""
 
