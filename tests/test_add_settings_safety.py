@@ -67,8 +67,11 @@ class AddSettingsSafetyTest(unittest.TestCase):
         self.assertTrue(result["added"])
         self.assertEqual(result["columns_added"], 7)
         self.assertEqual(result["validation_cleared"], ["N1", "O1", "P1", "Q1", "R1", "S1", "T1"])
-        self.assertEqual(row1(client)[14:20], [oc.DETECT_HEADER, "OFF", oc.REGISTER_HEADER,
-                                              "OFF", oc.APPROVAL_HEADER, ""][:len(row1(client)[14:20])])
+        self.assertEqual((row1(client) + [""] * 20)[13:20],
+                         ["", oc.DETECT_HEADER, "OFF", oc.REGISTER_HEADER, "OFF",
+                          oc.APPROVAL_HEADER, ""])
+        self.assertEqual(result["written"]["0,18"], oc.APPROVAL_HEADER)
+        self.assertEqual(result["written"]["0,19"], "")
         self.assertEqual(rules(client), {(0, 12): SORT_RULE, (1, 1): OTHER_RULE})
 
     def test_rerun_on_complete_settings_keeps_on_and_approval_and_writes_nothing(self):
@@ -165,6 +168,51 @@ class AddSettingsSafetyTest(unittest.TestCase):
         self.assertEqual(client.column_counts[LOG], 13)
         self.assertEqual(rules(client), {(0, 12): SORT_RULE, (1, 1): OTHER_RULE})
         self.assertEqual(create_backup(client)["backup"]["sheets"], backup["backup"]["sheets"])
+
+
+class AddSettingsAuditCasesTest(unittest.TestCase):
+    """Cases from the independent audit (担当C)."""
+
+    def test_copies_on_other_rows_of_column_m_are_removed_too(self):
+        client = production_like()
+        rules(client)[(4, 12)] = dict(OTHER_RULE)  # M5
+        result, _ = run_mode(client)
+        self.assertIn("N5", result["validation_cleared"])
+        self.assertIn("T5", result["validation_cleared"])
+        self.assertEqual(rules(client), {(0, 12): SORT_RULE, (1, 1): OTHER_RULE,
+                                         (4, 12): OTHER_RULE})
+
+    def test_only_the_approval_missing_on_a_narrow_sheet(self):
+        client = production_like()
+        client.column_counts[LOG] = 18
+        row1(client)[13:18] = ["", oc.DETECT_HEADER, "ON", oc.REGISTER_HEADER, "ON"]
+        result, _ = run_mode(client)
+        self.assertEqual(result["settings_added"], [oc.APPROVAL_HEADER])
+        self.assertEqual(result["columns_added"], 2)
+        self.assertEqual(client.column_counts[LOG], 20)
+        sw = oc.switches(row1(client))
+        self.assertEqual((sw.detect, sw.register, sw.approved), (True, True, []))
+        self.assertNotIn((0, 18), rules(client))
+        self.assertNotIn((0, 19), rules(client))
+
+    def test_without_the_sort_heading_appended_columns_are_still_cleaned(self):
+        client = production_like()
+        row1(client)[11] = ""  # no 表示順 heading
+        result, _ = run_mode(client)
+        self.assertTrue(result["added"])
+        self.assertEqual({c for (r, c) in rules(client) if r == 0}, {12})
+
+    def test_a_written_cell_changed_by_someone_else_is_reported(self):
+        client = production_like()
+        before = create_backup(client)["backup"]
+        result = oc.add_settings(client)
+        row1(client)[19] = "XYZ"  # T1 edited between the write and the check
+        after = create_backup(client)["backup"]
+        problems = settings_change_problems(before, after, result)
+        self.assertTrue(any(p.startswith("設定・ログ!T1 値") for p in problems), problems)
+        row1(client)[19] = ""
+        self.assertEqual(settings_change_problems(before, create_backup(client)["backup"],
+                                                  result), [])
 
 
 class PublishNeverAddsSettingsTest(unittest.TestCase):

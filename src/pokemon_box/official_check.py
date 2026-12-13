@@ -719,14 +719,16 @@ def add_settings(client) -> dict:
 
     # Copies of the 表示順 dropdown to its right in row 1 (up to T1), and any rule
     # in the columns just appended: never wanted on the settings.
+    # Any row: a rule in N..T equal to the rule of the same row's 表示順 value
+    # column (M) is a copy made by an append (production run #61).
     validation = _validation_cells(client)
     sort_col = row1.index(SORT_HEADER) + 1 if SORT_HEADER in row1 else None
-    sort_rule = validation.get((0, sort_col)) if sort_col is not None else None
     last = max(col + 1 for _, col, _ in SETTING_CELLS)
     stray = sorted(
         (r, c) for (r, c), rule in validation.items()
         if (columns_added and c >= columns)
-        or (r == 0 and sort_rule is not None and rule == sort_rule and sort_col < c <= last))
+        or (sort_col is not None and sort_col < c <= last
+            and validation.get((r, sort_col)) == rule))
     if stray:
         client.batch_update([{"setDataValidation": {"range": {
             "sheetId": sid, "startRowIndex": r, "endRowIndex": r + 1,
@@ -753,6 +755,8 @@ def add_settings(client) -> dict:
     return {"added": bool(missing), "settings_added": [h for h, _, _ in missing],
             "kept": [h for h, _, _ in SETTING_CELLS if h in row1],
             "cells": [d["range"] for d in data], "columns_added": columns_added,
+            "written": {f"0,{col + k}": v for h, col, value in missing
+                        for k, v in enumerate((h, value))},
             "validation_cleared": [f"{column_letter(c)}{r + 1}" for r, c in stray],
             "validation_cleared_keys": [f"{r},{c}" for r, c in stray],
             "reason": "" if changed else "already present"}

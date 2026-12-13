@@ -1014,10 +1014,9 @@ def settings_change_problems(backup: dict, after: dict, result: dict) -> list[st
     from .restore import compare
     from .sheet_schema import column_letter
     before_log, after_log = backup["sheets"][LOG_SHEET], after["sheets"][LOG_SHEET]
-    written = set()
-    for rng in result.get("cells", []):  # 'sheet'!O1:P1
-        first, last = rng.split("!")[1].split(":")
-        written |= {c for c in range(_col_index(first), _col_index(last) + 1)}
+    # The cells the step wrote may differ only to exactly what it wrote.
+    written = {int(k.split(",")[1]): v for k, v in result.get("written", {}).items()}
+    formula_cells = set(before_log["formulas"]) | set(after_log["formulas"])
     problems = []
     rows = max(len(before_log["values"]), len(after_log["values"]))
     for r in range(rows):
@@ -1026,7 +1025,14 @@ def settings_change_problems(backup: dict, after: dict, result: dict) -> list[st
         for c in range(max(len(old), len(new))):
             o = old[c] if c < len(old) else ""
             n = new[c] if c < len(new) else ""
-            if str(o) != str(n) and not (r == 0 and c in written):
+            if f"{r},{c}" in formula_cells:
+                continue  # computed values may change; the formulas are compared below
+            if r == 0 and c in written:
+                if str(n) != str(written[c]):
+                    problems.append(f"{LOG_SHEET}!{column_letter(c)}{r + 1} 値 {n!r}"
+                                    f"（書き込んだ値 {written[c]!r} と違う）")
+                continue
+            if str(o) != str(n):
                 problems.append(f"{LOG_SHEET}!{column_letter(c)}{r + 1} 値 {o!r}→{n!r}")
     cleared = set(result.get("validation_cleared_keys", []))
     old_v, new_v = before_log["data_validation"], after_log["data_validation"]
@@ -1046,14 +1052,6 @@ def settings_change_problems(backup: dict, after: dict, result: dict) -> list[st
     if before_log["formulas"] != after_log["formulas"]:
         rest.append(f"{LOG_SHEET}: formulas")
     return problems + rest
-
-
-def _col_index(cell: str) -> int:
-    letters = "".join(ch for ch in cell if ch.isalpha())
-    n = 0
-    for ch in letters:
-        n = n * 26 + ord(ch.upper()) - 64
-    return n - 1
 
 
 def migrate_from_backup(client, path: Path) -> dict:
