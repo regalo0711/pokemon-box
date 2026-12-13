@@ -60,6 +60,29 @@ RUN_COLUMNS = (
     ("unmatched", "未照合件数"), ("rows", "観測行数"), ("warnings", "警告"),
     ("errors", "エラー理由"))
 OBS_HEADER = [title for _, title in OBS_COLUMNS]
+
+# 実行モード (実行記録 H列): what became of the prices a run observed.  An
+# observation row has no mode of its own; it takes the one of its store row,
+# found by (実行ID, 試行番号, 店舗ID) — every observation has exactly one.
+MODE_PUBLISH = "publish"                 # 本番反映: the comparison sheets were written
+MODE_PUBLISH_FAILED = "publish-failed"   # 反映失敗: fetched, but the sheet write stopped
+MODE_DRY_RUN = "dry-run"                 # 確認のみ: never written to the official sheets
+LOCAL_MODES = ("local-read-only", "collector-cli")   # ローカル取得 (実行ID local-…)
+CLASS_PUBLISHED, CLASS_FAILED = "本番反映", "反映失敗"
+CLASS_DRY_RUN, CLASS_LOCAL, CLASS_UNKNOWN = "確認のみ", "ローカル取得", "不明"
+CLASSES = (CLASS_PUBLISHED, CLASS_DRY_RUN, CLASS_LOCAL, CLASS_FAILED, CLASS_UNKNOWN)
+
+
+def observation_class(run_id, mode) -> str:
+    """One of CLASSES for a store row (実行ID, 実行モード).
+
+    A ``local-`` run ID always means a fetch made on a local machine, whatever
+    its mode; otherwise the mode tells published / dry run / stopped publish.
+    An unknown mode is 「不明」, never guessed."""
+    if str(run_id).startswith("local-") or mode in LOCAL_MODES:
+        return CLASS_LOCAL
+    return {MODE_PUBLISH: CLASS_PUBLISHED, MODE_PUBLISH_FAILED: CLASS_FAILED,
+            MODE_DRY_RUN: CLASS_DRY_RUN}.get(str(mode or ""), CLASS_UNKNOWN)
 RUN_HEADER = [title for _, title in RUN_COLUMNS]
 
 GROUP_LABELS = {"first": "シュリンクあり", "second": "シュリンクなし"}  # ポケカBOX
@@ -240,7 +263,10 @@ def month_of(runs: list[dict], observations: list[dict]) -> str:
 # --- CSV in the run's artifact ----------------------------------------------
 def save_csv(out_dir: Path, observations: list[dict], runs: list[dict]) -> Path:
     """history/observations.csv.gz + store_runs.csv.gz (UTF-8 BOM, gzip)."""
-    folder = out_dir / "history"
+    return _write_csv(out_dir / "history", observations, runs)
+
+
+def _write_csv(folder: Path, observations: list[dict], runs: list[dict]) -> Path:
     folder.mkdir(parents=True, exist_ok=True)
     for name, columns, rows in (("observations", OBS_COLUMNS, observations),
                                 ("store_runs", RUN_COLUMNS, runs)):
@@ -252,6 +278,29 @@ def save_csv(out_dir: Path, observations: list[dict], runs: list[dict]) -> Path:
         with gzip.GzipFile(folder / f"{name}.csv.gz", "wb", mtime=0) as stream:
             stream.write(buffer.getvalue().encode("utf-8-sig"))
     return folder
+
+
+def mark_publish_failed(folder: Path) -> int:
+    """Set 実行モード publish → publish-failed in a saved run (store_runs.csv.gz).
+
+    Called when the sheet write of a publish run stopped, before the rows are
+    appended and the artifact is kept, so the history tells these prices were
+    not (or not completely) published.  Observations are not touched.
+    Returns the number of store rows changed (0 if there is no CSV)."""
+    path = folder / "store_runs.csv.gz"
+    if not path.exists():
+        return 0
+    if not (folder / "observations.csv.gz").exists():
+        return 0
+    observations, runs = load_csv(folder)
+    changed = 0
+    for row in runs:
+        if row.get("mode") == MODE_PUBLISH:
+            row["mode"] = MODE_PUBLISH_FAILED
+            changed += 1
+    if changed:
+        _write_csv(folder, observations, runs)
+    return changed
 
 
 def load_csv(folder: Path) -> tuple[list[dict], list[dict]]:
