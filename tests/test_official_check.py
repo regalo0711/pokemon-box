@@ -308,14 +308,9 @@ class FailureIsolationTest(unittest.TestCase):
 
     def test_master_write_failure_is_logged_and_prices_published(self):
         client = setup()
-        original = client.batch_update_values
-
-        def failing(data, input_option="RAW"):
-            if any(d["range"].startswith("'商品マスタ'") for d in data) and \
-                    not any(d["range"].startswith("'ワンピ") for d in data):
-                raise RuntimeError("simulated 商品マスタ write error")
-            return original(data, input_option)
-        client.batch_update_values = failing
+        def failing(range_a1, values, insert="INSERT_ROWS"):
+            raise RuntimeError("simulated 商品マスタ write error")
+        client.append_values = failing
         result = publish(client, fetch=fetchers(one_piece_result((op_record("OP-19", "応答"), "auto", ""))))
         self.assertEqual(result["official"]["registered"], [])
         self.assertNotIn(OP19, master_by_id(client))
@@ -323,6 +318,50 @@ class FailureIsolationTest(unittest.TestCase):
         (new,) = log_rows(client, oc.NEW_KIND)
         self.assertIn("登録失敗", new[5])
         self.assertEqual(log_rows(client, oc.CHECK_KIND)[0][3], "error")
+
+    def test_a_row_inserted_while_writing_is_never_overwritten(self):
+        client = setup()
+        before = master_by_id(client)
+        original = client.append_values
+
+        def racing(range_a1, values, insert="INSERT_ROWS"):
+            grid = client.grids["商品マスタ"]
+            idx = header_index(grid[0], MASTER_COLUMNS)
+            row = list(grid[1])
+            row[idx["product_id"]] = product_id("pokemon", "box", "てにゅうりょく")
+            row[idx["normalized_name"]], row[idx["display_name"]] = "てにゅうりょく", "手入力"
+            grid.insert(1, row)  # staff inserts a row at the top during the write
+            return original(range_a1, values, insert)
+        client.append_values = racing
+        result = publish(client, fetch=fetchers(one_piece_result((op_record("OP-19", "応答"), "auto", ""))))
+        after = master_by_id(client)
+        self.assertEqual(set(before) - set(after), set())
+        self.assertIn(OP19, after)
+        self.assertEqual(result["official"]["registered"], [OP19])
+        self.assertEqual(client.row_counts["商品マスタ"], 1000)  # grid size unchanged
+
+    def test_alias_update_follows_a_moved_row_and_never_beats_a_hand_edit(self):
+        header = list(MASTER_COLUMNS.values())
+        cols = header_index(header, MASTER_COLUMNS)
+        def r(pid, aliases):
+            row = [""] * len(header)
+            row[cols["product_id"]], row[cols["aliases"]] = pid, aliases
+            return row
+        plan_ = {"alias_updates": [{"product_id": "p1", "before": "a", "after": "a\nb",
+                                    "row_number": 2},
+                                   {"product_id": "p2", "before": "", "after": "c", "row_number": 3}]}
+        rows = [header, r("new", ""), r("p1", "a"), r("p2", "手入力")]  # moved down; p2 edited
+        (u,) = oc._located_updates(plan_, rows, cols)
+        self.assertEqual(u["writes"][0]["range"], f"'商品マスタ'!D3")
+
+    def test_blank_row_inside_the_master_stops_only_the_registration(self):
+        client = setup()
+        client.grids["商品マスタ"].insert(2, [])
+        result = publish(client, fetch=fetchers(one_piece_result((op_record("OP-19", "応答"), "auto", ""))))
+        self.assertEqual(result["official"]["registered"], [])
+        self.assertNotIn(OP19, master_by_id(client))
+        self.assertTrue(result["publish"]["records"] > 0)
+        self.assertIn("空行", log_rows(client, oc.CHECK_KIND)[0][5])
 
     def test_manual_master_edit_during_the_check_is_kept(self):
         client = setup()

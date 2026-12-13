@@ -208,6 +208,32 @@ class MemorySheets:
         self._write(range_a1, values)
         return {}
 
+    def append_values(self, range_a1: str, values: list[list[object]],
+                      insert: str = "INSERT_ROWS") -> dict:
+        """values.append: rows go right after the table that starts at the
+        range's first row (its first run of non-blank rows).  INSERT_ROWS
+        inserts new rows; OVERWRITE writes into the rows after the table (and
+        grows the grid only past its end, as Sheets does)."""
+        if not values or not all(isinstance(row, list) for row in values):
+            raise ValueError("non-empty rows are required")
+        self._tick()
+        sheet, r1, c1, _, _ = _parse_range(range_a1)
+        grid = self.grids[sheet]
+        end = r1
+        while end < len(grid) and any(v not in ("", None) for v in grid[end]):
+            end += 1
+        if insert == "INSERT_ROWS":
+            self._resize(sheet, "ROWS", end, len(values))
+        else:
+            while len(grid) < end + len(values):
+                grid.append([])
+            self.row_counts[sheet] = max(self.row_counts[sheet], end + len(values))
+        for i, vals in enumerate(values):
+            grid[end + i] = [""] * c1 + list(vals)
+        self.writes.append(f"'{sheet}'!append{end + 1}")
+        first, last = end + 1, end + len(values)
+        return {"updates": {"updatedRange": f"'{sheet}'!A{first}:A{last}"}}
+
     def format_number_columns(self, sheet_id: int, columns: list[int], row_count: int,
                               date_columns: tuple[int, ...] = ()) -> dict:
         self.requests.append({"numberFormat": columns, "dates": list(date_columns)})
