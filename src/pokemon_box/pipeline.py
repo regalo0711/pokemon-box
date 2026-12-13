@@ -718,7 +718,18 @@ def save_history(raw_dir: Path, *, config: str, official_id: str, client_for,
         result = history.publish(folder, config=config, official_id=official_id,
                                  client_for=client_for, today=today)
     except Exception as exc:
-        return "error", f"{type(exc).__name__}: {exc}", {}
+        # The next period's file is still checked, so a failure now does not
+        # hide that the next half year (or quarter) is not ready.
+        warnings = []
+        try:
+            observations, runs = history.load_csv(folder)
+            warnings = history.upcoming_warnings(
+                config, official_id=official_id, client_for=client_for,
+                month=history.month_of(runs, observations),
+                today=today or datetime.now(timezone.utc))
+        except Exception:  # pragma: no cover - the error above is what is reported
+            pass
+        return "error", f"{type(exc).__name__}: {exc}", {"warnings": warnings}
     detail = (f"{result['file']} / {history.OBS_PREFIX}{result['month']}: "
               f"追記 {result['appended']}行（登録済み {result['already_present']}行）")
     return "saved", detail, result

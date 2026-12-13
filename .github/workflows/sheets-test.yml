@@ -17,10 +17,10 @@ on:
         type: boolean
         default: false
       store_mode:
-        description: 'Multi-store: dry-run / migrate-dry-run (read-only) / migrate (backup uploaded first) / publish-all / restore-dry-run (read-only) / restore / add-category-sheets, add-store-order (backup uploaded first) / apply-layout (column widths only; no prices)'
+        description: 'Multi-store: dry-run / migrate-dry-run (read-only) / migrate (backup uploaded first) / publish-all / restore-dry-run (read-only) / restore / add-category-sheets, add-store-order (backup uploaded first) / apply-layout (column widths only; no prices) / history-import-dry-run (read-only) / history-import (price-history file only)'
         type: choice
         default: none
-        options: [none, dry-run, migrate-dry-run, migrate, publish-all, restore-dry-run, restore, add-category-sheets, add-store-order, apply-layout]
+        options: [none, dry-run, migrate-dry-run, migrate, publish-all, restore-dry-run, restore, add-category-sheets, add-store-order, apply-layout, history-import-dry-run, history-import]
       categories:
         description: 'dry-run / publish-all: added sheets to collect and publish (pokemon_sets,one_piece_box). Empty = BOX only'
         type: string
@@ -33,6 +33,10 @@ on:
         description: 'restore only: also discard cells changed after the backup (review restore-dry-run first)'
         type: boolean
         default: false
+      import_run_ids:
+        description: 'history-import modes: IDs of earlier runs whose collected-data artifacts to add to the price history (space or comma separated)'
+        type: string
+        default: ''
 
 # 手動実行と定期実行を1本ずつ順に動かす。実行中の処理は新しい実行で止めない
 # （待機中の実行は1件だけ保持され、さらに新しい実行が来ると待機中の古い方が取り消される）。
@@ -43,7 +47,7 @@ concurrency:
 permissions:
   contents: read
   id-token: write
-  actions: read   # restore modes download a backup artifact of an earlier run
+  actions: read   # restore / history-import modes download artifacts of earlier runs
 
 jobs:
   sheets-test:
@@ -141,6 +145,25 @@ jobs:
           run-id: ${{ inputs.backup_run_id }}
           github-token: ${{ github.token }}
 
+      # 価格履歴の取込：過去の実行の collected-data をこのジョブの GITHUB_TOKEN で取得する
+      # （原データはリポジトリに置かない。新しい認証情報は使わない）。
+      - name: Download collected-data artifacts for the history import
+        if: ${{ startsWith(env.STORE_MODE, 'history-import') && !inputs.publish_homura }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMPORT_RUN_IDS: ${{ inputs.import_run_ids }}
+        run: |
+          mkdir -p history-import-source
+          for id in $(echo "$IMPORT_RUN_IDS" | tr ',' ' '); do
+            if ! printf '%s' "$id" | grep -Eq '^[0-9]{8,}$'; then
+              echo "::error title=価格履歴の取込::実行IDは数字のみです: $id"; exit 1
+            fi
+            # 期限切れ・IDの誤りは次の手順で「取得できませんでした」として停止する
+            gh run download "$id" --repo "$GITHUB_REPOSITORY" --name collected-data \
+              --dir "history-import-source/$id" \
+              || echo "::warning title=価格履歴の取込::実行 $id の collected-data を取得できません"
+          done
+
       - name: Multi-store dry run, migration or publish
         if: ${{ env.STORE_MODE != 'none' && !inputs.publish_homura }}
         env:
@@ -150,6 +173,7 @@ jobs:
           HISTORY_SPREADSHEETS: ${{ vars.HISTORY_SPREADSHEETS }}
           PYTHONPATH: src:.
           DISCARD: ${{ inputs.discard_changes }}
+          IMPORT_RUN_IDS: ${{ inputs.import_run_ids }}
           # 追加カテゴリ：定期実行ではBOX・ポケカセット・ワンピBOXを1ジョブで反映。
           # 手動実行では指定したときだけ（空 = BOXのみ）
           CATEGORIES: ${{ github.event_name == 'schedule' && 'pokemon_sets,one_piece_box' || inputs.categories }}
@@ -171,6 +195,12 @@ jobs:
             migrate)
               python3 -m pokemon_box.pipeline --mode migrate \
                 --backup "$(ls backups/pre-migration-*.json | tail -n 1)" ;;
+            history-import-dry-run|history-import)
+              # 価格履歴ファイルだけに書く（正式スプレッドシートは読み取りの接続確認のみ）。
+              # 書き込みは history-import のときだけ。登録済みの行は書かないので再実行してよい
+              set -- --expect-runs "$IMPORT_RUN_IDS"
+              if [ "$STORE_MODE" = history-import ]; then set -- "$@" --apply; fi
+              python3 -m pokemon_box.history_bulk "$@" history-import-source/*/ ;;
             restore-dry-run|restore)
               set -- --mode "$STORE_MODE" --backup-dir backups \
                 --backup "$(ls restore-source/pre-migration-*.json | tail -n 1)"
