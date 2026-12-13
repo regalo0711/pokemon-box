@@ -21,8 +21,8 @@ from .models import FetchStatus
 from .sheet_logging import (COUNT_HEADINGS, LABEL_COUNT_KIND, append_run_log,
                             check_count_drop, previous_label_counts, read_layout,
                             store_settings, write_run_records)
-from .shops import SHOPS, Shop
-from .sheet_schema import LOG_SHEET, SPEC_BY_KEY, ComparisonSpec
+from .shops import SHOP_BY_ID, SHOPS, Shop
+from .sheet_schema import BOX_SPEC, LOG_SHEET, SPEC_BY_KEY, ComparisonSpec
 
 
 @dataclass
@@ -131,12 +131,16 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
         saved = save_collected(raw_dir, collected, run_info or {})
     summary = None
     category_summaries: dict[str, dict] = {}
+    written_at: dict[str, datetime] = {}  # sheet -> when its prices were written
     if runs:
         try:
             summary = publish_prices(client, runs)
+            written_at[BOX_SPEC.sheet] = now()
         except Exception as exc:
             # The added categories are separate sheets: still published.
             category_summaries = _publish_categories(client, specs, category_runs)
+            _show_updated(client, run_info, now(), None, outcomes, category_runs,
+                          category_summaries, {})
             if saved is not None:
                 save_matched(raw_dir, [], saved, error=f"{type(exc).__name__}: {exc}")
                 # What the stores published is still an observation; it is
@@ -152,6 +156,8 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
 
     if not category_summaries:
         category_summaries = _publish_categories(client, specs, category_runs)
+    _show_updated(client, run_info, now(), (runs, summary), outcomes, category_runs,
+                  category_summaries, written_at)
     resolution = (summary or {}).get("resolution", [])
     resolution = resolution + [entry for result in category_summaries.values()
                                for entry in result.get("resolution", [])]
@@ -247,6 +253,31 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
                                "category_counts": o.category_counts,
                                "category_failures": o.category_failures}
                        for label, o in outcomes.items()}}
+
+
+def _show_updated(client, run_info, categories_at, box, outcomes, category_runs,
+                  category_summaries, written_at) -> None:
+    """最終更新 under 商品名 of every sheet whose prices were written in this
+    run (never in a dry run; a failed or skipped sheet keeps its old time)."""
+    from .layout import stamp_updated, store_outcome
+    if (run_info or {}).get("mode") == "dry-run":
+        return
+    stamps = {}
+    if box is not None and box[1] is not None and BOX_SPEC.sheet in written_at:
+        runs, summary = box
+        ran = {SHOP_BY_ID[r.shop_id].label for r in runs}
+        crashed = [label for label, o in outcomes.items() if o.state == "error" and label not in ran]
+        updated, missing = store_outcome(runs, summary, crashed)
+        if updated:
+            stamps[BOX_SPEC.sheet] = (written_at[BOX_SPEC.sheet], missing)
+    for key, result in category_summaries.items():
+        if "error" in result or "skipped" in result:
+            continue
+        updated, missing = store_outcome(category_runs.get(key) or [], result)
+        if updated:
+            stamps[SPEC_BY_KEY[key].sheet] = (categories_at, missing)
+    for warning in stamp_updated(client, stamps):
+        print(f"::warning title=最終更新の表示::{warning}")
 
 
 def _apply_store_order(client, log: list | None = None, known: dict | None = None) -> dict:
@@ -545,7 +576,8 @@ def _shop_id(label: str) -> str:
 
 
 MODES = ("dry-run", "publish", "migrate-dry-run", "backup", "migrate", "restore-dry-run",
-         "restore", "add-category-sheets", "add-store-order", "apply-display-order")
+         "restore", "add-category-sheets", "add-store-order", "apply-display-order",
+         "apply-layout")
 
 
 def migrate_with_backup(client, backup_dir: Path, *, now=None) -> dict:
@@ -730,6 +762,14 @@ def main() -> int:
         print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
         stores = result["stores"]
         return 1 if stores["errors"] else 0
+    if args.mode == "apply-layout":
+        # 表示調整: column widths and wrapping only; no prices, no values.
+        from .layout import apply_layout
+        result = apply_layout(live)
+        append_run_log(live, "表示調整", "success", result["requests"],
+                       "列幅・折り返しを初期値に設定（価格は取得していない）", shop="全店舗")
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
     if args.mode == "migrate":
         if not args.backup:
             parser.error("--backup (from --mode backup, already uploaded) is required")
