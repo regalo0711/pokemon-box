@@ -373,9 +373,48 @@ class PolicyTest(unittest.TestCase):
                  "2026年 8月15日（土）": "recent",   # exactly 120 days before
                  "2026年 8月14日（金）": "past",     # 121 days before
                  "2027年春発売予定": "upcoming", "発売日未定": "upcoming",
-                 "2021年冬ごろ発送予定": "unknown", "": "unknown"}
+                 "2021年冬ごろ発送予定": "past", "": "unknown",
+                 # a planned date that has passed is judged by that date
+                 "2026年12月20日発売予定": "upcoming", "2026年12月下旬発売予定": "upcoming",
+                 "2026年12月11日発売予定": "recent", "2026年11月発売予定": "recent",
+                 "2026年3月7日発売予定": "past", "2026年3月下旬発売予定": "past",
+                 "2026年秋発売予定": "recent", "2026年冬発売予定": "upcoming",
+                 "2026年発売予定": "upcoming"}
         for text, want in cases.items():
             self.assertEqual(op.release_phase(item("スペシャルセット ダミー", text), TODAY), want, text)
+
+    def test_passed_planned_date_is_never_auto(self):
+        for text in ("2026年3月7日発売予定", "2026年12月11日発売予定", "2026年11月下旬発売予定"):
+            records = [item("スターターセットTEST 予定のダミーex", text)]
+            got = self.policy(records)["スターターセットTEST 予定のダミーex"]
+            self.assertNotEqual(got[0], "auto_register", text)
+        got = self.policy([item("スターターセットTEST 予定のダミーex", "2027年2月5日発売予定")])
+        self.assertEqual(got["スターターセットTEST 予定のダミーex"], ("auto_register", "upcoming"))
+
+    def test_too_many_auto_candidates_all_become_review(self):
+        records = [item(f"スターターセットTEST 新しいダミー{n}ex", "2027年 2月 5日（金）")
+                   for n in range(op.MAX_AUTO_PER_RUN + 1)]
+        detection = op.detect_new_products(records, MASTER)
+        got = op.registration_policy(detection, today=TODAY)
+        self.assertEqual(got["auto_register"], [])
+        self.assertEqual(len(got["review"]), op.MAX_AUTO_PER_RUN + 1)
+        self.assertTrue(all("上限" in r["policy_reason"] for r in got["review"]))
+        five = op.registration_policy(op.detect_new_products(records[:5], MASTER), today=TODAY)
+        self.assertEqual(len(five["auto_register"]), 5)
+
+    def test_incomplete_fetch_turns_auto_into_review(self):
+        records = [item("スターターセットTEST 新しいダミーex", "2027年 2月 5日（金）")]
+        got = op.registration_policy(op.detect_new_products(records, MASTER), today=TODAY,
+                                     fetch_complete=False)
+        self.assertEqual(got["auto_register"], [])
+        self.assertEqual(got["review"][0]["policy_reason"], op.INCOMPLETE_FETCH_REASON)
+
+    def test_run_check_partial_fetch_has_no_auto(self):
+        result = op.run_check([], opener=fixture_opener(missing={"resultAPI_others_p1.json"}),
+                              sleep=lambda s: None, now=NOW)
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["policy"]["auto_register"], [])
+        self.assertTrue(result["policy"]["review"])
 
     def test_five_outcomes(self):
         records = [item("スターターセットTEST 新しいダミーex", "2027年 2月 5日（金）"),
