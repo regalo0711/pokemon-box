@@ -55,6 +55,11 @@ def _align(current: list, original: list) -> list[int]:
             kept.append(i)
             j += 1
     if j != len(original):
+        # No column inserted: headings typed since into cells the backup had
+        # blank (e.g. the 新商品検知 settings in row 1) keep their position.
+        if len(current) == len(original) and all(
+                _blank(o) or str(o) == str(v) for o, v in zip(original, current)):
+            return list(range(len(current)))
         raise RestoreError("current headings cannot be mapped onto the backup")
     return kept
 

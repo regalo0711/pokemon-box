@@ -522,7 +522,7 @@ COUNT_KINDS = ("取得", "照合", "有効価格", "状態不明", "未照合", 
 
 
 def publish_prices(client, runs: list[ShopRun], spec: ComparisonSpec = BOX_SPEC, *,
-                   disabled=(), log_rows: list | None = None) -> dict:
+                   disabled=(), log_rows: list | None = None, ensure_products=()) -> dict:
     """Publish valid store states while retaining unsuccessful previous prices.
 
     Raises before any write on identity, structure or provenance corruption.
@@ -531,6 +531,9 @@ def publish_prices(client, runs: list[ShopRun], spec: ComparisonSpec = BOX_SPEC,
     ``disabled``: shop IDs that are OFF; their kept prices are set aside as
     stopped (yellow, not aggregated) in this same write.  ``log_rows``:
     設定・ログ already read in this run (the remembered 表示順).
+    ``ensure_products``: 商品マスタ IDs (e.g. registered from the official site
+    in this run) that get a row even when no store lists them yet; their
+    prices stay blank (never 0) until a store lists them.
     """
     if not runs:
         raise ValueError("no store runs to publish")
@@ -694,7 +697,10 @@ def publish_prices(client, runs: list[ShopRun], spec: ComparisonSpec = BOX_SPEC,
             return master_by_id[pid][master_indexes["normalized_name"]]
         return candidates[pid]["normalized_name"]
     # New rows are appended in name order (stable, independent of ID hashes).
-    new_ids = sorted((pid for pid in grouped if pid not in existing),
+    wanted = {pid for pid in ensure_products if pid in master_by_id and pid not in existing
+              and (master_by_id[pid][master_indexes["game_type"]],
+                   master_by_id[pid][master_indexes["product_type"]]) == (spec.game, spec.kind)}
+    new_ids = sorted((pid for pid in {*grouped, *wanted} if pid not in existing),
                      key=lambda pid: (_name_of(pid), pid))
     for pid in new_ids:
         if pid not in master_by_id and pid not in candidates:

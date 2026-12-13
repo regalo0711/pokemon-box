@@ -33,8 +33,8 @@ class WorkflowScheduleTests(unittest.TestCase):
         # Every earlier option is kept, in order; later ones are only appended.
         self.assertIn("options: [none, dry-run, migrate-dry-run, migrate, publish-all, "
                       "restore-dry-run, restore, add-category-sheets, add-store-order, "
-                      "apply-layout, history-import-dry-run, history-import, backup-only]",
-                      WORKFLOW)
+                      "apply-layout, history-import-dry-run, history-import, backup-only, "
+                      "publish-all-official-check, add-official-settings]", WORKFLOW)
 
     def test_scheduled_runs_publish_every_category_in_one_job(self):
         # Scheduled: BOX + both category sheets in the same publish-all job.
@@ -80,7 +80,11 @@ class WorkflowScheduleTests(unittest.TestCase):
 
     def test_only_scheduled_publish_fails_the_job_on_a_store_error(self):
         self.assertEqual(self.run_case("publish-all", "true"),
-                         "-m pokemon_box.pipeline --mode publish --fail-on-store-error --require-history")
+                         "-m pokemon_box.pipeline --mode publish --fail-on-store-error --require-history"
+                         " --official-check auto")
+        # Manual: the official check runs only when asked for (store_mode at the end).
+        self.assertEqual(self.run_case("publish-all-official-check", "false"),
+                         "-m pokemon_box.pipeline --mode publish --official-check force")
         self.assertEqual(self.run_case("publish-all", "false"),
                          "-m pokemon_box.pipeline --mode publish")
         self.assertEqual(self.run_case("dry-run", "false"), "-m pokemon_box.pipeline --mode dry-run")
