@@ -60,7 +60,8 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
     is logged and ignored (BOX and the valid categories are still published).
 
     ``official_check``: off / auto (scheduled runs: once per JST day from
-    09:00, see ``official_check``) / force; ``official_fetchers`` replace the
+    09:00, see ``official_check``) / force / preview (dry-run only: the check
+    now, never writing 商品マスタ); ``official_fetchers`` replace the
     official-site reads (tests)."""
     # A:Z so row 1 also brings the 新商品検知 / 商品マスタ自動登録 settings
     # (same single request as before).
@@ -988,10 +989,17 @@ def main() -> int:
     parser.add_argument("--categories", default=os.environ.get("CATEGORIES", ""),
                         help="dry-run/publish: added comparison sheets to collect and publish "
                              "(pokemon_sets,one_piece_box; default none = BOX only)")
-    parser.add_argument("--official-check", choices=("off", "auto", "force"), default="off",
+    parser.add_argument("--official-check", choices=("off", "auto", "force", "preview"),
+                        default="off",
                         help="publish: daily official-site check (auto = scheduled runs, once "
-                             "per JST day from 09:00; force = now; both need 新商品検知 ON)")
+                             "per JST day from 09:00; force = now; both need 新商品検知 ON); "
+                             "dry-run: preview = run the check now whatever the switches say "
+                             "and print the registration plan (never writes 商品マスタ)")
     args = parser.parse_args()
+    if args.official_check == "preview" and args.mode != "dry-run":
+        parser.error("--official-check preview is only for --mode dry-run")
+    if args.mode == "dry-run" and args.official_check in ("auto", "force"):
+        parser.error("dry-run: use --official-check preview (nothing is written)")
     from .backup import BackupError, load_backup
     from .memory_sheets import MemorySheets
     from .migration import migrate, plan
@@ -1116,7 +1124,8 @@ def main() -> int:
         from .backup import run_source
         report = rehearse(live, enable=enable, raw_dir=args.raw_dir,
                           run_info={**run_source(), "mode": "dry-run"},
-                          categories=categories)  # writes nothing live
+                          categories=categories,
+                          official_check=args.official_check)  # writes nothing live
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps(report, ensure_ascii=False, indent=2, default=str),
                                encoding="utf-8")
@@ -1125,6 +1134,14 @@ def main() -> int:
                                     if k != "all_headings"}
         brief["publish"] = report["publish"]
         print(json.dumps(brief, ensure_ascii=False, indent=2, default=str))
+        if "official_check" in report:
+            from .official_check import preview_markdown
+            text = preview_markdown(report["official_check"] or {})
+            print(text)
+            path = os.environ.get("GITHUB_STEP_SUMMARY")
+            if path:
+                with open(path, "a", encoding="utf-8") as handle:
+                    handle.write(text)
         return 0
     memory = MemorySheets.from_client(live)  # nothing below writes to the live sheet
     print("migration plan:", json.dumps(plan(memory), ensure_ascii=False))

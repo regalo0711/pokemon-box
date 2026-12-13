@@ -452,3 +452,73 @@ class BackupRestoreTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PreviewTest(unittest.TestCase):
+    """--mode dry-run --official-check preview: the check now, whatever the
+    switches say, never writing 商品マスタ; the plan is shown as a table."""
+    FETCH = staticmethod(lambda: fetchers(one_piece_result(
+        (op_record("OP-19", "応答"), "auto", "これから発売"),
+        (op_record("PEB-01", "夢", "2026-12-03"), "review", "新しい型番系列（PEB）の最初の商品"))))
+
+    def test_preview_runs_with_detection_off_and_never_writes_the_master(self):
+        client = setup(detect="OFF", register="ON")
+        before = [list(r) for r in client.grids["商品マスタ"]]
+        result = publish(client, mode="preview", fetch=self.FETCH())
+        check = result["official"]
+        self.assertTrue(check["ran"])
+        self.assertEqual(check["registered"], [])
+        self.assertEqual(client.grids["商品マスタ"], before)
+        self.assertEqual(check["summary"]["switches"][oc.DETECT_HEADER], "OFF")
+        self.assertEqual(check["summary"]["switches"][oc.REGISTER_HEADER], "ON")
+        plan = {r["商品名"]: r for r in check["summary"]["plan"]}
+        self.assertEqual(plan["応答【OP-19】"]["判定"], "自動登録する")
+        self.assertEqual(plan["夢【PEB-01】"]["判定"], "要確認")
+        self.assertIn("新しい型番系列", plan["夢【PEB-01】"]["理由"])
+        self.assertEqual(check["summary"]["would_register"], [OP19])
+        text = oc.preview_markdown(check)
+        self.assertIn("| 判定 | 商品名 |", text)
+        self.assertIn("| 自動登録する | 応答【OP-19】 | ワンピースBOX | OP-19 | 2027-02-27 |", text)
+        self.assertIn("商品マスタには書き込まない", text)
+
+    def test_dry_run_preview_reads_the_live_sheet_no_more_than_a_plain_dry_run(self):
+        from pokemon_box.dry_run import rehearse
+
+        def run(mode):
+            live = setup(detect="OFF", register="ON")
+            live.requests.clear()
+            live.writes.clear()
+            snapshot = live.snapshot()
+            reads = []
+            for name in ("get_values", "batch_get_values", "metadata"):
+                method = getattr(live, name)
+                setattr(live, name, lambda *a, _m=method, _n=name, **k: (reads.append(_n), _m(*a, **k))[1])
+            report = rehearse(live, enable=(),
+                              factory=lambda shop: _Fixed(box_result(shop.shop_id, AT)),
+                              official_check=mode, official_fetchers=self.FETCH())
+            self.assertEqual((live.writes, live.requests), ([], []))
+            self.assertEqual(live.snapshot(), snapshot)
+            return report, reads
+
+        plain, plain_reads = run("off")
+        preview, preview_reads = run("preview")
+        self.assertNotIn("official_check", plain)
+        self.assertTrue(plain_reads)
+        self.assertEqual(len(preview_reads), len(plain_reads))
+        rows = preview["official_check"]["summary"]["plan"]
+        self.assertIn("応答【OP-19】", [r["商品名"] for r in rows])
+        with self.assertRaises(ValueError):
+            rehearse(setup(), official_check="force")
+
+    def test_preview_is_refused_outside_dry_run(self):
+        import sys
+        from unittest import mock
+        from pokemon_box import pipeline
+        with mock.patch.object(sys, "argv", ["pipeline", "--mode", "publish",
+                                             "--official-check", "preview"]), \
+                mock.patch("sys.stderr"), self.assertRaises(SystemExit):
+            pipeline.main()
+        with mock.patch.object(sys, "argv", ["pipeline", "--mode", "dry-run",
+                                             "--official-check", "force"]), \
+                mock.patch("sys.stderr"), self.assertRaises(SystemExit):
+            pipeline.main()

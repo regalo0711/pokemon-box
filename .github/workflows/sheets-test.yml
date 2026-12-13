@@ -37,6 +37,10 @@ on:
         description: 'history-import modes: IDs of earlier runs whose collected-data artifacts to add to the price history (space or comma separated; append :failed to a publish run whose sheet write stopped)'
         type: string
         default: ''
+      official_preview:
+        description: 'dry-run only: also run the official new-product check now (even with 新商品検知 OFF) and show the 商品マスタ registration plan in the run summary. Writes nothing'
+        type: boolean
+        default: false
       import_staging_sheet:
         description: 'history-import modes: ID of a restricted staging spreadsheet of local- history rows (made by pokemon_box.history_staging, shared with the service account as viewer)'
         type: string
@@ -181,6 +185,7 @@ jobs:
           DISCARD: ${{ inputs.discard_changes }}
           IMPORT_RUN_IDS: ${{ inputs.import_run_ids }}
           IMPORT_STAGING_SHEET: ${{ inputs.import_staging_sheet }}
+          OFFICIAL_PREVIEW: ${{ inputs.official_preview }}
           # 追加カテゴリ：定期実行ではBOX・ポケカセット・ワンピBOXを1ジョブで反映。
           # 手動実行では指定したときだけ（空 = BOXのみ）
           CATEGORIES: ${{ github.event_name == 'schedule' && 'pokemon_sets,one_piece_box' || inputs.categories }}
@@ -195,6 +200,14 @@ jobs:
                   --official-check auto
               else
                 python3 -m pokemon_box.pipeline --mode publish
+              fi ;;
+            dry-run)
+              # 読み取りのみ。official_preview のときは公式サイトの新商品確認も行い、
+              # 商品マスタへの登録予定を実行結果の要約に表示する（どこにも書き込まない）
+              if [ "$OFFICIAL_PREVIEW" = true ]; then
+                python3 -m pokemon_box.pipeline --mode dry-run --official-check preview
+              else
+                python3 -m pokemon_box.pipeline --mode dry-run
               fi ;;
             publish-all-official-check)
               # 手動：価格の反映と同時に、公式サイトの新商品確認を今すぐ行う（その日の実施済みでも行う）
