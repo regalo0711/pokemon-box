@@ -294,6 +294,18 @@ class FailureIsolationTest(unittest.TestCase):
         self.assertIn("取得が不完全", log_rows(client, oc.REVIEW_KIND)[0][5])
         self.assertEqual(log_rows(client, oc.CHECK_KIND)[0][3], "error")
 
+    def test_approval_never_registers_from_an_incomplete_fetch(self):
+        rec = op_record("ZZ-01", "架空")
+        client = setup(approval="ZZ")
+        failed = one_piece_result((rec, "review", "新しい型番系列（ZZ）の最初の商品"), ok=False)
+        result = publish(client, fetch=fetchers(op=failed))
+        self.assertEqual(result["official"]["registered"], [])
+        self.assertIn("取得が不完全", log_rows(client, oc.REVIEW_KIND)[0][5])
+        # The same record from a complete list is registered by the approval.
+        ok = one_piece_result((rec, "review", "新しい型番系列（ZZ）の最初の商品"))
+        again = publish(client, at=AT + timedelta(hours=3), fetch=fetchers(op=ok))
+        self.assertEqual(again["official"]["registered"], [product_id("one_piece", "box", "zz-01")])
+
     def test_master_write_failure_is_logged_and_prices_published(self):
         client = setup()
         original = client.batch_update_values

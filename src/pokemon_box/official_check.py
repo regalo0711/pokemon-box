@@ -188,7 +188,16 @@ def _source_outcome(result) -> tuple[bool, list, str]:
 
     The parsers' registration decision travels with each record
     (``registration`` for ONE PIECE, ``policy`` for Pokémon).  Of a partial
-    result only review is possible: an auto decision becomes a review."""
+    result only review is possible: every record of an incomplete source is
+    marked ``fetch_incomplete`` (the planner never registers it, approval or
+    not), whatever reason the parser gave for its review."""
+    ok, records, error = _source_outcome_raw(result)
+    if not ok:
+        records = [dict(r, fetch_incomplete=True) for r in records]
+    return ok, records, error
+
+
+def _source_outcome_raw(result) -> tuple[bool, list, str]:
     if not isinstance(result, dict):
         return False, [], f"想定外の結果: {type(result).__name__}"
     if "detection" in result and "fetch" in result:  # official_onepiece.daily_check

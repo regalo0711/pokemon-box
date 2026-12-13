@@ -873,7 +873,12 @@ def plan(master_rows: list[list], *, official_records=(), listings=(), enabled: 
     approved = {a for a in (approval_key(x) for x in approved_codes) if a}
     for d in auto:
         action, why = registration_action(d.record, now, recent_days)
-        if action == "review" and _approved(d.record, d.game, approved) \
+        if d.record.get("fetch_incomplete"):
+            # A list that did not load completely never registers anything,
+            # whatever the parser decided and whatever was approved.
+            action, why = "review", "公式一覧の取得が不完全なため自動登録しない（" + (
+                why or "判断なし") + "）"
+        elif action == "review" and _approved(d.record, d.game, approved) \
                 and "不完全" not in why:
             action, d.method = "auto", "新規（承認済みの型番）"
         if action == "auto":
