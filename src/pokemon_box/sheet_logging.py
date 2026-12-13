@@ -405,3 +405,46 @@ def latest_log_detail(client, kind: str, status: str, allowed,
         if row[2] == kind and row[3] == status and row[5] in allowed:
             found = row[5]  # later rows are newer
     return found
+
+
+# Rows that repeat every run while nothing changes (E4).  Such a row is not
+# written again on the same day (JST) when the previous run that logged this
+# store/kind wrote exactly the same row; anything new or changed is written
+# at once, and each is written again on the first run of every day.
+# 状態別件数 stays correct as memory: the newest row keeps the same count.
+REPEAT_ONCE_A_DAY = {("安全上限除外", "info"), (LABEL_COUNT_KIND, "info"),
+                     ("店舗表示順", "warning")}
+
+
+def drop_repeated_entries(entries: list[tuple], rows: list[list[object]] | None,
+                          now: datetime) -> list[tuple]:
+    """``entries`` (kind, status, count, detail, shop) without the unchanged
+    daily repeats; ``rows``: 設定・ログ as read at the start of the run."""
+    if not rows:
+        return list(entries)
+    try:
+        header_row = _log_header_row(rows)
+    except ValueError:
+        return list(entries)
+    today = display_time(now)[:10]
+    last: dict[tuple, tuple[str, set]] = {}  # (shop, kind) -> newest time, its rows
+    for row in rows[header_row:]:
+        at, shop, kind, status, count, detail = (list(row) + [""] * 6)[:6]
+        key = (shop, kind)
+        if not isinstance(at, str) or not at:
+            continue
+        stamp, seen = last.get(key, ("", set()))
+        if at > stamp:
+            stamp, seen = at, set()
+        if at == stamp:
+            seen.add((status, count, str(detail)))
+            last[key] = (stamp, seen)
+    out = []
+    for entry in entries:
+        kind, status, count, detail, shop = entry
+        stamp, seen = last.get((shop, kind), ("", set()))
+        if ((kind, status) in REPEAT_ONCE_A_DAY and stamp[:10] == today
+                and (status, count, str(detail)[:500]) in seen):
+            continue
+        out.append(entry)
+    return out

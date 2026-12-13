@@ -19,7 +19,8 @@ from collectors.common import CollectionResult
 from .export import COUNT_KINDS, SORT_LOG_KIND, ShopRun, publish_prices
 from .models import FetchStatus
 from .sheet_logging import (COUNT_HEADINGS, LABEL_COUNT_KIND, append_run_log, append_run_logs,
-                            check_count_drop, latest_log_detail, previous_label_counts,
+                            check_count_drop, drop_repeated_entries, latest_log_detail,
+                            previous_label_counts,
                             read_layout, store_settings, update_drop_alerts,
                             write_run_records)
 from .shops import SHOP_BY_ID, SHOPS, Shop
@@ -307,7 +308,9 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
              if r.get("store_order")}
     store_order = (_apply_store_order(client, entries, known)
                    if (summary is not None or category_summaries) else None)
-    write_run_records(client, statuses, entries)
+    logged_at = now()  # the rows' 実行日時 and the day the repeats are compared on
+    write_run_records(client, statuses, drop_repeated_entries(entries, layout["rows"], logged_at),
+                      now=logged_at)
     return {"publish": summary, "categories": category_summaries, "store_order": store_order,
             "sort": sort, "product_order": product_order, "category_errors": bad_categories,
             "stores": {label: {"state": o.state, "detail": o.detail, "counts": o.counts,
@@ -685,6 +688,9 @@ def actions_report(result: dict | None, *, error: str = "") -> tuple[str, list[s
             lines.append(f"- {sheet}：{category.get('records', 0)}件、"
                          f"商品 {category.get('products', 0)}、新規商品 {category.get('new_products', 0)}")
     order = result.get("store_order") or {}
+    for warning in order.get("warnings") or []:
+        # In the run log once a day (E4); here on every run until fixed.
+        lines.append(f"- 店舗表示順：{warning}（前回の表示順を維持）")
     for sheet, error in (order.get("errors") or {}).items():
         lines.append(f"- 店舗表示順：{sheet} {error}")
         notes.append(f"::warning title=店舗表示順 未反映::{sheet}: {error}")
