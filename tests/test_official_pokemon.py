@@ -148,6 +148,15 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(self.records["拡張パック「ミラーゼロ」"]["series_code"], "ZZ3")
         self.assertIsNone(self.records["スペシャルカードセット ダミーex"]["series_code"])
 
+    def test_category_uses_agreed_values(self):
+        from pokemon_box.master_registry import CATEGORY_KINDS, official_category
+        seen = {r["category"] for r in self.records.values()}
+        self.assertEqual(seen, {"box", "pokemon_sets", None})
+        for r in self.records.values():
+            self.assertIn(official_category(r), set(CATEGORY_KINDS) | {None, "ambiguous"})
+            self.assertEqual(r["category_label"], {"box": "BOX", "pokemon_sets": "ポケカセット",
+                                                   None: "対象外"}[r["category"]])
+
     def test_dx_is_box(self):
         r = self.records["拡張パックデラックス「アルファフレイム」"]
         self.assertEqual((r["category"], r["product_type"]), (op.CATEGORY_BOX, "拡張パックデラックス"))
@@ -177,6 +186,39 @@ class ParseTest(unittest.TestCase):
     def test_html_entities_and_no_quotes(self):
         self.assertIn("スペシャルBOX テスト&サンプルピカチュウ", self.records)
         self.assertIsNone(self.records["第1弾拡張パック"]["short_name"])
+
+    def test_short_name_keeps_form_word_for_sets(self):
+        cases = {
+            ("ポケモンカードゲーム MEGA スペシャルデッキセットMEGA ダミーA・ダミーB", op.CATEGORY_SET):
+                "スペシャルデッキセットMEGA ダミーA・ダミーB",
+            ("スターターセットex ダミーのテストex", op.CATEGORY_SET): "スターターセットex ダミーのテストex",
+            ("スターターデッキ&ビルドセット「テストのダミーex」", op.CATEGORY_SET):
+                "スターターデッキ&ビルドセット テストのダミーex",
+            ("「99th CELEBRATION カードセット ダミーA・ダミーB」", op.CATEGORY_SET):
+                "99th CELEBRATION カードセット ダミーA・ダミーB",
+            ("ポケモンカードゲームXY 記念<テスト限定> 「ダミーのアルバムセット」", op.CATEGORY_SET):
+                "記念<テスト限定> ダミーのアルバムセット",
+            ("拡張パック「テストドラゴン」", op.CATEGORY_BOX): "テストドラゴン",
+            ("拡張パックデラックス「テストドラゴン」", op.CATEGORY_BOX): "テストドラゴンDX",
+            ("第1弾拡張パック", op.CATEGORY_BOX): None,
+            ("拡張パック「A」「B」", op.CATEGORY_BOX): None,
+        }
+        for (name, category), want in cases.items():
+            self.assertEqual(op.short_name(name, category), want, name)
+        self.assertEqual(self.records["スターターセットTEST ダミーex"]["short_name"],
+                         "スターターセットTEST ダミーex")
+        self.assertEqual(self.records["拡張パックデラックス「アルファフレイム」"]["short_name"],
+                         "アルファフレイムDX")
+
+    def test_decoded_angle_brackets_survive_and_double_encoding(self):
+        item = {"productTitle": "「ダミーセット&amp;lt;テスト&amp;amp;サンプル・ポケモンセンター限定&amp;gt;」<br>",
+                "productType": "その他の商品", "releaseDate": "2016年 6月 6日（月）"}
+        r = op.parse_product(item, checked_at="x", api_type="others")
+        self.assertEqual(r["official_name"],
+                         "「ダミーセット<テスト&サンプル・ポケモンセンター限定>」")
+        self.assertEqual(op._clean(r["official_name"]), r["official_name"])
+        self.assertEqual(r["category"], op.CATEGORY_SET)
+        self.assertEqual(op._clean("A<br/>B &lt;br&gt;C"), "A B C")
 
     def test_classify_rules(self):
         self.assertEqual(op.classify("拡張パック「X」 1カートン", "拡張パック")["exclude_reason"], "カートン")
@@ -307,6 +349,155 @@ class DetectTest(unittest.TestCase):
     def test_master_rows_from_grid(self):
         rows = op.master_rows_from_grid([["商品名", "商品区分（内部）"], ["テストドラゴン"]])
         self.assertEqual(rows, [{"商品名": "テストドラゴン", "商品区分（内部）": ""}])
+
+
+TODAY = NOW.date()  # 2026-12-13
+
+
+def item(title, released, kind="others"):
+    label = {"others": "その他の商品", "expansion": "拡張パック", "construction": "構築デッキ"}[kind]
+    return op.parse_product({"productTitle": title, "productType": label, "releaseDate": released},
+                            checked_at="2026-12-13T15:00:00+09:00", api_type=kind)
+
+
+class PolicyTest(unittest.TestCase):
+    def policy(self, records, master=MASTER, listings=(), today=TODAY):
+        detection = op.detect_new_products(records, master)
+        result = op.registration_policy(detection, today=today, listing_names=listings)
+        return {r["official_name"]: (r["policy"], r["release_phase"])
+                for action in op.ACTIONS for r in result[action]}
+
+    def test_phase_cut_off(self):
+        cases = {"2026年12月13日（日）": "upcoming", "2027年 1月 9日（土）": "upcoming",
+                 "2026年12月12日（土）": "recent",
+                 "2026年 8月15日（土）": "recent",   # exactly 120 days before
+                 "2026年 8月14日（金）": "past",     # 121 days before
+                 "2027年春発売予定": "upcoming", "発売日未定": "upcoming",
+                 "2021年冬ごろ発送予定": "unknown", "": "unknown"}
+        for text, want in cases.items():
+            self.assertEqual(op.release_phase(item("スペシャルセット ダミー", text), TODAY), want, text)
+
+    def test_five_outcomes(self):
+        records = [item("スターターセットTEST 新しいダミーex", "2027年 2月 5日（金）"),
+                   item("スペシャルデッキセットTEST ダミーA・ダミーB", "2026年11月13日（金）"),
+                   item("スターターセットTEST 古いダミーex", "2025年 2月21日（金）"),
+                   item("スターターセットTEST 売られているダミーex", "2024年 2月21日（水）"),
+                   item("スターターセットTEST ダミーex", "2029年 9月 9日（日）"),  # in MASTER
+                   item("エネルギーパック 草エネルギー", "2030年 1月 1日（火）")]
+        got = self.policy(records, listings=["ポケモンカードゲーム スターターセットTEST　売られているダミーex"])
+        self.assertEqual(got, {
+            "スターターセットTEST 新しいダミーex": ("auto_register", "upcoming"),
+            "スペシャルデッキセットTEST ダミーA・ダミーB": ("review", "recent"),
+            "スターターセットTEST 古いダミーex": ("official_only", "past"),
+            "スターターセットTEST 売られているダミーex": ("store_listed", "past"),
+            "スターターセットTEST ダミーex": ("known", "upcoming"),
+            "エネルギーパック 草エネルギー": ("out_of_scope", "upcoming"),
+        })
+
+    def test_store_listing_needs_exact_name(self):
+        records = [item("スターターセットTEST 古いダミーex", "2020年 2月21日（金）")]
+        for listing in ("スターターセットTEST 古いダミーex シュリンクなし", "古いダミーex"):
+            self.assertEqual(self.policy(records, listings=[listing])
+                             ["スターターセットTEST 古いダミーex"][0], "official_only", listing)
+
+    def test_store_listing_of_booster_box(self):
+        records = [item("拡張パック「ムカシノダミー」", "2018年 5月 5日（土）", "expansion")]
+        got = self.policy(records, listings=["ムカシノダミー BOX"])
+        self.assertEqual(got["拡張パック「ムカシノダミー」"][0], "store_listed")
+
+    def test_listing_shared_by_two_official_products_is_review(self):
+        records = [item("スペシャルBOX 同名ダミー", "2016年 1月 1日（金）"),
+                   item("スペシャルBOX 同名ダミー", "2017年 1月 1日（日）")]
+        got = op.registration_policy(op.detect_new_products(records, MASTER), today=TODAY,
+                                     listing_names=["スペシャルBOX 同名ダミー"])
+        self.assertEqual(len(got["review"]), 2)
+        self.assertEqual(got["store_listed"], [])
+
+    def test_upcoming_but_unsure_is_review(self):
+        records = [item("拡張パック「ダミーA」「ダミーB」", "2027年 3月 3日（水）", "expansion"),
+                   item("コンセプトパック「ダミーコレクション」", "2027年 3月 3日（水）", "expansion")]
+        got = self.policy(records)
+        self.assertEqual({v[0] for v in got.values()}, {"review"})
+
+    def test_ambiguous_past_without_listing_stays_official_only(self):
+        records = [item("コンセプトパック「ムカシコレクション」", "2015年 2月 2日（月）", "expansion")]
+        self.assertEqual(self.policy(records)["コンセプトパック「ムカシコレクション」"][0], "official_only")
+
+    def test_first_full_fetch_is_not_all_new(self):
+        records = fetch()[0]["records"]
+        got = self.policy(records, master=[])
+        for name, (action, phase) in got.items():
+            if phase == "past":
+                self.assertIn(action, ("official_only", "out_of_scope"), name)
+        self.assertNotIn("auto_register", {got["第1弾拡張パック"][0], got[
+            "対戦スターターパック「ダミーAVSダミーB」"][0]})
+
+    def test_run_check_reports_policy_and_run_date(self):
+        result = op.run_check(MASTER, opener=fixture_opener(), sleep=lambda s: None, now=NOW)
+        self.assertEqual(result["run_date"], "2026-12-13")
+        self.assertEqual(sum(result["policy_summary"][a] for a in op.ACTIONS), len(result["records"]))
+        self.assertEqual(op.run_date(datetime.fromisoformat("2026-12-13T16:00:00+00:00")),
+                         datetime(2026, 12, 14).date())
+
+    def test_deterministic(self):
+        records = fetch()[0]["records"]
+        a = op.registration_policy(op.detect_new_products(records, MASTER), today=TODAY)
+        b = op.registration_policy(op.detect_new_products(list(reversed(records)), MASTER), today=TODAY)
+        self.assertEqual(a, b)
+
+    def test_listing_names_from_collected(self):
+        data = {"stores": {"a": {"listings": [
+            {"raw_name": "X セット", "product_name": "X セット", "category": "スペシャルセット"},
+            {"raw_name": "OP-99 BOX", "category": "ワンピースBOX"}]}}}
+        self.assertEqual(op.listing_names_from_collected(data), ["X セット", "X セット"])
+
+
+class DailyFetchTest(unittest.TestCase):
+    def test_daily_fetch_uses_date_lower_of_the_review_window(self):
+        calls = []
+        result = op.fetch_recent(TODAY, opener=fixture_opener(calls), sleep=lambda s: None, now=NOW)
+        self.assertEqual(result["date_lower"], "2026-08-15")
+        self.assertEqual(result["status"], "ok")
+        for url in calls:
+            query = parse_qs(urlparse(url).query)
+            self.assertEqual((query["dateLowerY"], query["dateLowerM"], query["dateLowerD"]),
+                             (["2026"], ["8"], ["15"]))
+        self.assertEqual(len(calls), 4)
+
+    def test_daily_fetch_page_cap(self):
+        def opener(url):
+            data = json.loads((FIXTURES / "resultAPI_expansion_p1.json").read_text("utf-8"))
+            data["maxPage"] = op.DAILY_MAX_PAGES + 1
+            return json.dumps(data).encode()
+        result = op.fetch_recent(TODAY, product_types=["expansion"], opener=opener,
+                                 sleep=lambda s: None)
+        self.assertEqual((result["status"], result["requests"]), ("error", 1))
+
+    def test_run_check_daily_mode(self):
+        result = op.run_check(MASTER, mode="daily", opener=fixture_opener(), sleep=lambda s: None,
+                              now=NOW)
+        self.assertEqual((result["mode"], result["date_lower"]), ("daily", "2026-08-15"))
+        self.assertEqual(result["status"], "ok")
+
+    def test_saved_pages_reparse_offline(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            online = op.fetch_official_products(opener=fixture_opener(), sleep=lambda s: None,
+                                                now=NOW, raw_dir=tmp)
+            daily = op.fetch_recent(TODAY, opener=fixture_opener(), sleep=lambda s: None, now=NOW,
+                                    raw_dir=tmp)
+            names = sorted(p.name for p in Path(tmp).iterdir())
+            self.assertIn("resultAPI_expansion_p2.json", names)
+            self.assertIn("resultAPI_expansion_from20260815_p2.json", names)
+            offline = op.fetch_official_products(opener=op.raw_dir_opener(tmp),
+                                                 sleep=lambda s: None, now=NOW)
+            self.assertEqual(offline["records"], online["records"])
+            again = op.fetch_recent(TODAY, opener=op.raw_dir_opener(tmp), sleep=lambda s: None,
+                                    now=NOW)
+            self.assertEqual(again["records"], daily["records"])
+            missing = op.fetch_official_products(["peripheral"], opener=op.raw_dir_opener(tmp),
+                                                 sleep=lambda s: None)
+            self.assertEqual(missing["status"], "error")
 
 
 if __name__ == "__main__":

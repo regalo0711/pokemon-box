@@ -29,7 +29,7 @@ import re
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from .normalize import loose_match_key, normalize_name
@@ -44,20 +44,37 @@ JST = timezone(timedelta(hours=9))
 
 # Shared schema (agent D uses the same field names for Pokémon).
 RECORD_FIELDS = (
-    "official_name", "short_name", "game", "product_type", "series_code",
+    "official_name", "short_name", "game", "product_type", "category", "series_code",
     "release_date", "release_date_status", "jan_code", "official_url",
     "first_seen", "last_checked", "raw_category_label",
 )
 # Extra fields kept alongside the shared ones.
-EXTRA_FIELDS = ("release_date_raw", "other_dates", "scope", "scope_reason", "data_cat")
+EXTRA_FIELDS = ("release_date_raw", "other_dates", "scope", "scope_reason", "scope_basis",
+                "data_cat", "official_price_raw")
 
-# Series prefixes that the current ワンピBOX registration rules accept
-# (docs/category_expansion_2026-12-12.md: OP・EB・PRB booster BOXes).
-IN_SCOPE_PREFIXES = ("OP", "EB", "PRB")
+# ``category`` values (agreed with master_registry): in scope -> this key,
+# anything else -> None.
+CATEGORY_KEY = "one_piece_box"
+
+# Series prefixes of the booster lines registered in 商品マスタ as ワンピBOX
+# before 2026-12-13 (OP・EB・PRB).  Used only to *describe* a record
+# (scope_basis.known_prefix); a booster is never excluded because its prefix
+# is new (e.g. PEB).  Deck prefixes listed under ブースター make the record
+# ambiguous.
+KNOWN_BOOSTER_PREFIXES = ("OP", "EB", "PRB")
+DECK_PREFIXES = ("ST",)
+# Kept for compatibility with callers of the first version.
+IN_SCOPE_PREFIXES = KNOWN_BOOSTER_PREFIXES
 
 # Name prefixes of booster products, longest first (stripped for short_name).
 _TYPE_PREFIXES = ("プレミアムエクストラブースター", "エクストラブースター", "プレミアムブースター",
                   "ブースターパック")
+# Form word at the start of an official booster name: 〜ブースター / 〜ブースターパック.
+# The official site sells every such product as packs (「内容 1パック：カードN枚」,
+# メーカー希望小売価格 per pack); stores buy them back as BOXes of packs.
+_BOOSTER_WORD_RE = re.compile(r"^(\S*ブースター(?:パック)?)\s+\S")
+# Words that mean a set / deck / bundle even inside the ブースター category.
+_SET_WORDS = ("セット", "デッキ", "ボックス", "box", "ギフト", "バンドル", "詰め合わせ")
 
 _CODE_RE = re.compile(r"[【\[]\s*([A-Za-z]{1,5})\s*-?\s*(\d{1,3})\s*[】\]]")
 _FULL_DATE_RE = re.compile(r"(\d{4})\s*[./年-]\s*(\d{1,2})\s*[./月-]\s*(\d{1,2})")
@@ -103,7 +120,16 @@ def short_name_of(official_name: str | None) -> str | None:
         if name.startswith(prefix):
             rest = name[len(prefix):].strip()
             return rest or None
+    m = _BOOSTER_WORD_RE.match(name)
+    if m:  # a booster line whose form word is new (e.g. 〜ブースター)
+        return name[len(m.group(1)):].strip() or None
     return name
+
+
+def booster_word(official_name: str | None) -> str | None:
+    """Leading form word of a booster name (ブースターパック, エクストラブースター…)."""
+    m = _BOOSTER_WORD_RE.match((official_name or "").strip())
+    return m.group(1) if m else None
 
 
 def parse_release(text: str | None, datetime_attr: str | None = None):
@@ -157,6 +183,7 @@ def parse_list_page(page_html: str):
             dt = re.search(r'<time[^>]*datetime="([^"]*)"', p)
             datetime_attr = dt.group(1) if dt else None
             date_text = _text(re.sub(r'<span class="head"[^>]*>.*?</span>', "", p, flags=re.S))
+        price = re.search(r'class="linkListColPrice"[^>]*>.*?class="data"[^>]*>(.*?)</span>', block, re.S)
         url = html_lib.unescape(href.group(1)).strip() if href else ""
         if url and url.startswith("/"):
             url = BASE_URL + url
@@ -168,6 +195,7 @@ def parse_list_page(page_html: str):
             "date_text": date_text,
             "datetime_attr": datetime_attr,
             "other_dates": other_dates,
+            "price_raw": _text(price.group(1)) if price else None,
         })
     max_page = None
     m = re.search(r'class="pageMax"[^>]*>\s*(\d+)\s*<', page_html)
@@ -202,52 +230,98 @@ def parse_detail_page(page_html: str) -> dict:
                 and len(line) <= 12 and _FULL_DATE_RE.search(lines[i + 1]):
             other_dates[line] = lines[i + 1]
     release_date, status, raw = parse_release(release_raw)
+    contents = price = None
+    for i, line in enumerate(lines[:-1]):
+        if line == "内容" and contents is None:
+            contents = lines[i + 1]
+        elif line == "メーカー希望小売価格" and price is None:
+            price = lines[i + 1]
     jan = re.search(r"JAN(?:コード)?\s*[:：]?\s*(\d{13}|\d{8})\b", " ".join(lines))
     return {"official_name": official_name, "release_date": release_date,
             "release_date_status": status, "release_date_raw": raw,
-            "other_dates": other_dates, "jan_code": jan.group(1) if jan else None}
+            "other_dates": other_dates, "jan_code": jan.group(1) if jan else None,
+            # Form evidence, e.g. "1パック：カード6枚（全126種+1種）" and "240円(税込)".
+            "contents_raw": contents, "price_raw": price,
+            "sold_as_packs": bool(contents and re.match(r"1\s*パック", contents))}
 
 
 # ------------------------------------------------------------------ classify
 
-def classify(title: str, data_cat: str | None, category_label: str | None = None):
-    """Return (scope, reason): scope is in_scope / excluded / ambiguous."""
+def classify_with_basis(title: str, data_cat: str | None, category_label: str | None = None):
+    """Return (scope, reason, basis); scope is in_scope / excluded / ambiguous.
+
+    Decided by the official category (``data-cat`` and its label) and the form
+    evidence in the official name, never by whether the series prefix is
+    already known:
+    - in_scope: category ブースター + a booster form word at the start of the
+      name (ブースターパック / エクストラブースター / プレミアムブースター /
+      プレミアムエクストラブースター / any other 〜ブースター) + exactly one
+      series code + no set/deck words.  These are pack products that stores
+      buy back as BOXes of packs.
+    - excluded: decks, supplies, other set products, English edition, cartons,
+      graded items, single packs.
+    - ambiguous (review, never auto): unknown category, category and label
+      disagree, booster without a form word, no/several codes, set/deck words,
+      a deck prefix listed under ブースター.
+    ``basis`` records the evidence used (for ``scope_basis``)."""
     name = normalize_name(title or "")
-    for word, reason in _EXCLUDE_WORDS:
-        if word in name:
-            return "excluded", reason
     codes = parse_series_codes(title)
-    if data_cat == "decks" or "デッキ" in (category_label or ""):
-        return "excluded", "デッキ商品（スタートデッキ等。現行のワンピBOX登録ルールの対象外）"
-    if data_cat == "others" or (category_label or "") == "その他":
+    word = booster_word(title)
+    prefix = codes[0].split("-")[0] if len(codes) == 1 else None
+    label = category_label or ""
+    basis = {"data_cat": data_cat, "category_label": category_label, "form_word": word,
+             "series_codes": codes, "series_prefix": prefix,
+             "known_prefix": (prefix in KNOWN_BOOSTER_PREFIXES) if prefix else None}
+    cat_text = f"公式分類={label or '表示なし'}（data-cat={data_cat or 'なし'}）"
+    for w, reason in _EXCLUDE_WORDS:
+        if w in name:
+            return "excluded", f"{reason}／{cat_text}", basis
+    if data_cat == "decks" or "デッキ" in label:
+        return "excluded", f"デッキ商品（スタートデッキ等）／{cat_text}", basis
+    if data_cat == "others" or label == "その他":
         if any(w in name for w in ("スリーブ", "プレイマット", "カードケース", "ストレージ",
                                    "デッキケース", "ローダー", "ファイル", "ポーチ", "ダイス",
                                    "シート", "マーカー")):
-            return "excluded", "サプライ"
-        return "excluded", "その他の商品（現行のワンピBOX登録ルールの対象外）"
-    if data_cat != "boosters" and (category_label or "") != "ブースター":
-        return "ambiguous", f"分類が不明（data-cat={data_cat!r}, 表示={category_label!r}）"
+            return "excluded", f"サプライ／{cat_text}", basis
+        return "excluded", f"その他の商品（セット商品等）／{cat_text}", basis
+    if data_cat != "boosters" and label != "ブースター":
+        return "ambiguous", f"分類が不明（data-cat={data_cat!r}, 表示={category_label!r}）", basis
+    if data_cat != "boosters" or label not in ("ブースター", ""):
+        return "ambiguous", f"分類と表示が食い違う（data-cat={data_cat!r}, 表示={category_label!r}）", basis
+    if not word:
+        return "ambiguous", f"{cat_text}だが商品名に「〜ブースター」の形態語がない（形態が不明）", basis
     if not codes:
-        return "ambiguous", "ブースターだが型番が読めない"
+        return "ambiguous", f"{cat_text}・形態語={word}だが型番が読めない", basis
     if len(codes) > 1:
-        return "ambiguous", f"型番が複数ある（{'・'.join(codes)}）"
-    prefix = codes[0].split("-")[0]
-    if prefix in IN_SCOPE_PREFIXES:
-        return "in_scope", f"ブースター（{prefix}）"
-    return "ambiguous", (f"ブースターだが型番 {prefix} は現行のワンピBOX登録ルール"
-                         f"（{'・'.join(IN_SCOPE_PREFIXES)}）に含まれない。要確認")
+        return "ambiguous", f"{cat_text}・型番が複数ある（{'・'.join(codes)}）", basis
+    if prefix in DECK_PREFIXES:
+        return "ambiguous", f"{cat_text}だが型番 {codes[0]} はデッキの型番", basis
+    hits = [w for w in _SET_WORDS if w in name]
+    if hits:
+        return "ambiguous", f"{cat_text}だが商品名にセット等の語（{'・'.join(hits)}）がある", basis
+    known = "既存の型番系列" if prefix in KNOWN_BOOSTER_PREFIXES else "新しい型番系列"
+    return "in_scope", (f"{cat_text}・形態語={word}（パック商品＝BOX買取の対象）・"
+                        f"型番={codes[0]}（{known} {prefix}）"), basis
+
+
+def classify(title: str, data_cat: str | None, category_label: str | None = None):
+    """Return (scope, reason): scope is in_scope / excluded / ambiguous."""
+    scope, reason, _ = classify_with_basis(title, data_cat, category_label)
+    return scope, reason
 
 
 def build_record(item: dict, now: str) -> dict:
     title = item.get("title") or None
     codes = parse_series_codes(title or "")
     release_date, status, raw = parse_release(item.get("date_text"), item.get("datetime_attr"))
-    scope, reason = classify(title or "", item.get("data_cat"), item.get("category_label"))
+    scope, reason, basis = classify_with_basis(title or "", item.get("data_cat"),
+                                               item.get("category_label"))
     record = {
         "official_name": title,
         "short_name": short_name_of(title),
         "game": "one_piece",
         "product_type": "box" if scope == "in_scope" else None,
+        "category": CATEGORY_KEY if scope == "in_scope" else None,
         "series_code": codes[0] if len(codes) == 1 else None,
         "release_date": release_date,
         "release_date_status": status,
@@ -260,7 +334,10 @@ def build_record(item: dict, now: str) -> dict:
         "other_dates": dict(item.get("other_dates") or {}),
         "scope": scope,
         "scope_reason": reason,
+        "scope_basis": basis,
         "data_cat": item.get("data_cat"),
+        # Official list price is per pack (not per BOX); kept as written.
+        "official_price_raw": item.get("price_raw"),
     }
     return record
 
@@ -316,7 +393,7 @@ def fetch_official_products(subcategory: str = "boosters", *, opener=None, delay
     """
     now = now or _now_iso()
     result = {"ok": False, "error": None, "subcategory": subcategory, "pages_fetched": 0,
-              "listed": 0, "records": [], "fetched_at": now}
+              "requests": 0, "listed": 0, "records": [], "fetched_at": now}
     try:
         if subcategory not in SUBCATEGORIES:
             result["error"] = f"未対応の分類: {subcategory}"
@@ -331,6 +408,7 @@ def fetch_official_products(subcategory: str = "boosters", *, opener=None, delay
             if page > 1:
                 sleep(delay)
             url = LIST_URL.format(subcategory=subcategory, page=page)
+            result["requests"] += 1
             try:
                 page_html = opener(url, timeout)
             except (urllib.error.URLError, OSError, ValueError) as exc:
@@ -367,6 +445,32 @@ def fetch_official_products(subcategory: str = "boosters", *, opener=None, delay
         result["ok"] = False
         result["error"] = f"想定外のエラー: {type(exc).__name__}: {exc}"
     return result
+
+
+DAILY_MAX_PAGES = 5   # boosters index is 3 pages (2026-12); stop well before "all" (16)
+
+
+def daily_check(master_rows: list[dict], *, opener=None, delay: float = 3.0,
+                now: str | None = None, sleep=time.sleep,
+                previous: list[dict] | None = None, raw_dir: str | Path | None = None) -> dict:
+    """Cheap daily check: the ブースター index only (about 3 requests, no detail
+    pages), then new-product detection with the past-vs-new policy.  Never
+    raises.  Returns {"ok", "error", "requests", "fetch", "detection",
+    "summary"}; a failed or partial fetch still returns, with every auto
+    candidate turned into review."""
+    fetched = fetch_official_products("boosters", opener=opener, delay=delay,
+                                      max_pages=DAILY_MAX_PAGES, now=now, sleep=sleep,
+                                      previous=previous, raw_dir=raw_dir)
+    try:
+        detection = detect_new_products(fetched["records"], master_rows,
+                                        run_date=run_date_of(fetched["fetched_at"]),
+                                        fetch_ok=bool(fetched["ok"]))
+    except Exception as exc:  # noqa: BLE001 - never raise into the pipeline
+        detection = {"new": [], "known": [], "ambiguous": [], "excluded": []}
+        fetched = dict(fetched, ok=False,
+                       error=f"照合で想定外のエラー: {type(exc).__name__}: {exc}")
+    return {"ok": fetched["ok"], "error": fetched["error"], "requests": fetched.get("requests", 0),
+            "fetch": fetched, "detection": detection, "summary": summarize(fetched, detection)}
 
 
 # ------------------------------------------------------------ new detection
@@ -428,12 +532,89 @@ def _master_names(view: dict) -> set[str]:
     return names
 
 
-def detect_new_products(records: list[dict], master_rows: list[dict]) -> dict:
+# ------------------------------------------------------- past vs. new policy
+#
+# Stateless: decided from the release date, the run date and 商品マスタ only,
+# so the first full fetch never turns the back catalogue into "new" products.
+#   upcoming : release_date >= run date (JST)          -> auto
+#              (review instead when 商品マスタ has no product of that series
+#               prefix yet: the first product of a new line is checked once)
+#   recent   : run date - RECENT_DAYS <= release_date < run date -> review
+#   past     : release_date < run date - RECENT_DAYS   -> store_only
+#              (registered only when a store lists it; master_registry does that)
+#   undated  : 発売日 未定/不明                          -> review
+# Guards: a partial/failed fetch or more than MAX_AUTO_PER_RUN auto candidates
+# in one run turns every auto into review.  Known/excluded records: none.
+RECENT_DAYS = 120          # same window length as master_registry.RECENT_DAYS
+MAX_AUTO_PER_RUN = 5
+
+
+def run_date_of(now: str | None = None) -> date:
+    """JST calendar date of an ISO timestamp (default: now)."""
+    if now:
+        try:
+            value = datetime.fromisoformat(now)
+            if value.tzinfo is None:
+                value = value.replace(tzinfo=JST)
+            return value.astimezone(JST).date()
+        except ValueError:
+            pass
+    return datetime.now(JST).date()
+
+
+def release_window(release_date: str | None, run_date: date) -> str:
+    """upcoming / recent / past / undated (see the policy above)."""
+    try:
+        released = date.fromisoformat(release_date) if release_date else None
+    except ValueError:
+        released = None
+    if released is None:
+        return "undated"
+    if released >= run_date:
+        return "upcoming"
+    if (run_date - released).days <= RECENT_DAYS:
+        return "recent"
+    return "past"
+
+
+def _registration(entry: dict, bucket: str, run_date: date, master_prefixes: set) -> dict:
+    record = entry["record"]
+    window = release_window(record.get("release_date"), run_date)
+    out = {"action": "none", "reason": "", "release_window": window}
+    if bucket == "excluded":
+        out["reason"] = "対象外"
+    elif bucket == "known":
+        out["reason"] = "商品マスタに登録済み"
+    elif bucket == "ambiguous":
+        out.update(action="review", reason=f"要確認: {entry.get('reason') or ''}")
+    elif window == "upcoming":
+        prefix = (record.get("series_code") or "").split("-")[0]
+        if prefix and prefix not in master_prefixes:
+            out.update(action="review", reason=(f"新しい型番系列（{prefix}）の最初の商品。"
+                                                "BOX買取の対象か一度確認する"))
+        else:
+            out.update(action="auto", reason=f"これから発売（発売日 {record['release_date']}）")
+    elif window == "recent":
+        out.update(action="review", reason=(f"発売済み（発売日 {record['release_date']}、"
+                                            f"{RECENT_DAYS}日以内）。確認してから登録"))
+    elif window == "past":
+        out.update(action="store_only", reason=(f"過去の商品（発売日 {record['release_date']}）。"
+                                                "店舗の掲載があるときだけ登録"))
+    else:
+        out.update(action="review", reason=f"発売日が{record.get('release_date_status') or '不明'}")
+    return out
+
+
+def detect_new_products(records: list[dict], master_rows: list[dict], *,
+                        run_date: date | None = None, fetch_ok: bool = True) -> dict:
     """Compare official records with master rows (ONE PIECE rows only).
 
     Match order: series code -> normalized name (exact, then loose key) -> URL.
     Returns {"new", "known", "ambiguous", "excluded"}; every entry carries the
-    record plus ``match`` details.  Pure and idempotent.
+    record, ``match`` details and ``registration`` (action auto / review /
+    store_only / none, reason, release_window; policy above).  ``run_date``
+    defaults to the JST date of the latest ``last_checked``.  Pure and
+    idempotent.
     """
     masters = []
     for row in master_rows:
@@ -504,6 +685,24 @@ def detect_new_products(records: list[dict], master_rows: list[dict]) -> dict:
         else:
             entry["reason"] = "商品マスタに型番・名前・URLのいずれも一致しない"
             out["new"].append(entry)
+
+    if run_date is None:
+        checked = [r.get("last_checked") for r in records if r.get("last_checked")]
+        run_date = run_date_of(max(checked) if checked else None)
+    master_prefixes = {c.split("-")[0] for m in masters for c in m["codes"]}
+    for bucket, entries in out.items():
+        for entry in entries:
+            entry["registration"] = _registration(entry, bucket, run_date, master_prefixes)
+    auto = [e for e in out["new"] if e["registration"]["action"] == "auto"]
+    guard = None
+    if not fetch_ok:
+        guard = "公式一覧の取得が不完全なため自動登録しない"
+    elif len(auto) > MAX_AUTO_PER_RUN:
+        guard = (f"自動登録の候補が一度に{len(auto)}件（上限{MAX_AUTO_PER_RUN}件）。"
+                 "初回取得やページ構造の変化の可能性があるため確認する")
+    if guard:
+        for entry in auto:
+            entry["registration"].update(action="review", reason=guard)
     return out
 
 
@@ -517,4 +716,12 @@ def summarize(fetch_result: dict, detection: dict) -> dict:
         "ambiguous_scope": sum(1 for r in records if r.get("scope") == "ambiguous"),
         "new": len(detection["new"]), "known": len(detection["known"]),
         "ambiguous": len(detection["ambiguous"]),
+        "auto": _count_action(detection, "auto"),
+        "review": _count_action(detection, "review"),
+        "store_only": _count_action(detection, "store_only"),
     }
+
+
+def _count_action(detection: dict, action: str) -> int:
+    return sum(1 for entries in detection.values() for e in entries
+               if (e.get("registration") or {}).get("action") == action)
