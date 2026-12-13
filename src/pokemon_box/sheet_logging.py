@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from .sheet_schema import (LOG_HEADERS, LOG_SHEET, SETTINGS_HEADERS, column_letter,
-                           display_time)
+                           display_time, status_label)
 
 LAST_ROW = 1000
 COUNT_HEADINGS = {"シュリンクあり件数": "シュリンクあり", "シュリンクなし件数": "シュリンクなし"}
@@ -232,7 +232,8 @@ def update_store_status(client, settings: dict, counts: dict[str, int],
 
     ``fetched_at=None`` (nothing collected) keeps the last update time.
     """
-    values: dict[str, object] = {"取得状態": status}
+    # 取得状態 is shown in Japanese with the code (E9); no program reads it back.
+    values: dict[str, object] = {"取得状態": status_label(status)}
     if fetched_at is not None:
         values["最終更新日時"] = display_time(fetched_at)
     for heading, category in COUNT_HEADINGS.items():

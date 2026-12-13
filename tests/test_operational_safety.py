@@ -254,7 +254,7 @@ class CountBreakdownTests(unittest.TestCase):
         self.assertEqual(c["取得"], sum(c[k] for k in ("有効価格", "状態不明", "未照合",
                                                      "安全上限除外", "その他除外")))
         text, _, _ = actions_report(out)
-        self.assertIn("| ラウンジ | success | 未開封 5 | 1 |", text)
+        self.assertIn("| ラウンジ | 成功（success） | 未開封 5 | 1 |", text)
         self.assertIn("| BOX価格比較 | ラウンジ | 5 | 3 | 1 | 1 | 1 | 1 | 1 |", text)
         detail = next(r for r in logs(client) if r[2] == "全件取得")[5]
         self.assertIn("取得 未開封 5件", detail)

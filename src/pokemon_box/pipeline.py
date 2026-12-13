@@ -24,7 +24,7 @@ from .sheet_logging import (COUNT_HEADINGS, LABEL_COUNT_KIND, append_run_log, ap
                             write_run_records)
 from .shops import SHOP_BY_ID, SHOPS, Shop
 from .sheet_schema import (BOX_SPEC, CATEGORY_SPECS, LOG_SHEET, SORT_OPTIONS, SPEC_BY_KEY,
-                           ComparisonSpec)
+                           ComparisonSpec, status_label)
 
 
 @dataclass
@@ -648,7 +648,7 @@ def actions_report(result: dict | None, *, error: str = "") -> tuple[str, list[s
         elif state == "warning" or store.get("drop_alerts"):
             notes.append(f"::warning title={label} 要確認::{'; '.join(problems)}")
         valid = valid_by_store.get(label, 0) if state not in ("skipped", "error") else ""
-        lines.append(f"| {label} | {state} | {counts} | {valid} | "
+        lines.append(f"| {label} | {status_label(state)} | {counts} | {valid} | "
                      f"{'; '.join(p for p in problems if p)} |")
     rows = [(sheet, label, c) for sheet, per_store in breakdown for label, c in per_store.items()]
     if rows:

@@ -80,3 +80,16 @@ class SheetLoggingTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StatusDisplayTests(unittest.TestCase):
+    """E9: staff read Japanese; the codes stay the data programs read."""
+
+    def test_known_codes_show_japanese_with_the_code(self):
+        from pokemon_box.sheet_schema import status_label
+        self.assertEqual(status_label("success"), "成功（success）")
+        self.assertEqual(status_label("warning"), "要確認（warning）")
+        self.assertEqual(status_label("error"), "エラー（error）")
+        self.assertEqual(status_label("skipped"), "対象外（skipped）")
+        self.assertEqual(status_label("unknown"), "unknown")  # never guessed
+        self.assertEqual(status_label(""), "")

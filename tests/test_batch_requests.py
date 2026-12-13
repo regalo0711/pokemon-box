@@ -190,7 +190,7 @@ class RunRecordTests(unittest.TestCase):
         self.assertEqual([r[1:5] for r in self.logs(sheet)],
                          [["マサイ", "全件取得", "success", 3], ["マサイ", "状態別件数", "info", 2]])
         row = sheet.grids[LOG_SHEET][settings["row_number"] - 1]
-        self.assertEqual(row[settings["columns"]["取得状態"]], "success")
+        self.assertEqual(row[settings["columns"]["取得状態"]], "成功（success）")
 
     def test_hand_edits_during_the_run_are_kept(self):
         sheet = workbook()

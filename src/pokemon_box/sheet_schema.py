@@ -167,6 +167,22 @@ SETTINGS_HEADERS = ["店舗", "取得ON/OFF", "シュリンクあり件数", "�
 LEGACY_SETTINGS_HEADERS = ["店舗", "取得ON/OFF", "シュリンクあり件数", "シュリンクなし件数",
                            "最終更新日時", "取得状態", "件数急減閾値", "備考"]
 LOG_HEADERS = ["実行日時", "店舗", "種別", "状態", "件数", "詳細"]
+# Japanese display of the internal status codes (E9).  The codes stay the
+# data everywhere (outcomes, run log 状態, history, collected data); only the
+# cells and lines staff read show 「日本語（code）」.  The code is kept in the
+# text so the manual and older log rows can still be matched.
+STATUS_LABELS = {"success": "成功", "warning": "要確認", "error": "エラー",
+                 "skipped": "対象外", "info": "情報", "stale": "前回価格",
+                 "saved": "保存"}
+
+
+def status_label(code: str) -> str:
+    """「成功（success）」 for a known code; anything else is shown unchanged."""
+    label = STATUS_LABELS.get(code) if isinstance(code, str) else None
+    return f"{label}（{code}）" if label else code
+
+
+
 SORT_SETTING_HEADER = "表示順"
 SORT_OPTIONS = (
     "発売日が新しい順", "発売日が古い順", "商品名順", "最高買取価格が高い順",

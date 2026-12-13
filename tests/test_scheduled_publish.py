@@ -140,8 +140,8 @@ class ScheduledPublishBehaviourTests(unittest.TestCase):
         text, notes, failed = actions_report(out)
         self.assertEqual(failed, ["北斎"])
         self.assertTrue(any(n.startswith("::error title=北斎 取得失敗::") for n in notes))
-        self.assertIn("| 北斎 | error |", text)
-        self.assertIn("| ホムラ | success |", text)
+        self.assertIn("| 北斎 | エラー（error） |", text)
+        self.assertIn("| ホムラ | 成功（success） |", text)
 
     def test_a_count_drop_is_a_warning_not_a_failure(self):
         self.publish_all(hokusai_fixture())
@@ -182,7 +182,7 @@ class MainExitCodeTests(unittest.TestCase):
     def test_manual_publish_keeps_exit_code_zero(self):
         code, summary = self.publish(self.result("error"))
         self.assertEqual(code, 0)
-        self.assertIn("| 北斎 | error |", summary)
+        self.assertIn("| 北斎 | エラー（error） |", summary)
 
     def test_scheduled_publish_fails_after_publishing_when_a_store_failed(self):
         self.assertEqual(self.publish(self.result("error"), "--fail-on-store-error")[0], 1)
