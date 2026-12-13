@@ -35,7 +35,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import history, history_import
+from . import history, history_import, history_staging
 
 BULK_CHUNK = 2000      # rows per values.append (≈ 0.7 MB; Google recommends ≤ 2 MB)
 READ_WINDOW = 20000    # rows per read when indexing a month sheet
@@ -475,6 +475,29 @@ def summary(report: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+STAGING_HOW = "ローカル取得（履歴取込用ファイル）"
+
+
+def load_staging(sheet_id: str, *, config: str, official_id: str, client_for) -> tuple[list[Unit], list[str]]:
+    """Units from the operator's staging spreadsheet (history_staging); never
+    the official or a history file.  Problems instead of rows on any doubt."""
+    import re
+    if not re.fullmatch(r"[A-Za-z0-9_-]{20,}", sheet_id or ""):
+        return [], ["履歴取込用ファイルのIDの形式が違います"]
+    try:
+        reserved = set(history.destinations(config, official_id=official_id).values())
+    except history.HistoryError:
+        reserved = set()
+    if sheet_id == official_id or sheet_id in reserved:
+        return [], ["履歴取込用ファイルに正式スプレッドシート・履歴ファイルは指定できません"]
+    try:
+        observations, runs = history_staging.read(client_for(sheet_id))
+        return [Unit("履歴取込用ファイル", STAGING_HOW, o, r)
+                for o, r in history_staging.by_run(observations, runs)], []
+    except Exception as exc:  # not shared, altered, incomplete
+        return [], [f"履歴取込用ファイルを読めません：{type(exc).__name__}: {exc}"]
+
+
 def source_problems(expected: str, units: list[Unit], skipped: list[dict]) -> list[str]:
     """Every requested run must have given rows; nothing may be skipped silently.
 
@@ -506,12 +529,23 @@ def main() -> int:
                         help="run IDs that were requested: one without a source stops the import")
     parser.add_argument("--failed-runs", default="",
                         help="run IDs (from the requested ones) whose publish stopped: 実行モード publish-failed")
+    parser.add_argument("--staging-sheet", default="",
+                        help="ID of a staging spreadsheet of local- rows (history_staging)")
     parser.add_argument("--report", type=Path)
     args = parser.parse_args()
     token = os.environ["ACCESS_TOKEN"]
     with tempfile.TemporaryDirectory() as scratch:
         units, skipped = load_sources(sorted(args.sources), Path(scratch))
-        problems = source_problems(args.expect_runs, units, skipped)
+        staged, problems = [], []
+        if args.staging_sheet.strip():
+            staged, problems = load_staging(
+                args.staging_sheet.strip(), config=os.environ.get("HISTORY_SPREADSHEETS", ""),
+                official_id=os.environ["SPREADSHEET_ID"].strip(),
+                client_for=lambda sheet_id: SheetsClient(sheet_id, token))
+            if not staged and not problems:
+                problems.append("履歴取込用ファイルに行がありません")
+        problems = source_problems(args.expect_runs, units + staged, skipped) + problems
+        units += staged
         report = run_import(units, config=os.environ.get("HISTORY_SPREADSHEETS", ""),
                             official_id=os.environ["SPREADSHEET_ID"].strip(),
                             client_for=lambda sheet_id: SheetsClient(sheet_id, token),

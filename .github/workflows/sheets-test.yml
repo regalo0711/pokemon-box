@@ -37,6 +37,10 @@ on:
         description: 'history-import modes: IDs of earlier runs whose collected-data artifacts to add to the price history (space or comma separated; append :failed to a publish run whose sheet write stopped)'
         type: string
         default: ''
+      import_staging_sheet:
+        description: 'history-import modes: ID of a restricted staging spreadsheet of local- history rows (made by pokemon_box.history_staging, shared with the service account as viewer)'
+        type: string
+        default: ''
 
 # 手動実行と定期実行を1本ずつ順に動かす。実行中の処理は新しい実行で止めない
 # （待機中の実行は1件だけ保持され、さらに新しい実行が来ると待機中の古い方が取り消される）。
@@ -176,6 +180,7 @@ jobs:
           PYTHONPATH: src:.
           DISCARD: ${{ inputs.discard_changes }}
           IMPORT_RUN_IDS: ${{ inputs.import_run_ids }}
+          IMPORT_STAGING_SHEET: ${{ inputs.import_staging_sheet }}
           # 追加カテゴリ：定期実行ではBOX・ポケカセット・ワンピBOXを1ジョブで反映。
           # 手動実行では指定したときだけ（空 = BOXのみ）
           CATEGORIES: ${{ github.event_name == 'schedule' && 'pokemon_sets,one_piece_box' || inputs.categories }}
@@ -204,8 +209,18 @@ jobs:
               ids=$(echo "$IMPORT_RUN_IDS" | tr ',' ' ' | sed 's/:failed//g')
               failed=$(echo "$IMPORT_RUN_IDS" | tr ',' ' ' | tr ' ' '\n' | sed -n 's/^\([0-9]\{8,\}\):failed$/\1/p' | tr '\n' ' ')
               set -- --expect-runs "$ids" --failed-runs "$failed"
+              # ローカル取得分：運用者のドライブの履歴取込用ファイル（制限付き・サービスアカウントに閲覧共有）
+              if [ -n "$IMPORT_STAGING_SHEET" ]; then
+                if ! printf '%s' "$IMPORT_STAGING_SHEET" | grep -Eq '^[A-Za-z0-9_-]{20,}$'; then
+                  echo "::error title=価格履歴の取込::履歴取込用ファイルのIDの形式が違います"; exit 1
+                fi
+                set -- "$@" --staging-sheet "$IMPORT_STAGING_SHEET"
+              fi
               if [ "$STORE_MODE" = history-import ]; then set -- "$@" --apply; fi
-              python3 -m pokemon_box.history_bulk "$@" history-import-source/*/ ;;
+              for dir in history-import-source/*/; do
+                if [ -d "$dir" ]; then set -- "$@" "$dir"; fi
+              done
+              python3 -m pokemon_box.history_bulk "$@" ;;
             restore-dry-run|restore)
               set -- --mode "$STORE_MODE" --backup-dir backups \
                 --backup "$(ls restore-source/pre-migration-*.json | tail -n 1)"
