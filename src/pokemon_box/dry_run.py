@@ -14,7 +14,14 @@ from .memory_sheets import MemorySheets
 from .migration import migrate, plan
 from .pipeline import run_all
 from .restore import compare, plan_restore, restore
-from .export import sort_setting as sort_setting_value
+from .export import resolve_sort_setting
+
+
+def sort_setting_value(client) -> str:
+    """表示順 as a publish would use it: an invalid M1 is reported with the
+    fallback (never raises, like publish-all)."""
+    sort = resolve_sort_setting(client)
+    return sort["order"] if not sort["warning"] else f"{sort['order']}（M1不正のため代替）"
 from .sheet_logging import _log_header_row, read_layout
 from .sheet_schema import (BOX_SPEC, COMPARISON_COLUMNS, COMPARISON_HEADERS, COMPARISON_SHEET, LOG_SHEET,
                            MASTER_SHEET, VISIBLE_COMPARISON_COUNT, column_letter, shop_key)

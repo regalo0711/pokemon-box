@@ -446,3 +446,16 @@ class SmallFixTests(unittest.TestCase):
 if __name__ == "__main__":
     unittest.main()
 
+
+class DryRunSortSettingTests(unittest.TestCase):
+    def test_dry_run_tolerates_an_invalid_sort_setting(self):
+        from pokemon_box.dry_run import rehearse
+        from test_backup_restore import decorated_legacy
+        live = decorated_legacy()
+        row = live.grids[LOG][0]
+        row[row.index("表示順") + 1] = "誤字"
+        homura = CollectionResult([rec("homura", "ブラックボルト", "シュリンクあり", 19500)],
+                                  {"シュリンクあり": 1, "シュリンクなし": 0}, T1, {})
+        report = rehearse(live, enable=(), factory=lambda shop: FakeCollector(homura))
+        self.assertIn("M1不正のため代替", report["publish"]["sort_setting"])
+        self.assertEqual(live.writes, [])
