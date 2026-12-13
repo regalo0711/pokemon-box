@@ -279,7 +279,7 @@ class PipelineTests(unittest.TestCase):
         layout = read_layout(client)
         masai = store_settings(layout, "マサイ")
         masai_row = layout["stores"]["マサイ"][1]
-        self.assertEqual(masai_row[masai["columns"]["取得状態"]], "error")
+        self.assertEqual(masai_row[masai["columns"]["取得状態"]], "エラー（error）")
         self.assertIn("site down", masai_row[masai["columns"]["エラー詳細"]])
         logs = client.get_values("'設定・ログ'!A1:F1000")
         self.assertTrue(any(r[1:3] == ["マサイ", "取得失敗"] for r in logs if len(r) > 2))

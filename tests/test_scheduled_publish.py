@@ -33,7 +33,8 @@ class WorkflowScheduleTests(unittest.TestCase):
         # Every earlier option is kept, in order; later ones are only appended.
         self.assertIn("options: [none, dry-run, migrate-dry-run, migrate, publish-all, "
                       "restore-dry-run, restore, add-category-sheets, add-store-order, "
-                      "apply-layout, history-import-dry-run, history-import]", WORKFLOW)
+                      "apply-layout, history-import-dry-run, history-import, backup-only]",
+                      WORKFLOW)
 
     def test_scheduled_runs_publish_every_category_in_one_job(self):
         # Scheduled: BOX + both category sheets in the same publish-all job.
@@ -84,6 +85,22 @@ class WorkflowScheduleTests(unittest.TestCase):
                          "-m pokemon_box.pipeline --mode publish")
         self.assertEqual(self.run_case("dry-run", "false"), "-m pokemon_box.pipeline --mode dry-run")
 
+    def test_backup_only_saves_the_backup_artifact_and_writes_nothing(self):
+        # E7: a quick backup before hand work.  The backup steps run (read-only
+        # backup, artifact sheets-backup usable by restore); the main step only
+        # prints a line and calls no pipeline mode.
+        for name in ("Back up the sheets before changing their layout",
+                     "Keep the pre-migration backup before changing the sheet"):
+            self.assertIn("env.STORE_MODE == 'backup-only'", step(name))
+        self.assertIn("name: sheets-backup", step("Keep the pre-migration backup"))
+        self.assertIn("--mode backup --backup-dir backups", step("Back up the sheets"))
+        out = self.run_case("backup-only", "false")
+        self.assertNotIn("pokemon_box", out)
+        self.assertIn("バックアップのみ", out)
+        for name in ("Keep the collected raw data", "Keep the pre-restore state",
+                     "Apply store and product display order", "Download backup for restore"):
+            self.assertNotIn("backup-only", step(name))
+
 
 class ScheduledPublishBehaviourTests(unittest.TestCase):
     """The scheduled run is publish-all: the same safety rules apply."""
@@ -123,8 +140,8 @@ class ScheduledPublishBehaviourTests(unittest.TestCase):
         text, notes, failed = actions_report(out)
         self.assertEqual(failed, ["北斎"])
         self.assertTrue(any(n.startswith("::error title=北斎 取得失敗::") for n in notes))
-        self.assertIn("| 北斎 | error |", text)
-        self.assertIn("| ホムラ | success |", text)
+        self.assertIn("| 北斎 | エラー（error） |", text)
+        self.assertIn("| ホムラ | 成功（success） |", text)
 
     def test_a_count_drop_is_a_warning_not_a_failure(self):
         self.publish_all(hokusai_fixture())
@@ -165,7 +182,7 @@ class MainExitCodeTests(unittest.TestCase):
     def test_manual_publish_keeps_exit_code_zero(self):
         code, summary = self.publish(self.result("error"))
         self.assertEqual(code, 0)
-        self.assertIn("| 北斎 | error |", summary)
+        self.assertIn("| 北斎 | エラー（error） |", summary)
 
     def test_scheduled_publish_fails_after_publishing_when_a_store_failed(self):
         self.assertEqual(self.publish(self.result("error"), "--fail-on-store-error")[0], 1)

@@ -19,12 +19,13 @@ from collectors.common import CollectionResult
 from .export import COUNT_KINDS, SORT_LOG_KIND, ShopRun, publish_prices
 from .models import FetchStatus
 from .sheet_logging import (COUNT_HEADINGS, LABEL_COUNT_KIND, append_run_log, append_run_logs,
-                            check_count_drop, latest_log_detail, previous_label_counts,
+                            check_count_drop, drop_repeated_entries, latest_log_detail,
+                            previous_label_counts,
                             read_layout, store_settings, update_drop_alerts,
                             write_run_records)
 from .shops import SHOP_BY_ID, SHOPS, Shop
 from .sheet_schema import (BOX_SPEC, CATEGORY_SPECS, LOG_SHEET, SORT_OPTIONS, SPEC_BY_KEY,
-                           ComparisonSpec)
+                           ComparisonSpec, status_label)
 
 
 @dataclass
@@ -307,8 +308,11 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
              if r.get("store_order")}
     store_order = (_apply_store_order(client, entries, known)
                    if (summary is not None or category_summaries) else None)
-    write_run_records(client, statuses, entries)
-    return {"publish": summary, "categories": category_summaries, "store_order": store_order,
+    logged_at = now()  # the rows' 実行日時 and the day the repeats are compared on
+    record_error = write_run_records(
+        client, statuses, drop_repeated_entries(entries, layout["rows"], logged_at),
+        now=logged_at)
+    return {"publish": summary, "record_error": record_error, "categories": category_summaries, "store_order": store_order,
             "sort": sort, "product_order": product_order, "category_errors": bad_categories,
             "stores": {label: {"state": o.state, "detail": o.detail, "counts": o.counts,
                                "failures": o.failures,
@@ -648,7 +652,7 @@ def actions_report(result: dict | None, *, error: str = "") -> tuple[str, list[s
         elif state == "warning" or store.get("drop_alerts"):
             notes.append(f"::warning title={label} 要確認::{'; '.join(problems)}")
         valid = valid_by_store.get(label, 0) if state not in ("skipped", "error") else ""
-        lines.append(f"| {label} | {state} | {counts} | {valid} | "
+        lines.append(f"| {label} | {status_label(state)} | {counts} | {valid} | "
                      f"{'; '.join(p for p in problems if p)} |")
     rows = [(sheet, label, c) for sheet, per_store in breakdown for label, c in per_store.items()]
     if rows:
@@ -684,7 +688,16 @@ def actions_report(result: dict | None, *, error: str = "") -> tuple[str, list[s
         else:
             lines.append(f"- {sheet}：{category.get('records', 0)}件、"
                          f"商品 {category.get('products', 0)}、新規商品 {category.get('new_products', 0)}")
+    if result.get("record_error"):
+        # Prices are published; the scheduled run fails so it is noticed (M2).
+        lines.append(f"- 設定・ログ：**店舗の状態を記録できませんでした**（価格は反映済み）"
+                     f"：{result['record_error']}")
+        notes.append(f"::error title=設定・ログ 記録異常::{result['record_error']}")
+        failed.append("設定・ログ")
     order = result.get("store_order") or {}
+    for warning in order.get("warnings") or []:
+        # In the run log once a day (E4); here on every run until fixed.
+        lines.append(f"- 店舗表示順：{warning}（前回の表示順を維持）")
     for sheet, error in (order.get("errors") or {}).items():
         lines.append(f"- 店舗表示順：{sheet} {error}")
         notes.append(f"::warning title=店舗表示順 未反映::{sheet}: {error}")

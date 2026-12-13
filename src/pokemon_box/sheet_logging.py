@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from .sheet_schema import (LOG_HEADERS, LOG_SHEET, SETTINGS_HEADERS, column_letter,
-                           display_time)
+                           display_time, status_label)
 
 LAST_ROW = 1000
 COUNT_HEADINGS = {"シュリンクあり件数": "シュリンクあり", "シュリンクなし件数": "シュリンクなし"}
@@ -225,6 +225,26 @@ def update_drop_alerts(previous_text: str, warnings: list[CountDropWarning],
     return shown, recovered
 
 
+CELL_TEXT = 500           # usual length of the text cells written here
+CELL_HARD_LIMIT = 45000   # below the 50,000 characters a Sheets cell holds
+
+
+def fit_alert_text(text: str, limit: int = CELL_TEXT) -> str:
+    """件数急減警告 (H) within ``limit`` by whole lines; an open 【発生中】
+    alert is never cut (it is the memory of the alert, audit M7) — recovered
+    alerts and other lines are left out first."""
+    if len(text) <= limit:
+        return text
+    lines = text.split("\n")
+    chosen = {n for n, line in enumerate(lines) if line.startswith("【発生中】")}
+    size = sum(len(lines[n]) + 1 for n in chosen)
+    for n, line in enumerate(lines):
+        if n not in chosen and size + len(line) + 1 <= limit + 1:
+            chosen.add(n)
+            size += len(line) + 1
+    return "\n".join(line for n, line in enumerate(lines) if n in chosen)[:CELL_HARD_LIMIT]
+
+
 def update_store_status(client, settings: dict, counts: dict[str, int],
                         fetched_at: datetime | None, status: str, *,
                         warning: str | None = None, error: str | None = None) -> None:
@@ -232,14 +252,15 @@ def update_store_status(client, settings: dict, counts: dict[str, int],
 
     ``fetched_at=None`` (nothing collected) keeps the last update time.
     """
-    values: dict[str, object] = {"取得状態": status}
+    # 取得状態 is shown in Japanese with the code (E9); no program reads it back.
+    values: dict[str, object] = {"取得状態": status_label(status)}
     if fetched_at is not None:
         values["最終更新日時"] = display_time(fetched_at)
     for heading, category in COUNT_HEADINGS.items():
         if category in counts:
             values[heading] = counts[category]
     if warning is not None:
-        values["件数急減警告"] = warning[:500]
+        values["件数急減警告"] = fit_alert_text(warning)
     if error is not None:
         values["エラー詳細"] = error[:500]
     row = settings["row_number"]
@@ -261,22 +282,58 @@ def append_run_log(client, kind: str, status: str, count: int,
     append_run_logs(client, [(kind, status, count, detail, shop)], now=now)
 
 
+# Run-log retention (E14).  The log holds rows up to LAST_ROW.  When it is
+# full, rows are removed down to TRIM_ROOM free rows, in this order:
+#   1. the oldest ordinary rows (success / info / skipped ...),
+#   2. then the oldest error / warning rows (failures are kept longest),
+#   never the newest 状態別件数 row of each store/condition or the newest
+#   表示順 info row (they are the memory the next run reads).
+# The price-history file (実行記録) keeps every run; this only bounds the sheet.
+TRIM_ROOM = 100
+_KEPT_LONGER = ("error", "warning")
+_MEMORY_KINDS = (LABEL_COUNT_KIND, "表示順")
+
+
+def _retained_log(logs: list[list[object]], budget: int) -> list[list[object]]:
+    """At most ``budget`` of ``logs`` (oldest first), chosen by the rule above."""
+    rows = [(row + [""] * 6)[:6] for row in logs]
+    if len(rows) <= budget:
+        return rows
+    memory = set()
+    seen = set()
+    for n in range(len(rows) - 1, -1, -1):
+        _, shop, kind, status, _, detail = rows[n]
+        key = (shop, kind, detail) if kind == LABEL_COUNT_KIND else (kind, status)
+        if kind in _MEMORY_KINDS and status == "info" and key not in seen:
+            seen.add(key)
+            memory.add(n)
+    rank = {n: (2 if n in memory else 1 if rows[n][3] in _KEPT_LONGER else 0)
+            for n in range(len(rows))}
+    order = sorted(range(len(rows)), key=lambda n: (rank[n], n))  # removed first
+    drop = set(order[:len(rows) - budget])
+    return [row for n, row in enumerate(rows) if n not in drop]
+
+
 def _log_update(rows: list[list[object]], entries: list[tuple], now: datetime | None) -> dict:
     """The one value range that appends ``entries`` (kind, status, count,
     detail, shop) below the existing log, read as ``rows`` from A1."""
     header_row = _log_header_row(rows)
     logs = rows[header_row:]
+    while logs and all(v in ("", None) for v in logs[-1]):
+        logs = logs[:-1]  # rows blanked by an earlier trim are free again
     timestamp = display_time(now or datetime.now(timezone.utc))
     new = [[timestamp, shop, kind, status, count, str(detail)[:500]]
            for kind, status, count, detail, shop in entries]
     capacity = LAST_ROW - header_row
     new = new[-capacity:]
     if len(logs) + len(new) > capacity:
-        # Keep the newest entries; nothing above the log heading is touched.
-        keep = capacity - len(new)
-        retained = [(row + [""] * 6)[:6] for row in logs[len(logs) - keep:]] if keep else []
+        # Full: trim once to TRIM_ROOM rows below the end (not on every run)
+        # and blank the freed rows; nothing above the log heading is touched.
+        budget = max(0, capacity - TRIM_ROOM - len(new))
+        retained = _retained_log(logs, budget)
+        blank = [[""] * 6] * (capacity - len(retained) - len(new))
         return {"range": f"'{LOG_SHEET}'!A{header_row + 1}:F{LAST_ROW}",
-                "values": retained + new}
+                "values": retained + new + blank}
     first = header_row + 1 + len(logs)
     return {"range": f"'{LOG_SHEET}'!A{first}:F{first + len(new) - 1}", "values": new}
 
@@ -304,8 +361,11 @@ class _CollectWrites:
         return {}
 
 
+RECORD_FAILURE_KIND = "記録異常"
+
+
 def write_run_records(client, statuses: list[tuple], entries: list[tuple], *,
-                      now: datetime | None = None) -> None:
+                      now: datetime | None = None) -> str | None:
     """Write every store status and every run-log row of a run in one read
     and one write (values:batchUpdate).
 
@@ -313,9 +373,31 @@ def write_run_records(client, statuses: list[tuple], entries: list[tuple], *,
     ``update_store_status``; ``entries``: (kind, status, count, detail, shop).
     設定・ログ is read right before the write: the store rows are found again
     by store name and the log is appended after its current last row, so
-    nothing edited by hand during the run is overwritten."""
+    nothing edited by hand during the run is overwritten.
+
+    Returns None, or the reason the store statuses could not be written
+    (audit M2: e.g. a store name typed twice during the run).  Then the log
+    rows are still appended on their own, with one 記録異常 error row; this
+    never raises, because the prices are already published."""
     if not statuses and not entries:
-        return
+        return None
+    try:
+        _write_run_records(client, statuses, entries, now)
+        return None
+    except Exception as exc:
+        reason = f"{type(exc).__name__}: {exc}"
+    note = (RECORD_FAILURE_KIND, "error", 0,
+            f"店舗の状態（{LOG_SHEET}のC〜I列）を書けませんでした（価格は反映済み）: {reason}",
+            "全店舗")
+    try:
+        append_run_logs(client, [*entries, note], now=now)
+    except Exception as exc:
+        return f"{reason}／実行ログも書けませんでした: {type(exc).__name__}: {exc}"
+    return reason
+
+
+def _write_run_records(client, statuses: list[tuple], entries: list[tuple],
+                       now: datetime | None) -> None:
     layout = read_layout(client)
     collect = _CollectWrites()
     for settings, counts, fetched_at, status, kwargs in statuses:
@@ -368,3 +450,46 @@ def latest_log_detail(client, kind: str, status: str, allowed,
         if row[2] == kind and row[3] == status and row[5] in allowed:
             found = row[5]  # later rows are newer
     return found
+
+
+# Rows that repeat every run while nothing changes (E4).  Such a row is not
+# written again on the same day (JST) when the previous run that logged this
+# store/kind wrote exactly the same row; anything new or changed is written
+# at once, and each is written again on the first run of every day.
+# 状態別件数 stays correct as memory: the newest row keeps the same count.
+REPEAT_ONCE_A_DAY = {("安全上限除外", "info"), (LABEL_COUNT_KIND, "info"),
+                     ("店舗表示順", "warning")}
+
+
+def drop_repeated_entries(entries: list[tuple], rows: list[list[object]] | None,
+                          now: datetime) -> list[tuple]:
+    """``entries`` (kind, status, count, detail, shop) without the unchanged
+    daily repeats; ``rows``: 設定・ログ as read at the start of the run."""
+    if not rows:
+        return list(entries)
+    try:
+        header_row = _log_header_row(rows)
+    except ValueError:
+        return list(entries)
+    today = display_time(now)[:10]
+    last: dict[tuple, tuple[str, set]] = {}  # (shop, kind) -> newest time, its rows
+    for row in rows[header_row:]:
+        at, shop, kind, status, count, detail = (list(row) + [""] * 6)[:6]
+        key = (shop, kind)
+        if not isinstance(at, str) or not at:
+            continue
+        stamp, seen = last.get(key, ("", set()))
+        if at > stamp:
+            stamp, seen = at, set()
+        if at == stamp:
+            seen.add((status, count, str(detail)))
+            last[key] = (stamp, seen)
+    out = []
+    for entry in entries:
+        kind, status, count, detail, shop = entry
+        stamp, seen = last.get((shop, kind), ("", set()))
+        if ((kind, status) in REPEAT_ONCE_A_DAY and stamp[:10] == today
+                and (status, count, str(detail)[:500]) in seen):
+            continue
+        out.append(entry)
+    return out

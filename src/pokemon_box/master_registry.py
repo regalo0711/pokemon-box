@@ -58,7 +58,7 @@ def auto_register_enabled(log_row1: list | None) -> bool:
         return False
     i = row.index(SETTING_HEADER)
     value = row[i + 1] if i + 1 < len(row) else ""
-    return isinstance(value, str) and value.strip().upper() == SETTING_ON
+    return value == SETTING_ON  # 「 on 」, 「On」 etc. stay OFF (audit M8)
 
 
 # --- vocabulary ----------------------------------------------------------------

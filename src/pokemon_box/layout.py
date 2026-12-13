@@ -37,9 +37,14 @@ from zoneinfo import ZoneInfo
 
 from .sheet_schema import (LOG_SHEET, MASTER_COLUMNS, MASTER_SHEET, SETTINGS_HEADERS,
                            SORT_SETTING_HEADER, SPECS, ComparisonSpec, column_letter)
+from .models import FetchStatus
 from .shops import SHOP_BY_ID
 
 UPDATED_LABEL = "最終更新："
+COLOUR_LEGEND = ("店舗の価格の色：黄色＝前回の価格（今回の一覧になし・取得OFF）、"
+                 "赤＝取得失敗（前回の価格）。どちらも最高値・中央値に含めません。"
+                 "最高値の列の薄い黄色・太字は別の意味（強調）です。"
+                 "理由は非表示の「店舗名・第1異常理由」などの列に文字で入っています。")
 PARTIAL_LABEL = "（一部店舗未更新）"
 _JST = ZoneInfo("Asia/Tokyo")
 
@@ -64,9 +69,11 @@ def store_outcome(runs, summary: dict | None, extra_failed=()) -> tuple[list[str
         if label in errors:
             missing.append(label)
             continue
-        if run.records:
+        # Only error records (nothing usable) is not an update (audit M3).
+        fresh = [r for r in run.records if r.status != FetchStatus.ERROR]
+        if fresh:
             updated.append(label)
-        if run.failures:
+        if run.failures or (run.records and not fresh):
             missing.append(label)
     missing += [label for label in extra_failed if label not in missing]
     return updated, missing
@@ -81,6 +88,9 @@ def updated_request(sheet_id: int, at: datetime, missing: list[str], *,
             "このカテゴリの価格をシートに書き込んだ時刻です。"]
     if missing:
         note.append("未更新の店舗：" + "、".join(missing) + "（前回の価格を残しています）")
+    # E10: the colours are also explained in text (the reason of each cell is
+    # in the hidden 異常理由 column of the store).
+    note.append(COLOUR_LEGEND)
     return {"repeatCell": {
         "range": {"sheetId": sheet_id, "startRowIndex": 0, "endRowIndex": 1,
                   "startColumnIndex": 0, "endColumnIndex": 1},

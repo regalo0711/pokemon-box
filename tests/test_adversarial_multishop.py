@@ -16,7 +16,7 @@ from pokemon_box.migration import LEGACY_COMPARISON_HEADERS, migrate
 from pokemon_box.models import FetchStatus, make_record
 from pokemon_box.normalize import match_key
 from pokemon_box.pipeline import run_all
-from pokemon_box.sheet_logging import LAST_ROW, append_run_log, read_layout
+from pokemon_box.sheet_logging import LAST_ROW, TRIM_ROOM, append_run_log, read_layout
 from pokemon_box.sheet_schema import (COMPARISON_COLUMNS, COMPARISON_HEADERS,
                                       LEGACY_SETTINGS_HEADERS, LOG_HEADERS,
                                       MASTER_HEADERS, SETTINGS_HEADERS, header_index)
@@ -334,10 +334,12 @@ class PipelineAdversarialTests(unittest.TestCase):
         settings_before = [r[:] for r in grid[:log_row]]
         append_run_log(client, "全件取得", "success", 1, "newest", shop="マサイ", now=T2)
         self.assertEqual(client.grids["設定・ログ"][:log_row], settings_before)
-        logs = client.get_values(f"'設定・ログ'!A{log_row + 1}:F{LAST_ROW}")
-        self.assertEqual(len(logs), LAST_ROW - log_row)
+        logs = [r for r in client.get_values(f"'設定・ログ'!A{log_row + 1}:F{LAST_ROW}")
+                if any(r)]
+        # Trimmed once to leave TRIM_ROOM free rows (E14), oldest first.
+        self.assertEqual(len(logs), LAST_ROW - log_row - TRIM_ROOM)
         self.assertEqual(logs[-1][5], "newest")
-        self.assertEqual(logs[0][5], "d1")
+        self.assertEqual(logs[0][5], f"d{TRIM_ROOM + 1}")
 
     def test_malformed_collector_result_does_not_block_other_stores(self):
         """Regression (fixed 2026-12-10) for pipeline.py:57-66: only the collect_with_report() call is inside
