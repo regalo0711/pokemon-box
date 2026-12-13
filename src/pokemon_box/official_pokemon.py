@@ -716,26 +716,192 @@ def master_rows_from_grid(grid: list[list]) -> list[dict]:
             for row in grid[1:]]
 
 
+# ------------------------------------------------------ registration policy
+#
+# Which official products may enter 商品マスタ, decided WITHOUT stored state
+# (no previous run, no extra sheet), so the first full fetch is never "all
+# new".  Only the release date, the run date (JST) and the master decide:
+#
+#   upcoming  release_date >= run date, or 発売日 未定 (no year before the
+#             run year in its text)                -> 1. auto_register
+#   recent    run date - RECENT_DAYS <= release_date < run date
+#                                                  -> 2. review
+#   past      release_date < run date - RECENT_DAYS
+#             with a store listing of exactly that name -> 3. store_listed
+#             without                              -> 4. official_only
+#   unknown   no usable date (不明)                -> review
+#   out of scope (category None)                   -> 5. out_of_scope
+#   already in the master                          -> known
+#
+# auto_register additionally needs a certain match result ("new", no
+# ambiguity) and a short name; otherwise it becomes review.  An ambiguous
+# match of a past product with no store listing stays official_only, so the
+# back catalogue never floods the review list.  A product announced and
+# released before any run saw it lands in recent (review), never in auto.
+# store_listed is only a candidate: master_registry.plan does the certain
+# store match and the write.
+
+RECENT_DAYS = 120  # same window as master_registry.RECENT_DAYS
+
+PHASE_UPCOMING = "upcoming"
+PHASE_RECENT = "recent"
+PHASE_PAST = "past"
+PHASE_UNKNOWN = "unknown"
+
+ACTION_KNOWN = "known"
+ACTION_AUTO = "auto_register"
+ACTION_REVIEW = "review"
+ACTION_STORE = "store_listed"
+ACTION_OFFICIAL_ONLY = "official_only"
+ACTION_OUT = "out_of_scope"
+ACTIONS = (ACTION_AUTO, ACTION_REVIEW, ACTION_STORE, ACTION_OFFICIAL_ONLY, ACTION_KNOWN,
+           ACTION_OUT)
+
+
+def run_date(now: datetime | None = None) -> date:
+    """The run date in JST (the cut-off is counted in Japanese calendar days)."""
+    now = now or datetime.now(JST)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=JST)
+    return now.astimezone(JST).date()
+
+
+def release_phase(record: dict, today: date, recent_days: int = RECENT_DAYS) -> str:
+    released = record.get("release_date")
+    if released:
+        try:
+            day = date.fromisoformat(released)
+        except ValueError:
+            return PHASE_UNKNOWN
+        if day >= today:
+            return PHASE_UPCOMING
+        if day >= today - timedelta(days=recent_days):
+            return PHASE_RECENT
+        return PHASE_PAST
+    if record.get("release_date_status") == STATUS_UNDECIDED:
+        years = [int(y) for y in re.findall(r"(\d{4})\s*年", record.get("release_date_text") or "")]
+        if not years or max(years) >= today.year:
+            return PHASE_UPCOMING
+    return PHASE_UNKNOWN
+
+
+def _record_keys(record: dict) -> set:
+    keys = set()
+    for name in (record.get("official_name"), record.get("short_name")):
+        if name:
+            keys.add(set_key(name))
+            if record.get("category") == CATEGORY_BOX:
+                keys.add(set_key(name + "BOX"))
+    keys.discard("")
+    return keys
+
+
+def registration_policy(detection: dict, *, today: date, listing_names: Iterable[str] = (),
+                        recent_days: int = RECENT_DAYS) -> dict:
+    """Sort a detect_new_products result into the five policy outcomes.
+
+    ``listing_names``: product names stores list now (raw or cleaned); a
+    past product counts as listed only when one listing name equals its
+    official/short name (set_key, plus 「 BOX」 for boosters) and no other
+    official record has that name.  Pure; same input -> same output."""
+    listed = {set_key(n) for n in listing_names if isinstance(n, str) and n.strip()}
+    listed.discard("")
+    owners: dict[str, set] = {}
+    for group in ("known", "new", "ambiguous"):
+        for record in detection.get(group, ()):
+            for key in _record_keys(record):
+                owners.setdefault(key, set()).add(record.get("official_key") or official_key(record))
+    out = {action: [] for action in ACTIONS}
+
+    def put(record: dict, phase: str | None, action: str, reason: str) -> None:
+        out[action].append({**record, "release_phase": phase, "policy": action,
+                            "policy_reason": reason})
+
+    for record in detection.get("excluded", ()):
+        put(record, release_phase(record, today, recent_days), ACTION_OUT,
+            "対象外: " + str(record.get("exclude_reason") or "公式分類"))
+    for record in detection.get("known", ()):
+        put(record, release_phase(record, today, recent_days), ACTION_KNOWN, "商品マスタに登録済み")
+    for group in ("new", "ambiguous"):
+        for record in detection.get(group, ()):
+            phase = release_phase(record, today, recent_days)
+            certain = group == "new" and not record.get("ambiguity")
+            if phase == PHASE_UPCOMING:
+                if certain and record.get("short_name"):
+                    put(record, phase, ACTION_AUTO, "発売前・発売当日の新商品")
+                else:
+                    put(record, phase, ACTION_REVIEW, "発売前の新商品だが要確認: " + (
+                        record.get("ambiguity") or "略称がない"))
+            elif phase == PHASE_RECENT:
+                put(record, phase, ACTION_REVIEW, f"発売から{recent_days}日以内の商品（範囲を確認）")
+            elif phase == PHASE_UNKNOWN:
+                put(record, phase, ACTION_REVIEW, "発売日が不明（新旧を判断できない）")
+            else:
+                mine = record.get("official_key") or official_key(record)
+                hits = _record_keys(record) & listed
+                if not hits:
+                    put(record, phase, ACTION_OFFICIAL_ONLY, "過去の商品で店舗掲載なし（公式情報のみ）")
+                elif certain and all(owners.get(k) == {mine} for k in hits):
+                    put(record, phase, ACTION_STORE, "過去の商品で店舗掲載と名前が一致（登録候補）")
+                else:
+                    put(record, phase, ACTION_REVIEW, "過去の商品で店舗掲載あり、照合が不確実: " + (
+                        record.get("ambiguity") or "同名の公式商品が複数"))
+    for action in ACTIONS:
+        out[action].sort(key=lambda r: (r.get("release_date") or "9999", r.get("official_name") or "",
+                                        r.get("official_url") or ""))
+    return out
+
+
+def policy_counts(policy: dict) -> dict:
+    counts = {action: len(policy.get(action, ())) for action in ACTIONS}
+    for action in ACTIONS:
+        for record in policy.get(action, ()):
+            key = f"{action}_{record.get('category')}"
+            counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
 # --------------------------------------------------------------------- CLI
 
 
 def run_check(master_rows: list[dict], *, previous: list[dict] | None = None,
-              **fetch_kwargs) -> dict:
-    """Fetch, keep first_seen from ``previous``, detect new products.  Never raises."""
+              today: date | None = None, listing_names: Iterable[str] = (),
+              recent_days: int = RECENT_DAYS, **fetch_kwargs) -> dict:
+    """Fetch, keep first_seen from ``previous``, detect new products and
+    apply the registration policy.  Never raises."""
     fetched = fetch_official_products(**fetch_kwargs)
+    today = today or run_date(fetch_kwargs.get("now"))
+    empty = {"known": [], "new": [], "ambiguous": [], "excluded": []}
     try:
         records = merge_history(previous or [], fetched["records"])
         detection = detect_new_products(records, master_rows)
+        policy = registration_policy(detection, today=today, listing_names=listing_names,
+                                     recent_days=recent_days)
     except Exception as exc:  # detection must not break the caller either
         fetched["errors"].append({"product_type": None, "page": None,
                                   "message": f"照合に失敗: {type(exc).__name__}: {exc}"})
         fetched["status"] = "error"
-        records, detection = fetched["records"], {"known": [], "new": [], "ambiguous": [],
-                                                  "excluded": []}
+        records, detection = fetched["records"], empty
+        policy = {action: [] for action in ACTIONS}
     return {"status": fetched["status"], "checked_at": fetched["checked_at"],
+            "run_date": today.isoformat(), "recent_days": recent_days,
             "requests": fetched["requests"], "hit_counts": fetched["hit_counts"],
             "errors": fetched["errors"], "records": records, "detection": detection,
-            "summary": summarize(detection)}
+            "summary": summarize(detection), "policy": policy,
+            "policy_summary": policy_counts(policy)}
+
+
+def listing_names_from_collected(data: dict) -> list[str]:
+    """Pokémon listing names (raw and cleaned) of a saved collected.json."""
+    names = []
+    for store in (data.get("stores") or {}).values():
+        for listing in store.get("listings") or ():
+            if "ワンピ" in str(listing.get("category") or ""):
+                continue
+            for key in ("raw_name", "product_name"):
+                if listing.get(key):
+                    names.append(str(listing[key]))
+    return names
 
 
 def main(argv=None) -> int:
@@ -749,6 +915,9 @@ def main(argv=None) -> int:
     parser.add_argument("--previous", help="前回の出力JSON（first_seen を引き継ぐ）")
     parser.add_argument("--raw-dir", help="取得したページを保存するフォルダ")
     parser.add_argument("--out", required=True, help="結果JSONの保存先")
+    parser.add_argument("--today", help="実行日（YYYY-MM-DD、省略時は今日・日本時間）")
+    parser.add_argument("--listings", action="append", default=[],
+                        help="店舗の取得結果 collected.json（過去商品の店舗掲載の確認用、複数可）")
     args = parser.parse_args(argv)
     rows: list[dict] = []
     if args.master_grid_json:
@@ -759,13 +928,23 @@ def main(argv=None) -> int:
     previous = []
     if args.previous and Path(args.previous).exists():
         previous = json.loads(Path(args.previous).read_text("utf-8")).get("records", [])
-    result = run_check(rows, previous=previous, raw_dir=args.raw_dir)
+    names: list[str] = []
+    for path in args.listings:
+        names += listing_names_from_collected(json.loads(Path(path).read_text("utf-8")))
+    today = date.fromisoformat(args.today) if args.today else None
+    result = run_check(rows, previous=previous, raw_dir=args.raw_dir, today=today,
+                       listing_names=names)
     Path(args.out).write_text(json.dumps(result, ensure_ascii=False, indent=1), "utf-8")
     summary = result["summary"]
     print(f"状態: {result['status']}  リクエスト: {result['requests']}  "
           f"掲載: {result['hit_counts']}  既知: {summary.get('known', 0)}  "
           f"新規候補: {summary.get('new', 0)}  要確認: {summary.get('ambiguous', 0)}  "
           f"対象外: {summary.get('excluded', 0)}")
+    counts = result["policy_summary"]
+    print(f"実行日: {result['run_date']}  自動登録: {counts[ACTION_AUTO]}  "
+          f"要確認: {counts[ACTION_REVIEW]}  店舗掲載あり(過去): {counts[ACTION_STORE]}  "
+          f"公式情報のみ: {counts[ACTION_OFFICIAL_ONLY]}  登録済み: {counts[ACTION_KNOWN]}  "
+          f"対象外: {counts[ACTION_OUT]}")
     for error in result["errors"]:
         print(f"取得エラー: {error}")
     return 0 if result["status"] == "ok" else 1
