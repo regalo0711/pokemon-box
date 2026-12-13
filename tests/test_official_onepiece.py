@@ -1,10 +1,11 @@
 import unittest
 import urllib.error
+from datetime import date
 from pathlib import Path
 
 from pokemon_box.official_onepiece import (
     RECORD_FIELDS, build_record, canonical_url, classify, classify_with_basis, detect_new_products,
-    fetch_official_products, merge_seen, parse_detail_page, parse_list_page, parse_release,
+    MAX_AUTO_PER_RUN, RECENT_DAYS, fetch_official_products, merge_seen, release_window, run_date_of, parse_detail_page, parse_list_page, parse_release,
     parse_series_codes, short_name_of, summarize, url_slug)
 
 FIXTURES = Path(__file__).parent / "fixtures" / "official_onepiece"
@@ -328,6 +329,79 @@ class DetectionTests(unittest.TestCase):
         self.assertEqual(url_slug("https://example.com/products/op16.html"), "")
         self.assertEqual(canonical_url("HTTPS://www.onepiece-cardgame.com/products/?page=2"),
                          "onepiece-cardgame.com/products")
+
+
+
+def actions(result):
+    return {e["record"]["series_code"]: e["registration"]["action"]
+            for entries in result.values() for e in entries}
+
+
+class PastVsNewPolicyTests(unittest.TestCase):
+    def setUp(self):
+        opener = pages_opener({1: "list_boosters_p1.html", 2: "list_boosters_p2.html"})
+        self.records = fetch_official_products(opener=opener, now=NOW, sleep=lambda s: None)["records"]
+
+    def test_release_window_boundaries(self):
+        run = date(2031, 3, 1)
+        self.assertEqual(release_window("2031-03-01", run), "upcoming")  # release day itself
+        self.assertEqual(release_window("2031-02-28", run), "recent")
+        self.assertEqual(release_window("2030-11-01", run), "recent")    # exactly RECENT_DAYS before
+        self.assertEqual((run - date(2030, 11, 1)).days, RECENT_DAYS)
+        self.assertEqual(release_window("2030-10-31", run), "past")
+        self.assertEqual(release_window(None, run), "undated")
+        self.assertEqual(release_window("2031-02-30", run), "undated")
+        self.assertEqual(run_date_of("2026-12-12T23:30:00+00:00"), date(2026, 12, 13))  # JST
+
+    def test_upcoming_auto_new_series_review(self):
+        result = detect_new_products(self.records, MASTER, run_date=date(2026, 12, 13))
+        acts = actions(result)
+        self.assertEqual((acts["OP-41"], acts["EB-22"]), ("auto", "auto"))
+        self.assertEqual(acts["PEB-07"], "review")  # no PEB product in 商品マスタ yet
+        self.assertIn("新しい型番系列（PEB）", result["new"][0]["registration"]["reason"])
+        self.assertEqual(acts["OP-38"], "none")     # already registered
+
+    def test_run_date_defaults_to_last_checked(self):
+        self.assertEqual(detect_new_products(self.records, MASTER),
+                         detect_new_products(self.records, MASTER, run_date=date(2026, 12, 13)))
+
+    def test_recent_is_review_and_past_is_store_only(self):
+        recent = actions(detect_new_products(self.records, MASTER, run_date=date(2031, 3, 1)))
+        self.assertEqual((recent["OP-41"], recent["EB-22"]), ("review", "review"))
+        old = actions(detect_new_products(self.records, MASTER, run_date=date(2032, 1, 1)))
+        self.assertEqual((old["OP-41"], old["EB-22"], old["PEB-07"]),
+                         ("store_only", "store_only", "store_only"))
+
+    def test_first_full_fetch_is_never_all_new(self):
+        # Empty 商品マスタ: every prefix is new to it -> nothing is auto.
+        first = detect_new_products(self.records, [], run_date=date(2026, 12, 13))
+        self.assertEqual(len(first["new"]), 8)
+        self.assertNotIn("auto", actions(first).values())
+        # Master knows every prefix but none of the products: too many at once -> review.
+        master = [{"商品名": f"x【{c}】", "ゲーム種別（内部）": "one_piece"}
+                  for c in ("OP-01", "EB-01", "PRB-01", "PEB-01")]
+        bulk = detect_new_products(self.records, master, run_date=date(2026, 12, 13))
+        self.assertGreater(len(bulk["new"]), MAX_AUTO_PER_RUN)
+        self.assertNotIn("auto", actions(bulk).values())
+        self.assertIn("上限", bulk["new"][0]["registration"]["reason"])
+
+    def test_partial_fetch_never_auto(self):
+        result = detect_new_products(self.records, MASTER, run_date=date(2026, 12, 13), fetch_ok=False)
+        self.assertNotIn("auto", actions(result).values())
+
+    def test_undated_and_ambiguous_are_review(self):
+        records = fetch_official_products("all", opener=pages_opener({1: "list_all_mixed.html"}),
+                                          now=NOW, sleep=lambda s: None)["records"]
+        result = detect_new_products(records, MASTER)
+        self.assertEqual(result["new"][0]["registration"]["action"], "review")  # OP-42 未定
+        odd = dict(self.records[0], scope="ambiguous", scope_reason="x", category=None)
+        self.assertEqual(detect_new_products([odd], MASTER)["ambiguous"][0]["registration"]["action"],
+                         "review")
+
+    def test_summary_counts_actions(self):
+        fetched = {"ok": True, "error": None, "records": self.records}
+        summary = summarize(fetched, detect_new_products(self.records, MASTER))
+        self.assertEqual((summary["auto"], summary["review"], summary["store_only"]), (2, 1, 0))
 
 
 if __name__ == "__main__":
