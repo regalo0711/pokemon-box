@@ -62,6 +62,9 @@ class UpdatedTextTests(unittest.TestCase):
                          {"type": "TEXT",
                           "pattern": '@"\n最終更新：2026/12/12 20:04（一部店舗未更新）"'})
         self.assertIn("未更新の店舗：マサイ", body["cell"]["note"])
+        # E10: the colours are readable as text too.
+        self.assertIn("黄色＝前回の価格", body["cell"]["note"])
+        self.assertIn("赤＝取得失敗", body["cell"]["note"])
         self.assertEqual(body["fields"],
                          "userEnteredFormat.numberFormat,userEnteredFormat.wrapStrategy,note")
 
