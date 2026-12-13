@@ -647,7 +647,13 @@ def actions_report(result: dict | None, *, error: str = "") -> tuple[str, list[s
     Nothing here changes what was published: it only makes store failures,
     count-drop warnings and a stopped sheet write visible on the run page."""
     if result is None:
-        text = f"## 反映結果\n\n**書き込み停止**：{error}\n\n前回の価格はそのまま残っています。\n"
+        # Not "every old price is kept": the added category sheets are
+        # published apart, and a stop after the BOX write (e.g. its read-back)
+        # leaves the new values on the sheet.
+        text = (f"## 反映結果\n\n**書き込み停止**：{error}\n\n"
+                "止まったシートは前回の価格のまま、または一部だけ更新されています。"
+                "止まる前に書き込んだシート（追加カテゴリのシートなど）は反映済みの場合があります。"
+                "各シートの最終更新と設定・ログで確認してください。\n")
         return text, [f"::error title=書き込み停止::{error}"], []
     lines = ["## 反映結果", "", "| 店舗 | 状態 | 取得件数 | 有効価格 | 警告・異常 |",
              "| --- | --- | --- | --- | --- |"]

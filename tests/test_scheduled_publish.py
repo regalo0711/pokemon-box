@@ -206,7 +206,7 @@ class MainExitCodeTests(unittest.TestCase):
                                      error=RuntimeError("quota exceeded"))
         self.assertIsInstance(code, RuntimeError)
         self.assertIn("書き込み停止", summary)
-        self.assertIn("前回の価格はそのまま残っています", summary)
+        self.assertIn("止まったシートは前回の価格のまま、または一部だけ更新されています", summary)
 
 
 if __name__ == "__main__":

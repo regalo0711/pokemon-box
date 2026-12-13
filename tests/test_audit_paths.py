@@ -277,8 +277,11 @@ class PricePublishFails(unittest.TestCase):
         self.assertIn("**書き込み停止**", job.summary)
         self.assertIn("## 価格履歴", job.summary)
         self.assertIn("書き込み停止", [r[2] for r in job.log_rows()])
-        # the category sheets are separate and were still published
+        # the category sheets are separate and were still published ...
         self.assertIn("op-18", job.category_rows(ONE_PIECE_SPEC))
+        # ... so the notice must not say that every old price is still there
+        self.assertNotIn("前回の価格はそのまま残っています", job.summary)
+        self.assertIn("反映済みの場合があります", job.summary)
 
     def test_the_box_readback_fails_after_the_write(self):
         """The BOX values were written; the verifying read-back hits 429."""
@@ -292,6 +295,7 @@ class PricePublishFails(unittest.TestCase):
         self.assertEqual(modes(job.saved_runs), {"publish-failed"})  # 一部反映済みの可能性あり
         self.assertEqual(modes(job.history_rows()), {"publish-failed"})
         self.assertIn("::error title=書き込み停止::", job.stdout)
+        self.assertNotIn("前回の価格はそのまま残っています", job.summary)
 
     def test_box_write_fails_and_the_log_too(self):
         job = Job(lambda m, t, b: m not in READS and (BOX_SPEC.sheet in t or LOG in t)).run()
