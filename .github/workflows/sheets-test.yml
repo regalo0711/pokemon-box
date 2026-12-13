@@ -17,10 +17,10 @@ on:
         type: boolean
         default: false
       store_mode:
-        description: 'Multi-store: dry-run / migrate-dry-run (read-only) / migrate (backup uploaded first) / publish-all / restore-dry-run (read-only) / restore / add-category-sheets, add-store-order (backup uploaded first)'
+        description: 'Multi-store: dry-run / migrate-dry-run (read-only) / migrate (backup uploaded first) / publish-all / restore-dry-run (read-only) / restore / add-category-sheets, add-store-order (backup uploaded first) / apply-layout (column widths only; no prices)'
         type: choice
         default: none
-        options: [none, dry-run, migrate-dry-run, migrate, publish-all, restore-dry-run, restore, add-category-sheets, add-store-order]
+        options: [none, dry-run, migrate-dry-run, migrate, publish-all, restore-dry-run, restore, add-category-sheets, add-store-order, apply-layout]
       categories:
         description: 'dry-run / publish-all: added sheets to collect and publish (pokemon_sets,one_piece_box). Empty = BOX only'
         type: string

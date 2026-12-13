@@ -226,9 +226,16 @@ class WidthAndWriteMethodTests(unittest.TestCase):
         sort_comparison(client)
         self.assertEqual(client.meta[COMPARISON_SHEET]["widths"], before)
         kinds = {next(iter(r)) for r in client.requests}
-        self.assertEqual(kinds, {"numberFormat"})  # number format only; no width, no clear
+        # number formats, plus the 最終更新 display on A1 only; no width, no clear
+        self.assertEqual(kinds, {"numberFormat", "repeatCell"})
+        stamp = [r["repeatCell"] for r in client.requests if "repeatCell" in r]
+        self.assertEqual([(s["range"]["startRowIndex"], s["range"]["endRowIndex"],
+                           s["range"]["startColumnIndex"], s["range"]["endColumnIndex"])
+                          for s in stamp], [(0, 1, 0, 1)])
+        self.assertNotIn("pixelSize", str(stamp))
         release = COMPARISON_HEADERS.index("発売日")
-        self.assertTrue(all(r["dates"] == [release] for r in client.requests))
+        self.assertTrue(all(r["dates"] == [release] for r in client.requests
+                            if "numberFormat" in r))
         restore(client, document, discard_changes=True)
         migrate(client)
         self.assertEqual([client.column_width(COMPARISON_SHEET, c) for c in F_TO_Q], [150] * 12)
