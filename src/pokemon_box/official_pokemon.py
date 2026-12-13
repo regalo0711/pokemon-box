@@ -86,6 +86,30 @@ def api_url(product_type: str, page: int = 1, date_lower: date | None = None) ->
     return RESULT_API + "?" + urlencode(params)
 
 
+def raw_file_name(product_type: str, page: int, date_lower: date | None = None) -> str:
+    """File name of a saved resultAPI page (a date-limited list never
+    overwrites the full one)."""
+    since = f"_from{date_lower.strftime('%Y%m%d')}" if date_lower else ""
+    return f"resultAPI_{product_type}{since}_p{page}.json"
+
+
+def raw_dir_opener(raw_dir: str | Path) -> Callable[[str], bytes]:
+    """Opener that answers from pages saved by ``raw_dir`` (offline re-parse,
+    no network).  A missing page raises FileNotFoundError, which the fetch
+    reports like any other failure."""
+    base = Path(raw_dir)
+
+    def opener(url: str) -> bytes:
+        query = parse_qs(urlparse(url).query)
+        lower = None
+        if "dateLowerY" in query:
+            lower = date(int(query["dateLowerY"][0]), int(query["dateLowerM"][0]),
+                         int(query["dateLowerD"][0]))
+        name = raw_file_name(query["productType"][0], int(query.get("page", ["1"])[0]), lower)
+        return (base / name).read_bytes()
+    return opener
+
+
 def parse_api_page(payload: bytes | str) -> dict:
     """Decode one resultAPI page; raise ValueError on an unexpected shape."""
     if isinstance(payload, bytes):
@@ -144,7 +168,7 @@ def fetch_official_products(product_types: Iterable[str] = DEFAULT_FETCH_TYPES, 
                     body = opener(url)
                     if raw_path is not None:
                         raw_path.mkdir(parents=True, exist_ok=True)
-                        (raw_path / f"resultAPI_{product_type}_p{page}.json").write_bytes(body)
+                        (raw_path / raw_file_name(product_type, page, date_lower)).write_bytes(body)
                     data = parse_api_page(body)
                 except Exception as exc:  # network, HTTP, JSON, shape
                     error = f"{type(exc).__name__}: {exc}"
@@ -177,6 +201,28 @@ def fetch_official_products(product_types: Iterable[str] = DEFAULT_FETCH_TYPES, 
         result["status"] = "error"
         result["errors"].append({"product_type": None, "page": None,
                                  "message": f"{type(exc).__name__}: {exc}"})
+    return result
+
+
+DAILY_MAX_PAGES = 5  # per type; 120 days = 1 page each (2026-12-13: 2, 2, 12 hits)
+
+
+def fetch_recent(today: date | None = None, *, days: int | None = None, **kwargs) -> dict:
+    """Cheap daily check: only products released on or after today - days.
+
+    Uses the search's own 発売日 lower bound (dateLowerY/M/D), so a normal
+    day costs one request per product type (3; checked 2026-12-13: the
+    filtered list equals the full list cut at the same date).  The window equals the
+    review window (RECENT_DAYS), so every upcoming and recent product is
+    seen.  Products whose 発売日 is still 未定 may not pass a date filter on
+    the official side (not verifiable while none exist); the occasional
+    full fetch (``fetch_official_products`` without date_lower) covers them
+    and reconciles everything else.  Never raises."""
+    today = today or run_date(kwargs.get("now"))
+    days = RECENT_DAYS if days is None else days
+    kwargs.setdefault("max_pages", DAILY_MAX_PAGES)
+    result = fetch_official_products(date_lower=today - timedelta(days=days), **kwargs)
+    result["date_lower"] = (today - timedelta(days=days)).isoformat()
     return result
 
 
@@ -866,11 +912,18 @@ def policy_counts(policy: dict) -> dict:
 
 def run_check(master_rows: list[dict], *, previous: list[dict] | None = None,
               today: date | None = None, listing_names: Iterable[str] = (),
-              recent_days: int = RECENT_DAYS, **fetch_kwargs) -> dict:
+              recent_days: int = RECENT_DAYS, mode: str = "full", **fetch_kwargs) -> dict:
     """Fetch, keep first_seen from ``previous``, detect new products and
-    apply the registration policy.  Never raises."""
-    fetched = fetch_official_products(**fetch_kwargs)
+    apply the registration policy.  Never raises.
+
+    mode "daily": only the last ``recent_days`` (fetch_recent, ~3 requests);
+    mode "full": the whole catalogue (~34 requests, for an occasional
+    reconciliation, e.g. weekly).  The policy is the same for both."""
     today = today or run_date(fetch_kwargs.get("now"))
+    if mode == "daily":
+        fetched = fetch_recent(today, days=recent_days, **fetch_kwargs)
+    else:
+        fetched = fetch_official_products(**fetch_kwargs)
     empty = {"known": [], "new": [], "ambiguous": [], "excluded": []}
     try:
         records = merge_history(previous or [], fetched["records"])
@@ -884,6 +937,7 @@ def run_check(master_rows: list[dict], *, previous: list[dict] | None = None,
         records, detection = fetched["records"], empty
         policy = {action: [] for action in ACTIONS}
     return {"status": fetched["status"], "checked_at": fetched["checked_at"],
+            "mode": mode, "date_lower": fetched.get("date_lower"),
             "run_date": today.isoformat(), "recent_days": recent_days,
             "requests": fetched["requests"], "hit_counts": fetched["hit_counts"],
             "errors": fetched["errors"], "records": records, "detection": detection,
@@ -915,6 +969,9 @@ def main(argv=None) -> int:
     parser.add_argument("--previous", help="前回の出力JSON（first_seen を引き継ぐ）")
     parser.add_argument("--raw-dir", help="取得したページを保存するフォルダ")
     parser.add_argument("--out", required=True, help="結果JSONの保存先")
+    parser.add_argument("--mode", choices=("daily", "full"), default="full",
+                        help="daily＝直近の発売分だけ（約3回のアクセス）、full＝全件（照合用、約34回）")
+    parser.add_argument("--from-raw", help="保存済みのページから読み直す（公式サイトにアクセスしない）")
     parser.add_argument("--today", help="実行日（YYYY-MM-DD、省略時は今日・日本時間）")
     parser.add_argument("--listings", action="append", default=[],
                         help="店舗の取得結果 collected.json（過去商品の店舗掲載の確認用、複数可）")
@@ -932,8 +989,11 @@ def main(argv=None) -> int:
     for path in args.listings:
         names += listing_names_from_collected(json.loads(Path(path).read_text("utf-8")))
     today = date.fromisoformat(args.today) if args.today else None
-    result = run_check(rows, previous=previous, raw_dir=args.raw_dir, today=today,
-                       listing_names=names)
+    fetch_kwargs = {"raw_dir": args.raw_dir}
+    if args.from_raw:
+        fetch_kwargs = {"opener": raw_dir_opener(args.from_raw), "sleep": lambda _s: None}
+    result = run_check(rows, previous=previous, today=today, listing_names=names,
+                       mode=args.mode, **fetch_kwargs)
     Path(args.out).write_text(json.dumps(result, ensure_ascii=False, indent=1), "utf-8")
     summary = result["summary"]
     print(f"状態: {result['status']}  リクエスト: {result['requests']}  "

@@ -452,5 +452,53 @@ class PolicyTest(unittest.TestCase):
         self.assertEqual(op.listing_names_from_collected(data), ["X セット", "X セット"])
 
 
+class DailyFetchTest(unittest.TestCase):
+    def test_daily_fetch_uses_date_lower_of_the_review_window(self):
+        calls = []
+        result = op.fetch_recent(TODAY, opener=fixture_opener(calls), sleep=lambda s: None, now=NOW)
+        self.assertEqual(result["date_lower"], "2026-08-15")
+        self.assertEqual(result["status"], "ok")
+        for url in calls:
+            query = parse_qs(urlparse(url).query)
+            self.assertEqual((query["dateLowerY"], query["dateLowerM"], query["dateLowerD"]),
+                             (["2026"], ["8"], ["15"]))
+        self.assertEqual(len(calls), 4)
+
+    def test_daily_fetch_page_cap(self):
+        def opener(url):
+            data = json.loads((FIXTURES / "resultAPI_expansion_p1.json").read_text("utf-8"))
+            data["maxPage"] = op.DAILY_MAX_PAGES + 1
+            return json.dumps(data).encode()
+        result = op.fetch_recent(TODAY, product_types=["expansion"], opener=opener,
+                                 sleep=lambda s: None)
+        self.assertEqual((result["status"], result["requests"]), ("error", 1))
+
+    def test_run_check_daily_mode(self):
+        result = op.run_check(MASTER, mode="daily", opener=fixture_opener(), sleep=lambda s: None,
+                              now=NOW)
+        self.assertEqual((result["mode"], result["date_lower"]), ("daily", "2026-08-15"))
+        self.assertEqual(result["status"], "ok")
+
+    def test_saved_pages_reparse_offline(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            online = op.fetch_official_products(opener=fixture_opener(), sleep=lambda s: None,
+                                                now=NOW, raw_dir=tmp)
+            daily = op.fetch_recent(TODAY, opener=fixture_opener(), sleep=lambda s: None, now=NOW,
+                                    raw_dir=tmp)
+            names = sorted(p.name for p in Path(tmp).iterdir())
+            self.assertIn("resultAPI_expansion_p2.json", names)
+            self.assertIn("resultAPI_expansion_from20260815_p2.json", names)
+            offline = op.fetch_official_products(opener=op.raw_dir_opener(tmp),
+                                                 sleep=lambda s: None, now=NOW)
+            self.assertEqual(offline["records"], online["records"])
+            again = op.fetch_recent(TODAY, opener=op.raw_dir_opener(tmp), sleep=lambda s: None,
+                                    now=NOW)
+            self.assertEqual(again["records"], daily["records"])
+            missing = op.fetch_official_products(["peripheral"], opener=op.raw_dir_opener(tmp),
+                                                 sleep=lambda s: None)
+            self.assertEqual(missing["status"], "error")
+
+
 if __name__ == "__main__":
     unittest.main()
