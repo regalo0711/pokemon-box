@@ -82,5 +82,34 @@ class AlertCellTests(unittest.TestCase):
         self.assertEqual(fit_alert_text("短い"), "短い")
 
 
+class RestoreSettingValueTests(unittest.TestCase):
+    """M9: changing M1 (表示順) after a backup never blocks a restore."""
+
+    def check(self, fill_row1):
+        from pokemon_box.backup import create_backup
+        from pokemon_box.restore import RestoreError, plan_restore, restore
+        client = workbook()
+        row = client.grids[LOG_SHEET][0]
+        if fill_row1:  # every cell of row 1 filled (no blank heading left)
+            for i, v in enumerate(row):
+                if v == "":
+                    row[i] = f"メモ{i}"
+        document = create_backup(client)
+        m1 = row.index("表示順") + 1
+        row[m1] = "商品名順"
+        steps = plan_restore(client, document)
+        self.assertEqual([c["cell"] for c in steps["changes"]], ["M1"])
+        with self.assertRaises(RestoreError):  # a change after the backup: not silently
+            restore(client, document)
+        restore(client, document, discard_changes=True)
+        self.assertEqual(client.grids[LOG_SHEET][0][m1], "発売日が新しい順")
+
+    def test_with_blank_cells_in_row_1(self):
+        self.check(False)
+
+    def test_with_every_cell_of_row_1_filled(self):
+        self.check(True)
+
+
 if __name__ == "__main__":
     unittest.main()

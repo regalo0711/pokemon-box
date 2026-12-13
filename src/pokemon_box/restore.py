@@ -23,7 +23,8 @@ from pathlib import Path
 from .backup import BackupError, create_backup, save_backup, verify_backup
 from .memory_sheets import SHEETS
 from .migration import DEFAULT_THRESHOLD
-from .sheet_schema import COMPARISON_HEADERS, LOG_HEADERS, LOG_SHEET, column_letter
+from .sheet_schema import (COMPARISON_HEADERS, LOG_HEADERS, LOG_SHEET, SORT_SETTING_HEADER,
+                           column_letter)
 from .shops import SHOPS
 
 STORE_ORDER_HEADING = "店舗表示順"
@@ -99,11 +100,32 @@ class SheetPlan:
     changes: list[dict] = field(default_factory=list)
 
 
+_SETTING_VALUE = "\x00設定値"
+
+
+def _setting_values_masked(row: list) -> list:
+    """設定・ログ row 1 with the value right of each setting heading (表示順 /
+    商品マスタ自動登録) replaced by one marker: those cells are settings the
+    staff change, not headings, so they never decide the column mapping
+    (audit M9).  A changed value is still listed as a change of the cell."""
+    from .master_registry import SETTING_HEADER
+    out = list(row)
+    for i, value in enumerate(row[:-1]):
+        if str(value) in (SORT_SETTING_HEADER, SETTING_HEADER):
+            out[i + 1] = _SETTING_VALUE
+    return out
+
+
 def _diff(name: str, current: dict, backup: dict) -> SheetPlan:
     original, rows = backup["values"], current["values"]
     header = [_cell(original, 0, c) for c in range(backup["column_count"])]
     current_header = [_cell(rows, 0, c) for c in range(current["column_count"])]
-    if all(not _blank(h) for h in header) and len(set(map(str, header))) == len(header):
+    if name == LOG_SHEET:
+        # Columns of 設定・ログ are only ever inserted (migration, K): always
+        # map by insertion, whether or not row 1 has blank cells.
+        kept_cols = _align(_setting_values_masked(current_header),
+                           _setting_values_masked(header))
+    elif all(not _blank(h) for h in header) and len(set(map(str, header))) == len(header):
         # Unique headings (BOX価格比較, 商品マスタ): columns may also have moved.
         positions = {}
         for c, h in enumerate(current_header):
@@ -112,7 +134,7 @@ def _diff(name: str, current: dict, backup: dict) -> SheetPlan:
             raise RestoreError(f"{name}: backed-up headings missing or duplicated")
         kept_cols = [positions[str(h)][0] for h in header]
     else:
-        kept_cols = _align(current_header, header)  # insertions only (設定・ログ)
+        kept_cols = _align(current_header, header)  # insertions only
     delete_cols = [c for c in range(current["column_count"]) if c not in kept_cols]
 
     delete_rows: list[int] = []
@@ -223,8 +245,8 @@ def restore(client, document: dict, *, discard_changes: bool = False,
     # 1b. Columns moved by the migration go back to the backed-up order.
     for name in backup["sheets"]:
         header = [str(h) for h in backup["sheets"][name]["values"][0]]
-        if (len(header) != backup["sheets"][name]["column_count"] or len(set(header)) != len(header)
-                or any(not h for h in header)):
+        if (name == LOG_SHEET or len(header) != backup["sheets"][name]["column_count"]
+                or len(set(header)) != len(header) or any(not h for h in header)):
             continue  # only sheets with every column named (not 設定・ログ) are reordered
         sid = backup["sheets"][name]["sheet_id"]
         width = {t["properties"]["title"]: t["properties"]["gridProperties"]["columnCount"]
