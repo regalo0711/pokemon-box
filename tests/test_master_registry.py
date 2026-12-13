@@ -470,6 +470,14 @@ class PastVsNewPolicyTest(unittest.TestCase):
         self.assertEqual(outcomes(plan(master(), official_records=[rec], now=NOW)),
                          {"auto_register": ["昔【OP-28】"]})
 
+    def test_unknown_condition_listing_neither_registers_nor_becomes_an_alias(self):
+        rec = official("拡張パック「ニューワールド」", "ニューワールド", recency="past")
+        unknown = listing("homura", "ニューワールド（状態不明）", "ニューワールド", group="",
+                          note="状態不明")
+        result = plan(master(), official_records=[rec], listings=[unknown], enabled=True, now=NOW)
+        self.assertEqual(outcomes(result), {"not_listed": ["ニューワールド"]})
+        self.assertEqual((result["alias_updates"], result["writes"]), ([], []))
+
     def test_pokemon_policy_values(self):
         def rec(name, policy, date="2025-01-01"):
             return official(f"拡張パック「{name}」", name, release_date=date, policy=policy,

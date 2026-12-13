@@ -1,0 +1,541 @@
+"""Daily official-site check inside the scheduled publish-all (no new cron).
+
+Once per JST day, on the first scheduled run at or after 09:00 JST, the
+official product lists (pokemon-card.com, onepiece-cardgame.com) are read,
+compared with 商品マスタ and this run's store listings
+(``master_registry.plan``), and — when 「商品マスタ自動登録」 is ON — the
+certain new products are appended to 商品マスタ before the prices are
+published, so they get a row in their comparison sheet in the same run
+(blank prices until a store lists them, never 0).
+
+Switches (設定・ログ row 1, a heading with its value in the cell to its right,
+found by heading like 表示順/M1; staff may edit the values):
+  「新商品検知」       ON: run the daily check.  Anything else: no official access.
+  「商品マスタ自動登録」 ON: write the certain new products.  Else: report only.
+Only an exact ON (half-width capitals) is ON.  A missing heading is OFF
+(not set up yet); OFF is OFF; any other value (blank, 「on」, 「はい」 …) is OFF
+with a 「設定異常」 warning in the run log.
+
+When the check has completed for the day is remembered in the existing run
+log: a 「公式確認」 row with 状態 success (店舗「公式サイト」).  A failed or
+partial check writes 「公式確認」 error, so the next scheduled run of the same
+day retries (registration is idempotent).  No new sheet, no new cell.
+
+Review surface: run-log rows of 種別 「新商品」 / 「要確認」 (店舗 = 店舗名 or
+公式サイト) whose 詳細 holds 商品名, 商品区分, 公式URL, 自動登録結果 and
+要確認理由; the run-log 実行日時 is the 検知日時.  A row identical to one
+still in the log (same 種別, 店舗, 詳細) is not written again.
+
+Nothing here raises into the price pipeline: every failure becomes a log
+entry and a warning; the prices are published as usual.
+"""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Callable
+
+from . import master_registry
+from .sheet_logging import LAST_ROW, _log_header_row
+from .sheet_schema import LOG_SHEET, MASTER_SHEET, column_letter, product_label
+from .shops import SHOP_BY_ID
+
+JST = timezone(timedelta(hours=9))
+
+DETECT_HEADER = "新商品検知"
+REGISTER_HEADER = master_registry.SETTING_HEADER  # 商品マスタ自動登録
+APPROVAL_HEADER = "自動登録の承認"
+ON, OFF = "ON", "OFF"
+# Where ``add_settings`` puts the settings: O1:P1, Q1:R1 and S1:T1 (N stays
+# blank as a gap after 表示順 L1:M1; K is 店舗表示順).
+SETTING_CELLS = ((DETECT_HEADER, 14, OFF), (REGISTER_HEADER, 16, OFF), (APPROVAL_HEADER, 18, ""))
+
+CHECK_KIND = "公式確認"
+NEW_KIND = "新商品"
+REVIEW_KIND = "要確認"
+OFFICIAL_SHOP = "公式サイト"
+SETTINGS_KIND = "設定異常"
+CHECK_HOUR_JST = 9
+MODES = ("off", "auto", "force")
+# Official records released before this many days ago are only counted (the
+# official back catalogue is never logged item by item or registered).
+RECENT_DAYS = master_registry.RECENT_DAYS
+REVIEW_LIMIT = 30      # new review rows per check (the rest is counted)
+MAX_APPENDS = 10       # more new products at once looks like a parser fault
+MASTER_RANGE = f"'{MASTER_SHEET}'!A1:Z"
+
+
+# --- switches -------------------------------------------------------------------
+def read_switch(row1: list | None, header: str) -> tuple[bool, str]:
+    """(ON?, warning).  Exactly one heading and the value ON → True."""
+    row = list(row1 or [])
+    hits = [n for n, v in enumerate(row) if str(v).strip() == header]
+    if not hits:
+        return False, ""
+    if len(hits) > 1:
+        return False, f"1行目に「{header}」の見出しが{len(hits)}つあります。OFFとして扱いました"
+    value = row[hits[0] + 1] if hits[0] + 1 < len(row) else ""
+    if value == ON:
+        return True, ""
+    if value == OFF:
+        return False, ""
+    cell = f"{column_letter(hits[0] + 1)}1"
+    return False, (f"「{header}」（{cell}）の値「{value}」は ON / OFF ではありません。"
+                   "OFFとして扱いました（半角大文字の ON または OFF を入れてください）")
+
+
+@dataclass
+class Switches:
+    detect: bool
+    register: bool
+    warnings: list = field(default_factory=list)
+    approved: list = field(default_factory=list)  # series codes / prefixes
+
+
+def read_approvals(row1: list | None) -> tuple[list[str], str]:
+    """「自動登録の承認」: series codes (PEB-01) or prefixes (PEB) the operator
+    approved for registration although the parser asks for a review (e.g.
+    the first product of a new series).  Blank: none."""
+    row = list(row1 or [])
+    hits = [n for n, v in enumerate(row) if str(v).strip() == APPROVAL_HEADER]
+    if not hits:
+        return [], ""
+    if len(hits) > 1:
+        return [], f"1行目に「{APPROVAL_HEADER}」の見出しが{len(hits)}つあります。承認なしとして扱いました"
+    value = row[hits[0] + 1] if hits[0] + 1 < len(row) else ""
+    codes = master_registry.parse_approvals(value)
+    words = [w for w in str(value or "").replace("、", ",").replace("\n", ",").split(",") if w.strip()]
+    if words and len(codes) < len({w.strip() for w in words}):
+        return codes, (f"「{APPROVAL_HEADER}」の値「{value}」に型番として読めないものがあります"
+                       "（読めた分: " + ("・".join(codes) or "なし") + "）")
+    return codes, ""
+
+
+def switches(row1: list | None) -> Switches:
+    detect, w1 = read_switch(row1, DETECT_HEADER)
+    register, w2 = read_switch(row1, REGISTER_HEADER)
+    approved, w3 = read_approvals(row1)
+    return Switches(detect, register, [w for w in (w1, w2, w3) if w], approved)
+
+
+# --- once per JST day -------------------------------------------------------------
+def _log_rows(rows: list | None) -> list[list]:
+    if not rows:
+        return []
+    try:
+        start = _log_header_row(rows)
+    except ValueError:
+        return []
+    return [(list(r) + [""] * 6)[:6] for r in rows[start:]]
+
+
+def last_success(log_rows: list | None) -> str | None:
+    """実行日時 (JST, 'YYYY-MM-DD HH:MM') of the newest 「公式確認」 success."""
+    found = None
+    for row in _log_rows(log_rows):
+        if row[2] == CHECK_KIND and row[3] == "success" and isinstance(row[0], str):
+            found = row[0]  # later rows are newer
+    return found
+
+
+def is_due(log_rows: list | None, now: datetime, mode: str) -> tuple[bool, str]:
+    """Whether this run does the official check, and why (Japanese)."""
+    if mode == "force":
+        return True, "手動指定（force）"
+    if mode != "auto":
+        return False, "この実行では公式確認を行わない"
+    local = now.astimezone(JST)
+    if local.hour < CHECK_HOUR_JST:
+        return False, f"{CHECK_HOUR_JST}:00（日本時間）より前"
+    last = last_success(log_rows)
+    if last and last[:10] == local.strftime("%Y-%m-%d"):
+        return False, f"本日実施済み（{last}）"
+    return True, f"本日未実施（前回成功 {last or 'なし'}）"
+
+
+# --- official fetch ----------------------------------------------------------------
+def default_fetchers(now: datetime, raw_dir: Path | None = None
+                     ) -> dict[str, Callable[[list, list], dict]]:
+    """Gentle daily reads (each fetcher gets the 商品マスタ rows as dicts and
+    this run's store listing names):
+    ポケカ: ``official_pokemon.run_check(mode="daily")`` — products released
+    from RECENT_DAYS ago on, about 3 requests ≥2 s apart, with its
+    registration policy; ワンピ: ``official_onepiece.daily_check`` — the
+    booster index, about 3 requests 3 s apart, with its policy."""
+    from . import official_onepiece, official_pokemon
+    local = now.astimezone(JST)
+    folder = (raw_dir / "official") if raw_dir is not None else None
+    return {
+        "pokemon": lambda master, names: official_pokemon.run_check(
+            master, mode="daily", today=local.date(), listing_names=names, now=local,
+            raw_dir=(folder / "pokemon") if folder else None),
+        "one_piece": lambda master, names: official_onepiece.daily_check(
+            master, now=local.replace(microsecond=0).isoformat(),
+            raw_dir=(folder / "one_piece") if folder else None),
+    }
+
+
+SOURCE_LABELS = {"pokemon": "ポケカ公式", "one_piece": "ワンピ公式"}
+
+
+_INCOMPLETE = "公式一覧の取得が不完全なため自動登録しない"
+
+
+def _source_outcome(result) -> tuple[bool, list, str]:
+    """(complete?, usable records, error) of either parser's result shape.
+
+    The parsers' registration decision travels with each record
+    (``registration`` for ONE PIECE, ``policy`` for Pokémon).  Of a partial
+    result only review is possible: an auto decision becomes a review."""
+    if not isinstance(result, dict):
+        return False, [], f"想定外の結果: {type(result).__name__}"
+    if "detection" in result and "fetch" in result:  # official_onepiece.daily_check
+        ok = bool(result.get("ok"))
+        records = []
+        for entries in result["detection"].values():
+            for entry in entries:
+                records.append({**entry["record"], "registration": entry.get("registration")})
+        return ok, records, str(result.get("error") or "")
+    if "ok" in result:  # official_onepiece.fetch_official_products (no policy)
+        ok = bool(result.get("ok"))
+        return ok, list(result.get("records") or []) if ok else [], str(result.get("error") or "")
+    status = result.get("status")  # official_pokemon
+    errors = "; ".join(str(e.get("message") if isinstance(e, dict) else e)
+                       for e in result.get("errors") or [])
+    if status not in ("ok", "partial"):
+        return False, [], errors
+    if isinstance(result.get("policy"), dict):
+        records = [r for group in result["policy"].values() for r in group]
+    else:
+        records = list(result.get("records") or [])
+    if status != "ok":
+        records = [dict(r, policy="review", policy_reason=_INCOMPLETE)
+                   if r.get("policy") == "auto_register" else r for r in records]
+    return status == "ok", records, errors
+
+
+def store_listings(collected: dict) -> list[dict]:
+    """This run's store listings (BOX + added categories) as planner dicts;
+    failed stores are left out."""
+    out = []
+    for shop_id, info in (collected or {}).items():
+        if info.get("state") == "error":
+            continue
+        result, extra = info.get("result"), info.get("categories")
+        listings = list(result.raw) if result is not None else []
+        if extra is not None:
+            from collectors.extra import merge_raw
+            listings = merge_raw(listings, extra.raw)
+        for item in listings:
+            if not item.product_name:
+                continue  # not judged by the collector (publish reports it)
+            fetched = item.fetched_at
+            out.append({"shop_id": shop_id, "raw_name": item.raw_name,
+                        "product_name": item.product_name, "category": item.category,
+                        "price_group": item.price_group, "note": item.note,
+                        "fetched_at": fetched.isoformat() if hasattr(fetched, "isoformat")
+                        else str(fetched or "")})
+    return out
+
+
+# --- review rows -------------------------------------------------------------------
+def review_detail(name: str, label: str, url: str, result: str, reason: str) -> str:
+    return (f"商品名: {name}｜商品区分: {label}｜公式URL: {url or 'なし'}｜"
+            f"自動登録結果: {result}｜要確認理由: {reason or 'なし'}")
+
+
+def _recent(summary: dict, now: datetime, recent_days: int) -> bool:
+    text = summary.get("release_date") or ""
+    try:
+        released = date.fromisoformat(text) if text else None
+    except ValueError:
+        released = None
+    return released is None or released >= now.astimezone(JST).date() - timedelta(days=recent_days)
+
+
+def _label_of(summary: dict) -> str:
+    category = summary.get("category")
+    if category in master_registry.CATEGORY_KINDS:
+        return product_label(*master_registry.CATEGORY_KINDS[category])
+    return "区分未定"
+
+
+def review_entries(result: dict, *, registered: set, enabled: bool, failed: str,
+                   now: datetime, recent_days: int = RECENT_DAYS) -> list[tuple]:
+    """Run-log rows (kind, status, count, detail, shop) for the review surface."""
+    entries = []
+    for s in result["official"]["auto_register"]:
+        pid = s["product_id"]
+        name = s["short_name"] or s["official_name"]
+        if pid in registered:
+            outcome, status = f"登録済み（{pid}）", "success"
+        elif failed:
+            outcome, status = f"登録失敗（{failed[:80]}）", "error"
+        elif not enabled:
+            outcome, status = "自動登録OFFのため未登録", "info"
+        else:
+            outcome, status = "未登録", "warning"
+        entries.append((NEW_KIND, status, 1,
+                        review_detail(name, _label_of(s), s["official_url"], outcome, ""),
+                        OFFICIAL_SHOP))
+    for s in result["official"]["needs_review"]:
+        if not _recent(s, now, recent_days):
+            continue  # the back catalogue is counted in the summary only
+        entries.append((REVIEW_KIND, "warning", 1, review_detail(
+            s["short_name"] or s["official_name"], _label_of(s), s["official_url"],
+            "未登録（要確認）", s["reason"]), OFFICIAL_SHOP))
+    for c in result.get("date_conflicts", []):
+        entries.append((REVIEW_KIND, "warning", 1, review_detail(
+            c["display_name"], "", c["official_url"], "発売日は変更していない", c["reason"]),
+            OFFICIAL_SHOP))
+    for e in result["store"]["unmatched"]:
+        if e.get("action") != "要確認":
+            continue
+        entries.append((REVIEW_KIND, "warning", 1, review_detail(
+            e["raw_name"], e["label"], e.get("official_url", ""), e["result"], e["reason"]),
+            e["shop"]))
+    return entries
+
+
+def dedupe(entries: list[tuple], log_rows: list | None) -> tuple[list[tuple], int]:
+    """Entries not already in the run log (same 種別, 店舗, 詳細); (new, skipped)."""
+    seen = {(r[2], r[1], str(r[5])[:500]) for r in _log_rows(log_rows)}
+    out, skipped = [], 0
+    for kind, status, count, detail, shop in entries:
+        key = (kind, shop, str(detail)[:500])
+        if key in seen:
+            skipped += 1
+            continue
+        seen.add(key)
+        out.append((kind, status, count, detail, shop))
+    return out, skipped
+
+
+# --- registration ------------------------------------------------------------------
+def _same(a, b) -> bool:
+    return ("" if a is None else a) == ("" if b is None else b)
+
+
+def _write_and_verify(client, result: dict) -> None:
+    """Write the plan's 商品マスタ cells, then read them back."""
+    client.batch_update_values(result["writes"])
+    after = client.get_values(MASTER_RANGE)
+
+    def cell(row_number, col):
+        row = after[row_number - 1] if row_number - 1 < len(after) else []
+        return row[col] if col < len(row) else ""
+    width = len(after[0]) if after else 0
+    for a in result["master_appends"]:
+        got = [cell(a["row_number"], c) for c in range(width)]
+        if not all(_same(x, y) for x, y in zip(got, a["values"])):
+            raise RuntimeError(f"商品マスタ {a['row_number']}行目の読み戻しが一致しない")
+    cols = master_registry.header_index(after[0], master_registry.MASTER_COLUMNS)
+    for u in result["alias_updates"]:
+        if not _same(cell(u["row_number"], cols["aliases"]), u["after"]):
+            raise RuntimeError(f"商品マスタ {u['row_number']}行目の別名の読み戻しが一致しない")
+    for u in result.get("date_updates", []):
+        if not _same(cell(u["row_number"], cols["release_date"]),
+                     u["writes"][0]["values"][0][0]):
+            raise RuntimeError(f"商品マスタ {u['row_number']}行目の発売日の読み戻しが一致しない")
+
+
+@dataclass
+class CheckResult:
+    ran: bool = False
+    state: str = "skipped"          # skipped / success / error
+    reason: str = ""
+    entries: list = field(default_factory=list)
+    registered: list = field(default_factory=list)   # product IDs written this run
+    summary: dict = field(default_factory=dict)
+
+    def as_dict(self) -> dict:
+        return {"ran": self.ran, "state": self.state, "reason": self.reason,
+                "registered": self.registered, "summary": self.summary}
+
+
+def run_check(client, *, mode: str, row1: list | None, log_rows: list | None,
+              collected: dict, now: datetime, fetchers: dict | None = None,
+              raw_dir: Path | None = None) -> CheckResult:
+    """The daily check.  Never raises; returns the log entries to write."""
+    out = CheckResult()
+    try:
+        sw = switches(row1)
+        if mode in ("auto", "force"):
+            out.entries += [(SETTINGS_KIND, "warning", 0, w, "全店舗") for w in sw.warnings]
+        if mode not in ("auto", "force"):
+            out.reason = "この実行では公式確認を行わない"
+            return out
+        if not sw.detect:
+            out.reason = "「新商品検知」がONでない"
+            if sw.register:
+                print("::warning title=商品マスタ自動登録::「新商品検知」がONでないため、"
+                      "自動登録も行いません")
+            return out
+        due, out.reason = is_due(log_rows, now, mode)
+        if not due:
+            return out
+        out.ran = True
+        _run(client, out, sw, log_rows=log_rows, collected=collected, now=now,
+             fetchers=fetchers if fetchers is not None else default_fetchers(now, raw_dir),
+             raw_dir=raw_dir)
+    except Exception as exc:  # pragma: no cover - last-resort guard
+        out.state = "error"
+        out.entries.append((CHECK_KIND, "error", 0,
+                            f"公式確認を中断（価格の反映は続行）: {type(exc).__name__}: {exc}",
+                            OFFICIAL_SHOP))
+    for kind, status, _, detail, shop in out.entries:
+        if status in ("error", "warning") and kind in (CHECK_KIND, SETTINGS_KIND):
+            print(f"::warning title={kind}::{shop}: {str(detail)[:300]}")
+    return out
+
+
+def _run(client, out: CheckResult, sw: Switches, *, log_rows, collected, now, fetchers,
+         raw_dir) -> None:
+    records, sources, problems = [], {}, []
+    listings = store_listings(collected)
+    failed = ""
+    registered: list[str] = []
+    result = None
+    try:
+        master = client.get_values(MASTER_RANGE)
+        from .official_pokemon import master_rows_from_grid
+        master_dicts = master_rows_from_grid(master)
+    except Exception as exc:
+        problems.append(f"商品マスタを読めない: {type(exc).__name__}: {exc}")
+        master, master_dicts = None, None
+    names = sorted({n for l in listings for n in (l["raw_name"], l["product_name"]) if n})
+    for key in ("pokemon", "one_piece") if master is not None else ():
+        fetch = fetchers.get(key)
+        if fetch is None:
+            continue
+        try:
+            complete, got, error = _source_outcome(fetch(master_dicts, names))
+        except Exception as exc:  # a fetcher must not stop anything
+            complete, got, error = False, [], f"{type(exc).__name__}: {exc}"
+        sources[key] = {"complete": complete, "records": len(got), "error": error}
+        records += got
+        if not complete:
+            problems.append(f"{SOURCE_LABELS[key]}の取得失敗: {error or '不明'}")
+    try:
+        if master is None:
+            raise RuntimeError("商品マスタ未読込")
+        # 商品マスタ is read again right before planning and writing (a hand
+        # edit made while the official sites were read is the input).
+        if records:
+            master = client.get_values(MASTER_RANGE)
+        result = master_registry.plan(master, official_records=records, listings=listings,
+                                      enabled=sw.register, now=now, approved_codes=sw.approved)
+        appends = result["master_appends"]
+        if sw.register and len(appends) > MAX_APPENDS:
+            failed = (f"新商品が{len(appends)}件（上限{MAX_APPENDS}件）。公式サイトの解析異常の"
+                      "可能性があるため書き込みを止めた")
+        elif sw.register and result["writes"]:
+            try:
+                _write_and_verify(client, result)
+                registered = [a["values"][result_index(master)] for a in appends]
+            except Exception as exc:
+                failed = f"{type(exc).__name__}: {exc}"
+    except Exception as exc:
+        if master is not None:
+            problems.append(f"照合・登録の失敗: {type(exc).__name__}: {exc}")
+        result = None
+    if failed:
+        problems.append(f"商品マスタ自動登録の失敗: {failed}")
+    out.registered = registered
+    if result is not None:
+        entries = review_entries(result, registered=set(registered), enabled=sw.register,
+                                 failed=failed, now=now)
+        fresh, skipped = dedupe(entries, log_rows)
+        shown = fresh[:REVIEW_LIMIT]
+        out.entries += shown
+        counts = {k: len(v) for k, v in result["official"].items()}
+        out.summary = {"sources": sources, "official": counts,
+                       "registered": registered, "would_register": [
+                           a["values"][result_index(master)] for a in result["master_appends"]],
+                       "alias_updates": [u["product_id"] for u in result["alias_updates"]],
+                       "date_updates": [u["product_id"] for u in result["date_updates"]],
+                       "date_conflicts": len(result["date_conflicts"]),
+                       "review_logged": len(shown), "review_already_logged": skipped,
+                       "review_not_logged": len(fresh) - len(shown),
+                       "store_listings": result["store"]["listings"],
+                       "store_unmatched": len(result["store"]["unmatched"])}
+    out.state = "error" if problems else "success"
+    out.entries.append((CHECK_KIND, out.state, len(registered),
+                        _summary_text(sources, out.summary, sw, problems), OFFICIAL_SHOP))
+    if raw_dir is not None:
+        try:
+            folder = Path(raw_dir) / "official"
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "check.json").write_text(json.dumps(
+                {"checked_at": now.isoformat(), "state": out.state, "problems": problems,
+                 "summary": out.summary, "plan": result}, ensure_ascii=False, indent=1,
+                default=str), encoding="utf-8")
+        except Exception as exc:  # pragma: no cover - the artifact is optional
+            print(f"::warning title=公式確認の保存::{type(exc).__name__}: {exc}")
+
+
+def result_index(master: list) -> int:
+    return master_registry.header_index(master[0], master_registry.MASTER_COLUMNS)["product_id"]
+
+
+def _summary_text(sources: dict, summary: dict, sw: Switches, problems: list) -> str:
+    parts = ["・".join(f"{SOURCE_LABELS[k]} {v['records']}件"
+                      f"{'' if v['complete'] else '（取得失敗）'}" for k, v in sources.items())
+             or "公式サイト未取得"]
+    if summary:
+        c = summary["official"]
+        registered = len(summary["registered"])
+        new = c.get("auto_register", 0)
+        parts.append(
+            f"既存 {c.get('existing', 0)}・新商品 {new}（"
+            + (f"登録 {registered}" if sw.register else "自動登録OFFのため未登録") + "）"
+            f"・要確認 {c.get('needs_review', 0)}・対象外 {c.get('excluded', 0)}"
+            f"・旧商品（店舗掲載なし） {c.get('not_listed', 0)}")
+        parts.append(f"別名追加 {len(summary['alias_updates']) if sw.register else 0}"
+                     f"・発売日更新 {len(summary['date_updates']) if sw.register else 0}"
+                     f"・発売日の相違 {summary['date_conflicts']}")
+        parts.append(f"確認一覧 新規記録 {summary['review_logged']}・記録済み "
+                     f"{summary['review_already_logged']}"
+                     + (f"・省略 {summary['review_not_logged']}"
+                        if summary["review_not_logged"] else ""))
+    if problems:
+        parts.append("；".join(problems) + "（次の定期実行で再試行。価格の反映は完了）")
+    return "｜".join(parts)
+
+
+# --- one-time setup ------------------------------------------------------------------
+def add_settings(client) -> dict:
+    """Write the setting headings with their initial values (新商品検知 OFF,
+    商品マスタ自動登録 OFF, 自動登録の承認 blank) into O1:P1, Q1:R1, S1:T1 of
+    設定・ログ, only when none of the headings exists and those cells (rows
+    above the run log) are empty.  Nothing else changes."""
+    from .sheet_logging import read_layout
+    rows = client.get_values(f"'{LOG_SHEET}'!A1:Z{LAST_ROW}")
+    layout = read_layout(client, rows)
+    row1 = [str(v).strip() for v in (rows[0] if rows else [])]
+    present = [h for h, _, _ in SETTING_CELLS if h in row1]
+    if len(present) == len(SETTING_CELLS):
+        return {"added": False, "reason": "already present"}
+    if present:
+        raise ValueError(f"only some settings exist ({present}); fix 設定・ログ row 1 by hand")
+    tabs = {s["properties"]["title"]: s["properties"] for s in client.metadata()["sheets"]}
+    columns = tabs[LOG_SHEET]["gridProperties"]["columnCount"]
+    last_col = max(c for _, c, _ in SETTING_CELLS) + 1
+    if columns <= last_col:
+        raise ValueError(f"{LOG_SHEET} has only {columns} columns; need {last_col + 1}")
+    for n, row in enumerate(rows[:layout["log_row"] - 1], start=1):
+        for _, col, _ in SETTING_CELLS:
+            for c in (col, col + 1):
+                if c < len(row) and row[c] not in ("", None):
+                    raise ValueError(f"{LOG_SHEET}!{column_letter(c)}{n} is not empty")
+    data = [{"range": f"'{LOG_SHEET}'!{column_letter(col)}1:{column_letter(col + 1)}1",
+             "values": [[header, value]]} for header, col, value in SETTING_CELLS]
+    client.batch_update_values(data)
+    check = client.get_values(f"'{LOG_SHEET}'!A1:Z1")
+    sw = switches(check[0] if check else [])
+    if sw.detect or sw.register or sw.warnings or sw.approved or not all(
+            h in [str(v) for v in check[0]] for h, _, _ in SETTING_CELLS):
+        raise RuntimeError(f"settings read-back differs: {check}")
+    return {"added": True, "cells": [d["range"] for d in data]}

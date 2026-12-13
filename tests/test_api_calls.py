@@ -7,6 +7,7 @@ clock (API latency, collection time, and the 60 reads/minute quota with the
 client's own 15/30/60 s resend).  ``python3 tests/test_api_calls.py`` prints
 the table used in the report."""
 import inspect
+from datetime import timedelta
 import json
 import tempfile
 import unittest
@@ -34,7 +35,7 @@ QUOTA = 60                                  # read requests per minute per user
 HISTORY_ID = "HISTORY_2026H2_ID_0123456789abcdef"
 
 # Step labels: the innermost matching function on the call stack wins.
-STEPS = (("report_history", "履歴結果ログ"), ("append_run_logs", "設定・ログ書き込み"), ("append_run_log", "設定・ログ書き込み"),
+STEPS = (("run_check", "公式確認"), ("report_history", "履歴結果ログ"), ("append_run_logs", "設定・ログ書き込み"), ("append_run_log", "設定・ログ書き込み"),
          ("write_run_records", "設定・ログ書き込み"), ("update_store_status", "設定・ログ書き込み"),
          ("append", "履歴保存"),
          ("apply_configured_order", "店舗表示順"), ("sort_comparison", "並べ替え"),
@@ -146,8 +147,41 @@ def scenario():
     return client
 
 
-def publish_all(client, history_sheet, clock, calls, tmp, at, run_id, extra=False):
-    """What ``main --mode publish`` does with CATEGORIES=pokemon_sets,one_piece_box."""
+OFFICIAL_SECONDS = 15.0  # ≈6 official-site requests 2–3 s apart (no Sheets access)
+
+
+def official_fetchers(clock):
+    """Synthetic daily official check: one upcoming ONE PIECE booster (auto)."""
+    rec = {"official_name": "ブースターパック 架空【OP-90】", "short_name": "架空【OP-90】",
+           "game": "one_piece", "product_type": "box", "category": "one_piece_box",
+           "series_code": "OP-90", "release_date": "2027-03-01", "release_date_status": "確定",
+           "official_url": "https://official.example/products/op90.html", "scope": "in_scope"}
+
+    def one_piece(master, names):
+        clock.now += OFFICIAL_SECONDS / 2
+        return {"ok": True, "error": None, "fetch": {"ok": True},
+                "detection": {"new": [{"record": rec, "registration": {"action": "auto"}}],
+                              "known": [], "ambiguous": [], "excluded": []}}
+
+    def pokemon(master, names):
+        clock.now += OFFICIAL_SECONDS / 2
+        return {"status": "ok", "errors": [], "policy": {}}
+    return {"one_piece": one_piece, "pokemon": pokemon}
+
+
+def turn_on_official_check(client):
+    from pokemon_box.official_check import add_settings
+    client.column_counts["設定・ログ"] = max(client.column_counts["設定・ログ"], 26)
+    add_settings(client)
+    row = client.grids["設定・ログ"][0]
+    for heading in ("新商品検知", "商品マスタ自動登録"):
+        row[row.index(heading) + 1] = "ON"
+
+
+def publish_all(client, history_sheet, clock, calls, tmp, at, run_id, extra=False,
+                official=False):
+    """What ``main --mode publish`` does with CATEGORIES=pokemon_sets,one_piece_box
+    (scheduled: ``--official-check auto``)."""
     live = Recorder(client, calls, clock, "公式")
     raw_dir = Path(tmp) / run_id
     names = ("ブラックボルト", "アアア拡張パック") if extra else ("ブラックボルト",)
@@ -157,7 +191,8 @@ def publish_all(client, history_sheet, clock, calls, tmp, at, run_id, extra=Fals
             category_factory=lambda shop_id, box: Timed(category_result(shop_id, at, extra),
                                                         clock, CATEGORY_COLLECT),
             now=lambda: at, raw_dir=raw_dir,
-            run_info={"run_id": run_id, "run_attempt": "1", "mode": "publish"})
+            run_info={"run_id": run_id, "run_attempt": "1", "mode": "publish"},
+            official_check="auto", official_fetchers=official_fetchers(clock) if official else {})
     history_client = Recorder(history_sheet, calls, clock, "履歴")
     state, detail, saved = pipeline.save_history(
         raw_dir, config=json.dumps({"2026下期": HISTORY_ID}), official_id="official",
@@ -170,6 +205,8 @@ VARIANTS = {
     "normal": "通常（行の並べ替え・店舗表示順の変更なし）",
     "sort_moves": "新商品あり・表示順=商品名順（3シートとも行が移動）",
     "order_change": "店舗表示順を変更した直後（3シートとも列を移動）",
+    "official_check": "1日1回の公式確認の実行（新商品1件を商品マスタに登録、比較シートに行追加）",
+    "official_done": "公式確認ON・本日実施済みの通常実行（追加の読み取りなし）",
 }
 
 
@@ -178,15 +215,23 @@ def measure(variant: str = "normal") -> dict:
     history_sheet = FakeHistorySheet()
     with tempfile.TemporaryDirectory() as tmp:
         # The first run creates the month sheets; the second is measured.
-        publish_all(client, history_sheet, Clock(), [], tmp, T1, "100")
+        if variant.startswith("official"):
+            turn_on_official_check(client)
+        publish_all(client, history_sheet, Clock(), [], tmp, T1, "100",
+                    official=variant == "official_done")
         if variant == "sort_moves":
             row = client.grids["設定・ログ"][0]
             row[row.index("表示順") + 1] = "商品名順"
         elif variant == "order_change":
             set_numbers(client, {s: n for n, s in enumerate(reversed(REQUESTED_ORDER), start=1)})
         calls, clock = [], Clock()
-        state = publish_all(client, history_sheet, clock, calls, tmp, T2, "101",
-                            extra=variant == "sort_moves")
+        at = T2
+        if variant == "official_done":
+            at = T1 + timedelta(hours=3)   # later the same day: the check is done
+        elif variant == "official_check":
+            at = T2 + timedelta(hours=1)   # 09:00 JST, nothing checked yet today
+        state = publish_all(client, history_sheet, clock, calls, tmp, at, "101",
+                            extra=variant == "sort_moves", official=variant.startswith("official"))
     reads = [c for c in calls if c["kind"] == "read"]
     times = [c["t"] for c in reads]
     window = max(sum(1 for u in times if t - 60 < u <= t) for t in times)
@@ -221,7 +266,10 @@ def table(result: dict) -> str:
 # Fixed budget for the scheduled run (4 stores ON, BOX + 2 categories,
 # history saved).  Raise it only with a reason.  Measured 2026-12-13 before
 # the batching: 68 reads in total, 60 in one minute (one simulated 429).
-READ_BUDGET = {"normal": 20, "sort_moves": 25, "order_change": 30}
+# The daily official check adds 3 reads on its run only (商品マスタ before the
+# official fetch, again right before writing, and the read-back).
+READ_BUDGET = {"normal": 20, "sort_moves": 25, "order_change": 30,
+               "official_check": 23, "official_done": 20}
 WINDOW_BUDGET = 30
 
 
@@ -239,6 +287,18 @@ class PublishAllBudgetTests(unittest.TestCase):
         for variant, result in self.results.items():
             self.assertLessEqual(result["reads"], READ_BUDGET[variant], table(result))
             self.assertLessEqual(result["max_reads_60s"], WINDOW_BUDGET, table(result))
+
+    def test_the_official_check_costs_reads_only_on_its_run(self):
+        check, done, normal = (self.results[v] for v in ("official_check", "official_done", "normal"))
+        official = [c for c in check["calls"] if c["step"] == "公式確認"]
+        self.assertEqual(sum(c["kind"] == "read" for c in official), 3, table(check))
+        # +1 more: the new row moves in ワンピBOX価格比較 (sort read-back).
+        self.assertLessEqual(check["reads"] - normal["reads"], 4, table(check))
+        self.assertEqual(done["reads"], normal["reads"], table(done))
+        master_writes = [c for c in check["calls"] if c["step"] == "公式確認" and c["kind"] == "write"]
+        self.assertEqual(len(master_writes), 1)
+        grid = check["client"].grids["商品マスタ"]
+        self.assertEqual(sum(1 for r in grid if "op-90" in r), 1)
 
     def test_the_variants_did_what_they_measure(self):
         moved = [c for c in self.results["sort_moves"]["calls"]

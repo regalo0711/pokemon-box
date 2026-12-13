@@ -18,7 +18,8 @@ from collectors.common import CollectionResult
 
 from .export import COUNT_KINDS, SORT_LOG_KIND, ShopRun, publish_prices
 from .models import FetchStatus
-from .sheet_logging import (COUNT_HEADINGS, LABEL_COUNT_KIND, append_run_log, append_run_logs,
+from .sheet_logging import (COUNT_HEADINGS, LABEL_COUNT_KIND, LAST_ROW, append_run_log,
+                            append_run_logs,
                             check_count_drop, latest_log_detail, previous_label_counts,
                             read_layout, store_settings, update_drop_alerts,
                             write_run_records)
@@ -48,14 +49,21 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
             factory: Callable[[Shop], object] = lambda shop: shop.load_collector(),
             now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
             raw_dir: Path | None = None, run_info: dict | None = None,
-            categories: tuple[str, ...] = (), category_factory=None) -> dict:
+            categories: tuple[str, ...] = (), category_factory=None,
+            official_check: str = "off", official_fetchers: dict | None = None) -> dict:
     """``raw_dir``: save collected raw data there before matching/writing.
 
     ``categories``: keys of the added comparison sheets to collect and publish
     (``sheet_schema.CATEGORY_SPECS``; default none, i.e. BOX only).  A category
     whose sheet does not exist yet is skipped with a log line; an unknown key
-    is logged and ignored (BOX and the valid categories are still published)."""
-    layout = read_layout(client)
+    is logged and ignored (BOX and the valid categories are still published).
+
+    ``official_check``: off / auto (scheduled runs: once per JST day from
+    09:00, see ``official_check``) / force; ``official_fetchers`` replace the
+    official-site reads (tests)."""
+    # A:Z so row 1 also brings the 新商品検知 / 商品マスタ自動登録 settings
+    # (same single request as before).
+    layout = read_layout(client, client.get_values(f"'{LOG_SHEET}'!A1:Z{LAST_ROW}"))
     bad_categories = [k for k in categories if k not in SPEC_BY_KEY or k == "box"]
     categories = tuple(dict.fromkeys(k for k in categories if k not in bad_categories))
     # OFF stores (whether or not they are in ``only``): their kept prices are
@@ -151,7 +159,10 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
     written_at: dict[str, datetime] = {}  # sheet -> when its prices were written
     # 表示順 (M1) comes with each sheet's own read; the run log read at the
     # start is the memory of the last valid one (no extra request).
-    publish_kwargs = {"disabled": disabled, "log_rows": layout["rows"]}
+    official = _official_check(client, official_check, layout["rows"], collected, now(),
+                               official_fetchers, raw_dir)
+    publish_kwargs = {"disabled": disabled, "log_rows": layout["rows"],
+                      "ensure_products": tuple(official.registered)}
     if runs:
         try:
             summary = publish_prices(client, runs, **publish_kwargs)
@@ -297,6 +308,7 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
         log("設定異常", "warning", 0,
             f"{LOG_SHEET} {row}行目: 店舗名のない行に値があるため無視しました"
             "（店舗の行と実行ログの間には書き込まないでください）", shop="全店舗")
+    entries.extend(official.entries)
     if sort is not None:
         entries.extend(_sort_entries(sort, layout["rows"]))
     product_order = (_sort_other_sheets(client, categories, layout["rows"], entries)
@@ -307,9 +319,11 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
              if r.get("store_order")}
     store_order = (_apply_store_order(client, entries, known)
                    if (summary is not None or category_summaries) else None)
-    write_run_records(client, statuses, entries)
+    # Stamped with the run's clock: the 「公式確認」 day marker is compared with it.
+    write_run_records(client, statuses, entries, now=now())
     return {"publish": summary, "categories": category_summaries, "store_order": store_order,
             "sort": sort, "product_order": product_order, "category_errors": bad_categories,
+            "official": official.as_dict(),
             "stores": {label: {"state": o.state, "detail": o.detail, "counts": o.counts,
                                "failures": o.failures,
                                "warnings": [w.detail for w in o.warnings],
@@ -319,6 +333,18 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
                                "category_failures": o.category_failures,
                                "drop_alerts": o.drop_alerts}
                        for label, o in outcomes.items()}}
+
+
+def _official_check(client, mode, log_rows, collected, at, fetchers, raw_dir):
+    """The daily official-site check (``official_check.run_check``); never
+    raises, so prices are published whatever happens there."""
+    from .official_check import CheckResult, run_check
+    try:
+        return run_check(client, mode=mode, row1=(log_rows or [[]])[0], log_rows=log_rows,
+                         collected=collected, now=at, fetchers=fetchers, raw_dir=raw_dir)
+    except Exception as exc:  # pragma: no cover - run_check already guards itself
+        print(f"::warning title=公式確認::{type(exc).__name__}: {exc}")
+        return CheckResult(state="error", reason=str(exc))
 
 
 def _show_updated(client, run_info, categories_at, box, outcomes, category_runs,
@@ -684,6 +710,16 @@ def actions_report(result: dict | None, *, error: str = "") -> tuple[str, list[s
         else:
             lines.append(f"- {sheet}：{category.get('records', 0)}件、"
                          f"商品 {category.get('products', 0)}、新規商品 {category.get('new_products', 0)}")
+    official = result.get("official") or {}
+    if official.get("ran"):
+        summary = official.get("summary") or {}
+        counts = summary.get("official") or {}
+        lines.append(f"- 公式確認：{official.get('state')}（新商品 {counts.get('auto_register', 0)}、"
+                     f"登録 {len(official.get('registered') or [])}、要確認 "
+                     f"{counts.get('needs_review', 0)}）")
+        if official.get("state") == "error":
+            notes.append("::warning title=公式確認::失敗または一部失敗（次の定期実行で再試行。"
+                         "価格の反映は完了）")
     order = result.get("store_order") or {}
     for sheet, error in (order.get("errors") or {}).items():
         lines.append(f"- 店舗表示順：{sheet} {error}")
@@ -776,7 +812,7 @@ def _shop_id(label: str) -> str:
 
 MODES = ("dry-run", "publish", "migrate-dry-run", "backup", "migrate", "restore-dry-run",
          "restore", "add-category-sheets", "add-store-order", "apply-display-order",
-         "apply-layout")
+         "apply-layout", "add-official-settings")
 
 
 def migrate_with_backup(client, backup_dir: Path, *, now=None) -> dict:
@@ -857,6 +893,34 @@ def add_store_order_from_backup(client, path: Path) -> dict:
     return {"backup": str(path), **result}
 
 
+def add_official_settings_from_backup(client, path: Path) -> dict:
+    """Add the 新商品検知 / 商品マスタ自動登録 (OFF) / 自動登録の承認 (blank)
+    settings to 設定・ログ row 1, only if the saved backup still equals the
+    sheets; afterwards nothing but those cells may differ."""
+    from .backup import BackupError, create_backup, load_backup
+    from .official_check import SETTING_CELLS, add_settings
+    from .restore import compare
+
+    backup = load_backup(path)
+    if compare(backup, create_backup(client)["backup"]):
+        raise BackupError("sheet changed after the backup; take a new backup")
+    result = add_settings(client)
+    after = create_backup(client)["backup"]
+    cols = {c for _, col, _ in SETTING_CELLS for c in (col, col + 1)}
+
+    def outside(doc):
+        sheet = doc["sheets"][LOG_SHEET]
+        values = [[v for c, v in enumerate(row) if not (n == 0 and c in cols)]
+                  for n, row in enumerate(sheet["values"])]
+        return {"sheets": {LOG_SHEET: {**sheet, "values": values}}}
+    other = [p for p in compare(backup, after) if p != f"{LOG_SHEET}: values"]
+    if compare(outside(backup), outside(after)):
+        other.append(f"{LOG_SHEET}: cells outside the new settings")
+    if other:
+        raise RuntimeError(f"unexpected change while adding the settings: {other}")
+    return {"backup": str(path), **result}
+
+
 def migrate_from_backup(client, path: Path) -> dict:
     """Step 2: migrate only if the saved backup still equals the sheet."""
     from .backup import BackupError, create_backup, load_backup
@@ -900,6 +964,9 @@ def main() -> int:
     parser.add_argument("--categories", default=os.environ.get("CATEGORIES", ""),
                         help="dry-run/publish: added comparison sheets to collect and publish "
                              "(pokemon_sets,one_piece_box; default none = BOX only)")
+    parser.add_argument("--official-check", choices=("off", "auto", "force"), default="off",
+                        help="publish: daily official-site check (auto = scheduled runs, once "
+                             "per JST day from 09:00; force = now; both need 新商品検知 ON)")
     args = parser.parse_args()
     from .backup import BackupError, load_backup
     from .memory_sheets import MemorySheets
@@ -965,6 +1032,16 @@ def main() -> int:
                        "列幅・折り返しを初期値に設定（価格は取得していない）", shop="全店舗")
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
+    if args.mode == "add-official-settings":
+        if not args.backup:
+            parser.error("--backup (from --mode backup, already uploaded) is required")
+        try:
+            result = add_official_settings_from_backup(live, args.backup)
+        except BackupError as exc:
+            print(f"新商品検知の設定 not added: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
     if args.mode == "migrate":
         if not args.backup:
             parser.error("--backup (from --mode backup, already uploaded) is required")
@@ -995,7 +1072,7 @@ def main() -> int:
 
         try:
             result = run_all(live, only=only, raw_dir=args.raw_dir, run_info=info,
-                             categories=categories)
+                             categories=categories, official_check=args.official_check)
         except Exception as exc:  # the sheet write stopped: the job fails
             report_to_actions(None, error=f"{type(exc).__name__}: {exc}")
             keep_history()

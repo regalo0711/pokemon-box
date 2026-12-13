@@ -17,10 +17,10 @@ on:
         type: boolean
         default: false
       store_mode:
-        description: 'Multi-store: dry-run / migrate-dry-run (read-only) / migrate (backup uploaded first) / publish-all / restore-dry-run (read-only) / restore / add-category-sheets, add-store-order (backup uploaded first) / apply-layout (column widths only; no prices) / history-import-dry-run (read-only) / history-import (price-history file only)'
+        description: 'Multi-store: dry-run / migrate-dry-run (read-only) / migrate (backup uploaded first) / publish-all / restore-dry-run (read-only) / restore / add-category-sheets, add-store-order (backup uploaded first) / apply-layout (column widths only; no prices) / history-import-dry-run (read-only) / history-import (price-history file only) / publish-all-official-check (publish-all + the official new-product check now; needs 新商品検知 ON) / add-official-settings (backup uploaded first)'
         type: choice
         default: none
-        options: [none, dry-run, migrate-dry-run, migrate, publish-all, restore-dry-run, restore, add-category-sheets, add-store-order, apply-layout, history-import-dry-run, history-import]
+        options: [none, dry-run, migrate-dry-run, migrate, publish-all, restore-dry-run, restore, add-category-sheets, add-store-order, apply-layout, history-import-dry-run, history-import, publish-all-official-check, add-official-settings]
       categories:
         description: 'dry-run / publish-all: added sheets to collect and publish (pokemon_sets,one_piece_box). Empty = BOX only'
         type: string
@@ -120,7 +120,7 @@ jobs:
         run: python3 -m pokemon_box.pipeline --mode publish --only homura
 
       - name: Back up the sheets before changing their layout
-        if: ${{ (env.STORE_MODE == 'migrate' || env.STORE_MODE == 'add-category-sheets' || env.STORE_MODE == 'add-store-order') && !inputs.publish_homura }}
+        if: ${{ (env.STORE_MODE == 'migrate' || env.STORE_MODE == 'add-category-sheets' || env.STORE_MODE == 'add-store-order' || env.STORE_MODE == 'add-official-settings') && !inputs.publish_homura }}
         env:
           ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
           SPREADSHEET_ID: ${{ vars.SPREADSHEET_ID }}
@@ -128,7 +128,7 @@ jobs:
         run: python3 -m pokemon_box.pipeline --mode backup --backup-dir backups
 
       - name: Keep the pre-migration backup before changing the sheet
-        if: ${{ (env.STORE_MODE == 'migrate' || env.STORE_MODE == 'add-category-sheets' || env.STORE_MODE == 'add-store-order') && !inputs.publish_homura }}
+        if: ${{ (env.STORE_MODE == 'migrate' || env.STORE_MODE == 'add-category-sheets' || env.STORE_MODE == 'add-store-order' || env.STORE_MODE == 'add-official-settings') && !inputs.publish_homura }}
         uses: actions/upload-artifact@v4
         with:
           name: sheets-backup
@@ -181,11 +181,20 @@ jobs:
           case "$STORE_MODE" in
             publish-all)
               # 定期実行では、店舗の取得失敗があれば反映後にジョブを失敗にして通知する
+              # 定期実行では、日本時間9時以降の最初の実行で1日1回だけ公式サイトの新商品を確認する
+              # （「新商品検知」ON のとき。失敗した日は同じ日の次の定期実行で再試行）
               if [ "$SCHEDULED" = true ]; then
-                python3 -m pokemon_box.pipeline --mode publish --fail-on-store-error --require-history
+                python3 -m pokemon_box.pipeline --mode publish --fail-on-store-error --require-history \
+                  --official-check auto
               else
                 python3 -m pokemon_box.pipeline --mode publish
               fi ;;
+            publish-all-official-check)
+              # 手動：価格の反映と同時に、公式サイトの新商品確認を今すぐ行う（その日の実施済みでも行う）
+              python3 -m pokemon_box.pipeline --mode publish --official-check force ;;
+            add-official-settings)
+              python3 -m pokemon_box.pipeline --mode add-official-settings \
+                --backup "$(ls backups/pre-migration-*.json | tail -n 1)" ;;
             add-category-sheets)
               python3 -m pokemon_box.pipeline --mode add-category-sheets \
                 --backup "$(ls backups/pre-migration-*.json | tail -n 1)" ;;
@@ -219,7 +228,7 @@ jobs:
           retention-days: 30
 
       - name: Keep the collected raw data (store listings only, no credentials)
-        if: ${{ always() && (env.STORE_MODE == 'dry-run' || env.STORE_MODE == 'publish-all') }}
+        if: ${{ always() && (env.STORE_MODE == 'dry-run' || env.STORE_MODE == 'publish-all' || env.STORE_MODE == 'publish-all-official-check') }}
         uses: actions/upload-artifact@v4
         with:
           name: collected-data
