@@ -1,0 +1,35 @@
+{
+ "result": 1,
+ "errMsg": "",
+ "thisPage": 1,
+ "maxPage": 1,
+ "hitCnt": 2,
+ "products": [
+  {
+   "productTitle": "スターターセットTEST ダミーex",
+   "productType": "構築デッキ",
+   "tumbsImg": "",
+   "releaseDate": "2029年 9月 9日（日）",
+   "priceTxt": "100円（税込）",
+   "description": "",
+   "beginnerFlg": 0,
+   "storesAvailable": "",
+   "link_cardList": "",
+   "link_detailPage": "/info/900001.html",
+   "link_pokemonCenter": ""
+  },
+  {
+   "productTitle": "対戦スターターパック「ダミーAVSダミーB」",
+   "productType": "構築デッキ",
+   "tumbsImg": "",
+   "releaseDate": "2008年 8月 8日（金）",
+   "priceTxt": "100円（税込）",
+   "description": "",
+   "beginnerFlg": 0,
+   "storesAvailable": "",
+   "link_cardList": "",
+   "link_detailPage": "",
+   "link_pokemonCenter": ""
+  }
+ ]
+}

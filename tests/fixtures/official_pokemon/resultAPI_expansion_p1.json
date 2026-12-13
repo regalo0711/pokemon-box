@@ -1,0 +1,61 @@
+{
+ "result": 1,
+ "errMsg": "",
+ "thisPage": 1,
+ "maxPage": 2,
+ "hitCnt": 7,
+ "products": [
+  {
+   "productTitle": "拡張パック「テストドラゴン」",
+   "productType": "拡張パック",
+   "tumbsImg": "",
+   "releaseDate": "2030年 1月10日（木）",
+   "priceTxt": "100円（税込）",
+   "description": "",
+   "beginnerFlg": 0,
+   "storesAvailable": "",
+   "link_cardList": "",
+   "link_detailPage": "/ex/zz7/",
+   "link_pokemonCenter": ""
+  },
+  {
+   "productTitle": "拡張パック「アルファフレイム」",
+   "productType": "拡張パック",
+   "tumbsImg": "",
+   "releaseDate": "2029年 6月 6日（水）",
+   "priceTxt": "100円（税込）",
+   "description": "",
+   "beginnerFlg": 0,
+   "storesAvailable": "",
+   "link_cardList": "/card-search/index.php?pg=9001",
+   "link_detailPage": "/ex/zz6/",
+   "link_pokemonCenter": ""
+  },
+  {
+   "productTitle": "拡張パック「ベータフロスト」",
+   "productType": "拡張パック",
+   "tumbsImg": "",
+   "releaseDate": "2029年 6月 6日（水）",
+   "priceTxt": "100円（税込）",
+   "description": "",
+   "beginnerFlg": 0,
+   "storesAvailable": "",
+   "link_cardList": "",
+   "link_detailPage": "/ex/zz6/",
+   "link_pokemonCenter": ""
+  },
+  {
+   "productTitle": "拡張パックデラックス「アルファフレイム」",
+   "productType": "拡張パック",
+   "tumbsImg": "",
+   "releaseDate": "2029年 6月 6日（水）",
+   "priceTxt": "100円（税込）",
+   "description": "",
+   "beginnerFlg": 0,
+   "storesAvailable": "",
+   "link_cardList": "",
+   "link_detailPage": "/ex/zz6/",
+   "link_pokemonCenter": "https://www.pokemoncenter-online.com/?p_cd=0000000000001&lp=TRWEB&utm_x=1"
+  }
+ ]
+}
