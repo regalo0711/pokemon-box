@@ -3,7 +3,7 @@ import urllib.error
 from pathlib import Path
 
 from pokemon_box.official_onepiece import (
-    RECORD_FIELDS, build_record, canonical_url, classify, detect_new_products,
+    RECORD_FIELDS, build_record, canonical_url, classify, classify_with_basis, detect_new_products,
     fetch_official_products, merge_seen, parse_detail_page, parse_list_page, parse_release,
     parse_series_codes, short_name_of, summarize, url_slug)
 
@@ -111,10 +111,15 @@ class ParseTests(unittest.TestCase):
         self.assertEqual((new["release_date"], new["release_date_status"]), ("2031-02-15", "確定"))
         self.assertEqual(new["other_dates"], {"予約受付開始日": "2030年12月20日(金)"})
         self.assertIsNone(new["jan_code"])
+        self.assertEqual(new["contents_raw"], "1パック：カード6枚（全90種）")
+        self.assertEqual(new["price_raw"], "300円(税込)")
+        self.assertTrue(new["sold_as_packs"])
         old = parse_detail_page(fixture("detail_old.html"))
         self.assertEqual(old["official_name"], "ブースターパック 銀の羅針盤【OP-38】")
         self.assertEqual((old["release_date"], old["release_date_status"]), ("2030-05-25", "確定"))
         self.assertEqual(old["other_dates"], {})
+        self.assertIsNone(old["contents_raw"])
+        self.assertFalse(old["sold_as_packs"])
 
     def test_detail_other_dates_and_jan(self):
         html = ("<title>ブースターパック テスト【OP-99】 | 公式</title><dl><dt>予約受付開始日</dt><dd>2027年1月10日</dd></dl>"
@@ -143,16 +148,61 @@ class ClassifyTests(unittest.TestCase):
         items, _ = parse_list_page(fixture("list_all_mixed.html"))
         scopes = {i["title"]: classify(i["title"], i["data_cat"], i["category_label"]) for i in items}
         self.assertEqual(scopes["スタートデッキ 霧の島【ST-90】"][0], "excluded")
-        self.assertEqual(scopes["オフィシャルカードスリーブ 99"], ("excluded", "サプライ"))
-        self.assertEqual(scopes["ONE PIECE カードゲーム English 9th ANNIVERSARY SET"],
-                         ("excluded", "海外版・英語版"))
+        self.assertEqual(scopes["オフィシャルカードスリーブ 99"][0], "excluded")
+        self.assertTrue(scopes["オフィシャルカードスリーブ 99"][1].startswith("サプライ"))
+        self.assertEqual(scopes["ONE PIECE カードゲーム English 9th ANNIVERSARY SET"][0], "excluded")
+        self.assertIn("英語版", scopes["ONE PIECE カードゲーム English 9th ANNIVERSARY SET"][1])
         self.assertEqual(scopes["プレミアムカードコレクション -架空セレクション vol.9-"][0], "excluded")
-        self.assertEqual(scopes["ブースターパック 灯の祭【OP-42】"], ("in_scope", "ブースター（OP）"))
+        self.assertEqual(scopes["ブースターパック 灯の祭【OP-42】"][0], "in_scope")
+        self.assertIn("形態語=ブースターパック", scopes["ブースターパック 灯の祭【OP-42】"][1])
         self.assertEqual(classify("ブースターパック 霧の灯台【OP-41】 カートン", "boosters")[0], "excluded")
-        self.assertEqual(classify("プレミアムエクストラブースター 星の欠片【PEB-07】", "boosters")[0], "ambiguous")
         self.assertEqual(classify("ブースターパック 名前だけ", "boosters")[0], "ambiguous")
         self.assertEqual(classify("ブースター【OP-01】【OP-02】", "boosters")[0], "ambiguous")
         self.assertEqual(classify("謎の商品", "unknown", "新分類")[0], "ambiguous")
+
+    def test_new_series_prefix_is_not_excluded(self):
+        # A booster is classified by official category + form word, not by its prefix.
+        scope, reason = classify("プレミアムエクストラブースター 星の欠片【PEB-07】", "boosters", "ブースター")
+        self.assertEqual(scope, "in_scope")
+        self.assertIn("新しい型番系列 PEB", reason)
+        scope, reason, basis = classify_with_basis("ウルトラブースター 架空の夜【UB-01】", "boosters", "ブースター")
+        self.assertEqual(scope, "in_scope")
+        self.assertIn("新しい型番系列 UB", reason)
+        self.assertEqual((basis["form_word"], basis["series_prefix"], basis["known_prefix"]),
+                         ("ウルトラブースター", "UB", False))
+        self.assertEqual(short_name_of("ウルトラブースター 架空の夜【UB-01】"), "架空の夜【UB-01】")
+
+    def test_unclear_form_is_ambiguous_never_in_scope(self):
+        cases = [
+            ("架空の宝箱【XB-01】", "boosters", "ブースター"),                # no form word
+            ("ブースターパック 霧の灯台 スペシャルセット【OP-41】", "boosters", "ブースター"),  # set word
+            ("ブースターパック 霧の灯台【ST-41】", "boosters", "ブースター"),   # deck prefix
+            ("ブースターパック 霧の灯台【OP-41】", "boosters", "その他の表示"),  # label disagrees
+            ("ブースターパック 霧の灯台【OP-41】", None, "ブースター"),           # data-cat missing
+        ]
+        for title, cat, label in cases:
+            with self.subTest(title=title, cat=cat, label=label):
+                self.assertEqual(classify(title, cat, label)[0], "ambiguous")
+
+    def test_decks_supplies_sets_english_stay_excluded(self):
+        for title, cat, label in [
+                ("スタートデッキ 霧の島【ST-90】", "decks", "デッキ"),
+                ("オフィシャルカードスリーブ 99", "others", "その他"),
+                ("プレミアムブースター 架空ギフトセット【PRB-90】", "others", "その他"),
+                ("ブースターパック 霧の灯台【OP-41】 英語版", "boosters", "ブースター")]:
+            with self.subTest(title=title):
+                self.assertEqual(classify(title, cat, label)[0], "excluded")
+
+    def test_every_record_has_category_and_scope_reason(self):
+        for name in ("list_boosters_p1.html", "list_boosters_p2.html", "list_all_mixed.html"):
+            items, _ = parse_list_page(fixture(name))
+            for item in items:
+                record = build_record(item, NOW)
+                self.assertTrue(record["scope_reason"])
+                self.assertIn("data_cat", record["scope_basis"])
+                expected = "one_piece_box" if record["scope"] == "in_scope" else None
+                self.assertEqual(record["category"], expected)
+                self.assertEqual(record["official_price_raw"], item["price_raw"])
 
     def test_products_sharing_a_detail_url_are_kept_apart(self):
         result = fetch_official_products("all", opener=pages_opener({1: "list_all_mixed.html"}),
@@ -223,9 +273,9 @@ class DetectionTests(unittest.TestCase):
     def test_new_known_ambiguous(self):
         result = detect_new_products(self.records, MASTER)
         codes = {k: [e["record"]["series_code"] for e in v] for k, v in result.items()}
-        self.assertEqual(codes["new"], ["OP-41", "EB-22"])
+        self.assertEqual(codes["new"], ["PEB-07", "OP-41", "EB-22"])
         self.assertEqual(sorted(codes["known"]), ["EB-17", "OP-33", "OP-38", "OP-40", "PRB-09"])
-        self.assertEqual(codes["ambiguous"], ["PEB-07"])
+        self.assertEqual(codes["ambiguous"], [])
         self.assertEqual(codes["excluded"], [])
         known = {e["record"]["series_code"]: e["match"] for e in result["known"]}
         self.assertEqual(known["OP-38"], {"by": "series_code", "master": ["銀の羅針盤【OP-38】"]})
@@ -268,8 +318,8 @@ class DetectionTests(unittest.TestCase):
     def test_summary_counts(self):
         fetched = {"ok": True, "error": None, "records": self.records}
         summary = summarize(fetched, detect_new_products(self.records, MASTER))
-        self.assertEqual((summary["listed"], summary["in_scope"], summary["ambiguous_scope"]), (8, 7, 1))
-        self.assertEqual((summary["new"], summary["known"], summary["ambiguous"]), (2, 5, 1))
+        self.assertEqual((summary["listed"], summary["in_scope"], summary["ambiguous_scope"]), (8, 8, 0))
+        self.assertEqual((summary["new"], summary["known"], summary["ambiguous"]), (3, 5, 0))
 
     def test_url_helpers(self):
         self.assertEqual(url_slug("https://www.onepiece-cardgame.com/products/op16.html"), "op16")

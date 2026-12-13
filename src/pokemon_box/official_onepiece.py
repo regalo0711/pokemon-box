@@ -44,20 +44,37 @@ JST = timezone(timedelta(hours=9))
 
 # Shared schema (agent D uses the same field names for Pokémon).
 RECORD_FIELDS = (
-    "official_name", "short_name", "game", "product_type", "series_code",
+    "official_name", "short_name", "game", "product_type", "category", "series_code",
     "release_date", "release_date_status", "jan_code", "official_url",
     "first_seen", "last_checked", "raw_category_label",
 )
 # Extra fields kept alongside the shared ones.
-EXTRA_FIELDS = ("release_date_raw", "other_dates", "scope", "scope_reason", "data_cat")
+EXTRA_FIELDS = ("release_date_raw", "other_dates", "scope", "scope_reason", "scope_basis",
+                "data_cat", "official_price_raw")
 
-# Series prefixes that the current ワンピBOX registration rules accept
-# (docs/category_expansion_2026-12-12.md: OP・EB・PRB booster BOXes).
-IN_SCOPE_PREFIXES = ("OP", "EB", "PRB")
+# ``category`` values (agreed with master_registry): in scope -> this key,
+# anything else -> None.
+CATEGORY_KEY = "one_piece_box"
+
+# Series prefixes of the booster lines registered in 商品マスタ as ワンピBOX
+# before 2026-12-13 (OP・EB・PRB).  Used only to *describe* a record
+# (scope_basis.known_prefix); a booster is never excluded because its prefix
+# is new (e.g. PEB).  Deck prefixes listed under ブースター make the record
+# ambiguous.
+KNOWN_BOOSTER_PREFIXES = ("OP", "EB", "PRB")
+DECK_PREFIXES = ("ST",)
+# Kept for compatibility with callers of the first version.
+IN_SCOPE_PREFIXES = KNOWN_BOOSTER_PREFIXES
 
 # Name prefixes of booster products, longest first (stripped for short_name).
 _TYPE_PREFIXES = ("プレミアムエクストラブースター", "エクストラブースター", "プレミアムブースター",
                   "ブースターパック")
+# Form word at the start of an official booster name: 〜ブースター / 〜ブースターパック.
+# The official site sells every such product as packs (「内容 1パック：カードN枚」,
+# メーカー希望小売価格 per pack); stores buy them back as BOXes of packs.
+_BOOSTER_WORD_RE = re.compile(r"^(\S*ブースター(?:パック)?)\s+\S")
+# Words that mean a set / deck / bundle even inside the ブースター category.
+_SET_WORDS = ("セット", "デッキ", "ボックス", "box", "ギフト", "バンドル", "詰め合わせ")
 
 _CODE_RE = re.compile(r"[【\[]\s*([A-Za-z]{1,5})\s*-?\s*(\d{1,3})\s*[】\]]")
 _FULL_DATE_RE = re.compile(r"(\d{4})\s*[./年-]\s*(\d{1,2})\s*[./月-]\s*(\d{1,2})")
@@ -103,7 +120,16 @@ def short_name_of(official_name: str | None) -> str | None:
         if name.startswith(prefix):
             rest = name[len(prefix):].strip()
             return rest or None
+    m = _BOOSTER_WORD_RE.match(name)
+    if m:  # a booster line whose form word is new (e.g. 〜ブースター)
+        return name[len(m.group(1)):].strip() or None
     return name
+
+
+def booster_word(official_name: str | None) -> str | None:
+    """Leading form word of a booster name (ブースターパック, エクストラブースター…)."""
+    m = _BOOSTER_WORD_RE.match((official_name or "").strip())
+    return m.group(1) if m else None
 
 
 def parse_release(text: str | None, datetime_attr: str | None = None):
@@ -157,6 +183,7 @@ def parse_list_page(page_html: str):
             dt = re.search(r'<time[^>]*datetime="([^"]*)"', p)
             datetime_attr = dt.group(1) if dt else None
             date_text = _text(re.sub(r'<span class="head"[^>]*>.*?</span>', "", p, flags=re.S))
+        price = re.search(r'class="linkListColPrice"[^>]*>.*?class="data"[^>]*>(.*?)</span>', block, re.S)
         url = html_lib.unescape(href.group(1)).strip() if href else ""
         if url and url.startswith("/"):
             url = BASE_URL + url
@@ -168,6 +195,7 @@ def parse_list_page(page_html: str):
             "date_text": date_text,
             "datetime_attr": datetime_attr,
             "other_dates": other_dates,
+            "price_raw": _text(price.group(1)) if price else None,
         })
     max_page = None
     m = re.search(r'class="pageMax"[^>]*>\s*(\d+)\s*<', page_html)
@@ -202,52 +230,98 @@ def parse_detail_page(page_html: str) -> dict:
                 and len(line) <= 12 and _FULL_DATE_RE.search(lines[i + 1]):
             other_dates[line] = lines[i + 1]
     release_date, status, raw = parse_release(release_raw)
+    contents = price = None
+    for i, line in enumerate(lines[:-1]):
+        if line == "内容" and contents is None:
+            contents = lines[i + 1]
+        elif line == "メーカー希望小売価格" and price is None:
+            price = lines[i + 1]
     jan = re.search(r"JAN(?:コード)?\s*[:：]?\s*(\d{13}|\d{8})\b", " ".join(lines))
     return {"official_name": official_name, "release_date": release_date,
             "release_date_status": status, "release_date_raw": raw,
-            "other_dates": other_dates, "jan_code": jan.group(1) if jan else None}
+            "other_dates": other_dates, "jan_code": jan.group(1) if jan else None,
+            # Form evidence, e.g. "1パック：カード6枚（全126種+1種）" and "240円(税込)".
+            "contents_raw": contents, "price_raw": price,
+            "sold_as_packs": bool(contents and re.match(r"1\s*パック", contents))}
 
 
 # ------------------------------------------------------------------ classify
 
-def classify(title: str, data_cat: str | None, category_label: str | None = None):
-    """Return (scope, reason): scope is in_scope / excluded / ambiguous."""
+def classify_with_basis(title: str, data_cat: str | None, category_label: str | None = None):
+    """Return (scope, reason, basis); scope is in_scope / excluded / ambiguous.
+
+    Decided by the official category (``data-cat`` and its label) and the form
+    evidence in the official name, never by whether the series prefix is
+    already known:
+    - in_scope: category ブースター + a booster form word at the start of the
+      name (ブースターパック / エクストラブースター / プレミアムブースター /
+      プレミアムエクストラブースター / any other 〜ブースター) + exactly one
+      series code + no set/deck words.  These are pack products that stores
+      buy back as BOXes of packs.
+    - excluded: decks, supplies, other set products, English edition, cartons,
+      graded items, single packs.
+    - ambiguous (review, never auto): unknown category, category and label
+      disagree, booster without a form word, no/several codes, set/deck words,
+      a deck prefix listed under ブースター.
+    ``basis`` records the evidence used (for ``scope_basis``)."""
     name = normalize_name(title or "")
-    for word, reason in _EXCLUDE_WORDS:
-        if word in name:
-            return "excluded", reason
     codes = parse_series_codes(title)
-    if data_cat == "decks" or "デッキ" in (category_label or ""):
-        return "excluded", "デッキ商品（スタートデッキ等。現行のワンピBOX登録ルールの対象外）"
-    if data_cat == "others" or (category_label or "") == "その他":
+    word = booster_word(title)
+    prefix = codes[0].split("-")[0] if len(codes) == 1 else None
+    label = category_label or ""
+    basis = {"data_cat": data_cat, "category_label": category_label, "form_word": word,
+             "series_codes": codes, "series_prefix": prefix,
+             "known_prefix": (prefix in KNOWN_BOOSTER_PREFIXES) if prefix else None}
+    cat_text = f"公式分類={label or '表示なし'}（data-cat={data_cat or 'なし'}）"
+    for w, reason in _EXCLUDE_WORDS:
+        if w in name:
+            return "excluded", f"{reason}／{cat_text}", basis
+    if data_cat == "decks" or "デッキ" in label:
+        return "excluded", f"デッキ商品（スタートデッキ等）／{cat_text}", basis
+    if data_cat == "others" or label == "その他":
         if any(w in name for w in ("スリーブ", "プレイマット", "カードケース", "ストレージ",
                                    "デッキケース", "ローダー", "ファイル", "ポーチ", "ダイス",
                                    "シート", "マーカー")):
-            return "excluded", "サプライ"
-        return "excluded", "その他の商品（現行のワンピBOX登録ルールの対象外）"
-    if data_cat != "boosters" and (category_label or "") != "ブースター":
-        return "ambiguous", f"分類が不明（data-cat={data_cat!r}, 表示={category_label!r}）"
+            return "excluded", f"サプライ／{cat_text}", basis
+        return "excluded", f"その他の商品（セット商品等）／{cat_text}", basis
+    if data_cat != "boosters" and label != "ブースター":
+        return "ambiguous", f"分類が不明（data-cat={data_cat!r}, 表示={category_label!r}）", basis
+    if data_cat != "boosters" or label not in ("ブースター", ""):
+        return "ambiguous", f"分類と表示が食い違う（data-cat={data_cat!r}, 表示={category_label!r}）", basis
+    if not word:
+        return "ambiguous", f"{cat_text}だが商品名に「〜ブースター」の形態語がない（形態が不明）", basis
     if not codes:
-        return "ambiguous", "ブースターだが型番が読めない"
+        return "ambiguous", f"{cat_text}・形態語={word}だが型番が読めない", basis
     if len(codes) > 1:
-        return "ambiguous", f"型番が複数ある（{'・'.join(codes)}）"
-    prefix = codes[0].split("-")[0]
-    if prefix in IN_SCOPE_PREFIXES:
-        return "in_scope", f"ブースター（{prefix}）"
-    return "ambiguous", (f"ブースターだが型番 {prefix} は現行のワンピBOX登録ルール"
-                         f"（{'・'.join(IN_SCOPE_PREFIXES)}）に含まれない。要確認")
+        return "ambiguous", f"{cat_text}・型番が複数ある（{'・'.join(codes)}）", basis
+    if prefix in DECK_PREFIXES:
+        return "ambiguous", f"{cat_text}だが型番 {codes[0]} はデッキの型番", basis
+    hits = [w for w in _SET_WORDS if w in name]
+    if hits:
+        return "ambiguous", f"{cat_text}だが商品名にセット等の語（{'・'.join(hits)}）がある", basis
+    known = "既存の型番系列" if prefix in KNOWN_BOOSTER_PREFIXES else "新しい型番系列"
+    return "in_scope", (f"{cat_text}・形態語={word}（パック商品＝BOX買取の対象）・"
+                        f"型番={codes[0]}（{known} {prefix}）"), basis
+
+
+def classify(title: str, data_cat: str | None, category_label: str | None = None):
+    """Return (scope, reason): scope is in_scope / excluded / ambiguous."""
+    scope, reason, _ = classify_with_basis(title, data_cat, category_label)
+    return scope, reason
 
 
 def build_record(item: dict, now: str) -> dict:
     title = item.get("title") or None
     codes = parse_series_codes(title or "")
     release_date, status, raw = parse_release(item.get("date_text"), item.get("datetime_attr"))
-    scope, reason = classify(title or "", item.get("data_cat"), item.get("category_label"))
+    scope, reason, basis = classify_with_basis(title or "", item.get("data_cat"),
+                                               item.get("category_label"))
     record = {
         "official_name": title,
         "short_name": short_name_of(title),
         "game": "one_piece",
         "product_type": "box" if scope == "in_scope" else None,
+        "category": CATEGORY_KEY if scope == "in_scope" else None,
         "series_code": codes[0] if len(codes) == 1 else None,
         "release_date": release_date,
         "release_date_status": status,
@@ -260,7 +334,10 @@ def build_record(item: dict, now: str) -> dict:
         "other_dates": dict(item.get("other_dates") or {}),
         "scope": scope,
         "scope_reason": reason,
+        "scope_basis": basis,
         "data_cat": item.get("data_cat"),
+        # Official list price is per pack (not per BOX); kept as written.
+        "official_price_raw": item.get("price_raw"),
     }
     return record
 
