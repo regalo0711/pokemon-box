@@ -302,6 +302,37 @@ def destinations(text: str, *, official_id: str) -> dict[str, str]:
     return out
 
 
+def upcoming_warnings(config: str, *, official_id: str, client_for, month: str,
+                      today: datetime) -> list[str]:
+    """Warnings about the next period's file, from two weeks before it starts.
+
+    Not configured → the 未設定 warning.  Configured → its file is opened
+    (one metadata read) to check that it is shared with the service account
+    and has the right name, so a wrong ID is found before the period starts
+    instead of on its first day.  Never raises: this only warns."""
+    try:
+        table = destinations(config, official_id=official_id)
+    except HistoryError as exc:
+        return [f"HISTORY_SPREADSHEETS を確認してください：{exc}"]
+    missing = next_period_warning(table, month, today)
+    if missing:
+        return [missing]
+    ahead = (today + timedelta(days=14)).astimezone(JST).strftime("%Y-%m")
+    period = period_for(table, ahead) if ahead > month else None
+    if period is None or period == period_for(table, month):
+        return []
+    expected = f"{TITLE_PREFIX}{period}"
+    try:
+        title = client_for(table[period]).metadata().get("properties", {}).get("title", "")
+    except Exception as exc:  # not shared, wrong ID, API error
+        return [f"次の期の履歴ファイル（{period}）を開けません：{type(exc).__name__}: {exc}"
+                f"。サービスアカウントへの共有（編集者）とIDを確認してください（{ahead}-01から必要）"]
+    if title != expected:
+        return [f"次の期の履歴ファイル（{period}）の名前が「{title}」です。"
+                f"「{expected}」に直してください（{ahead}-01から必要）"]
+    return []
+
+
 def next_period_warning(table: dict[str, str], month: str, today: datetime) -> str:
     """Warn two weeks ahead when the coming month has no file yet."""
     ahead = (today + timedelta(days=14)).astimezone(JST).strftime("%Y-%m")
@@ -355,10 +386,32 @@ def _ensure_sheet(client, metadata: dict, name: str, header: list[str]) -> int:
     return 2 * len(header)
 
 
-def _present(client, name: str, run_id: str, attempt: int) -> set[str]:
+def _text(value) -> str:
+    """A cell as read back (UNFORMATTED_VALUE gives 3 or 3.0) in the form written."""
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return "" if value is None else str(value)
+
+
+def _present(client, name: str, run_id: str, attempt: int) -> Counter:
+    """How often each 3rd key part (行番号 / 店舗ID) of this run is in the sheet.
+
+    A Counter, not a set: a row written twice must be seen as a duplicate."""
     values = client.get_values(f"'{name}'!A2:C")
-    return {str(v[2]) for v in values
-            if len(v) >= 3 and str(v[0]) == run_id and str(v[1]) == str(attempt)}
+    return Counter(_text(v[2]) for v in values
+                   if len(v) >= 3 and _text(v[0]) == str(run_id)
+                   and _text(v[1]) == str(attempt))
+
+
+def _check_once(found: Counter, expected: list[str], name: str, run_id: str, attempt) -> None:
+    """Every expected key exactly once, and no other key of this run."""
+    missing = [k for k in expected if found[k] == 0]
+    doubled = sorted(k for k, n in found.items() if n > 1)
+    extra = sorted(set(found) - set(expected))
+    if missing or doubled or extra:
+        parts = [f"{label} {len(keys)}件（{', '.join(keys[:5])}{' …' if len(keys) > 5 else ''}）"
+                 for label, keys in (("欠損", missing), ("重複", doubled), ("想定外", extra)) if keys]
+        raise HistoryError(f"{name}: 実行{run_id}-{attempt}の行が一致しません：" + "、".join(parts))
 
 
 def append(client, observations: list[dict], runs: list[dict], *,
@@ -390,13 +443,15 @@ def append(client, observations: list[dict], runs: list[dict], *,
         chunk = missing[start:start + APPEND_CHUNK]
         client.append_values(f"'{obs_name}'!A1",
                              [[row.get(k, "") for k, _ in OBS_COLUMNS] for row in chunk])
-    if len(_present(client, obs_name, run_id, attempt)) != len(observations):
-        raise HistoryError(f"{obs_name}: 実行{run_id}-{attempt}の行数が一致しません（欠損または重複）")
+    _check_once(_present(client, obs_name, run_id, attempt),
+                [str(o["seq"]) for o in observations], obs_name, run_id, attempt)
     have = _present(client, run_name, run_id, attempt)
-    new_runs = [r for r in runs if r["store_id"] not in have]
+    new_runs = [r for r in runs if str(r["store_id"]) not in have]
     if new_runs:
         client.append_values(f"'{run_name}'!A1",
                              [[row.get(k, "") for k, _ in RUN_COLUMNS] for row in new_runs])
+    _check_once(_present(client, run_name, run_id, attempt),
+                [str(r["store_id"]) for r in runs], run_name, run_id, attempt)
     cells = _cells(client.metadata())
     warnings = []
     if cells >= CELL_LIMIT * WARN_RATIOS[0]:
@@ -421,9 +476,9 @@ def publish(folder: Path, *, config: str, official_id: str, client_for, today=No
             f"{month}（{period_of(month)}）の履歴ファイルがHISTORY_SPREADSHEETSに設定されていません")
     result = append(client_for(table[period]), observations, runs,
                     expected_title=f"{TITLE_PREFIX}{period}", month=month).as_dict()
-    warning = next_period_warning(table, month, today or datetime.now(JST))
-    if warning:
-        result["warnings"].append(warning)
+    result["warnings"] += upcoming_warnings(config, official_id=official_id,
+                                            client_for=client_for, month=month,
+                                            today=today or datetime.now(JST))
     return result
 
 
