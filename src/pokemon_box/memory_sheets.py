@@ -151,6 +151,12 @@ class MemorySheets:
             out.pop()
         return out
 
+    def batch_get_values(self, ranges: list[str],
+                         render: str = "UNFORMATTED_VALUE") -> list[list[list[object]]]:
+        if not ranges:
+            raise ValueError("non-empty ranges are required")
+        return [self.get_values(r, render) for r in ranges]
+
     def get_structure(self, titles: list[str]) -> dict:
         sheets = []
         for name in titles:

@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import re
 
-from .sheet_logging import read_layout
+from .sheet_logging import LAST_ROW, read_layout
 from .sheet_schema import LOG_SHEET, SPECS, ComparisonSpec, column_letter, shop_key
 from .shops import SHOPS
 
@@ -66,9 +66,9 @@ def read_store_order(client) -> dict:
 
     ``order`` is None when the setting is absent or invalid: the caller then
     leaves every sheet in its current order."""
-    layout = read_layout(client)
-    last = layout["log_row"] - 1
-    rows = client.get_values(f"'{LOG_SHEET}'!A1:Z{last}")
+    # One read: the store rows (A:J), 店舗表示順 (K) and the log heading.
+    rows = client.get_values(f"'{LOG_SHEET}'!A1:Z{LAST_ROW}")
+    layout = read_layout(client, rows)
     column = _setting_column(rows[0] if rows else [])
     if column is None:
         return {"configured": False, "order": None, "warnings": [], "values": {}}
@@ -131,8 +131,11 @@ def add_store_order_setting(client, order=CURRENT_ORDER) -> dict:
     return {"added": True, "column": col, "order": list(order)}
 
 
-def _grid(client, spec: ComparisonSpec) -> tuple[dict, list[list]]:
-    props = {s["properties"]["title"]: s["properties"] for s in client.metadata()["sheets"]}
+def _grid(client, spec: ComparisonSpec, props: dict | None = None) -> tuple[dict, list[list]]:
+    """``props``: sheet properties already read in this step (column moves
+    do not change them)."""
+    if props is None:
+        props = {s["properties"]["title"]: s["properties"] for s in client.metadata()["sheets"]}
     grid = props[spec.sheet]["gridProperties"]
     rows = client.get_values(f"'{spec.sheet}'!A1:{column_letter(grid['columnCount'] - 1)}"
                              f"{grid['rowCount']}")
@@ -174,9 +177,12 @@ def _check_formats(client, spec: ComparisonSpec, header: list[str]) -> list[str]
     return problems
 
 
-def apply_store_order(client, spec: ComparisonSpec, order: tuple[str, ...]) -> dict:
-    """Move the visible store blocks of one sheet into ``order``."""
-    props, rows = _grid(client, spec)
+def apply_store_order(client, spec: ComparisonSpec, order: tuple[str, ...],
+                      props: dict | None = None) -> dict:
+    """Move the visible store blocks of one sheet into ``order``.
+
+    ``props``: {title: sheet properties} from this step's metadata read."""
+    props, rows = _grid(client, spec, props)
     if not rows:
         raise StoreOrderError(f"{spec.sheet} is empty")
     header = [str(h) for h in rows[0]]
@@ -198,7 +204,7 @@ def apply_store_order(client, spec: ComparisonSpec, order: tuple[str, ...]) -> d
             "destinationIndex": first + i * width}})
         cur.insert(i, cur.pop(j))
     client.batch_update(requests)
-    _, after_rows = _grid(client, spec)
+    _, after_rows = _grid(client, spec, {spec.sheet: props})
     after_header = [str(h) for h in after_rows[0]]
     problems = []
     if after_header != spec.headers_for(order):
@@ -212,11 +218,16 @@ def apply_store_order(client, spec: ComparisonSpec, order: tuple[str, ...]) -> d
             "from": list(current), "to": list(order)}
 
 
-def apply_configured_order(client, specs=SPECS) -> dict:
+def apply_configured_order(client, specs=SPECS, known_orders: dict | None = None) -> dict:
     """Read 店舗表示順 and apply it to every comparison sheet that exists.
 
     Never raises for a bad setting: it returns the warnings and moves nothing.
-    A sheet that cannot be reordered is reported and the others still are."""
+    A sheet that cannot be reordered is reported and the others still are.
+
+    ``known_orders``: {sheet: store order} read back by this run right after
+    its own write.  A sheet already in the configured order is left without
+    another read (nothing is moved, so nothing can be overwritten); any other
+    sheet is read and checked in full before and after the move."""
     try:
         setting = read_store_order(client)
     except Exception as exc:  # e.g. the heading written twice
@@ -226,12 +237,18 @@ def apply_configured_order(client, specs=SPECS) -> dict:
               "order": list(setting["order"] or []), "sheets": {}, "errors": {}}
     if setting["order"] is None:
         return result
-    titles = {s["properties"]["title"] for s in client.metadata()["sheets"]}
+    known = {sheet: tuple(order) for sheet, order in (known_orders or {}).items()}
+    pending = [spec for spec in specs if known.get(spec.sheet) != setting["order"]]
     for spec in specs:
-        if spec.sheet not in titles:
+        if spec not in pending:
+            result["sheets"][spec.sheet] = {"sheet": spec.sheet, "changed": False, "moves": 0}
+    props = ({s["properties"]["title"]: s["properties"] for s in client.metadata()["sheets"]}
+             if pending else {})
+    for spec in pending:
+        if spec.sheet not in props:
             continue
         try:
-            result["sheets"][spec.sheet] = apply_store_order(client, spec, setting["order"])
+            result["sheets"][spec.sheet] = apply_store_order(client, spec, setting["order"], props)
         except Exception as exc:
             result["errors"][spec.sheet] = f"{type(exc).__name__}: {exc}"
     return result

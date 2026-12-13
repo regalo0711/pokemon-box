@@ -29,6 +29,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from .sheets import get_many
+
 JST = timezone(timedelta(hours=9))
 TITLE_PREFIX = "BOX買取価格履歴_"
 OBS_PREFIX, RUN_PREFIX = "観測_", "実行記録_"
@@ -336,13 +338,15 @@ def _cells(metadata: dict) -> int:
                for s in metadata.get("sheets", []))
 
 
-def _ensure_sheet(client, metadata: dict, name: str, header: list[str]) -> int:
+def _ensure_sheet(client, metadata: dict, name: str, header: list[str],
+                  found: list | None = None) -> int:
     """Check (or create, exactly as wide as the header) one month sheet.
-    Returns the cells a new sheet adds."""
+    Returns the cells a new sheet adds.  ``found``: row 1, already read."""
     titles = {s["properties"]["title"]: s["properties"] for s in metadata["sheets"]}
     if name in titles:
         width = titles[name]["gridProperties"]["columnCount"]
-        found = client.get_values(f"'{name}'!1:1")
+        if found is None:
+            found = client.get_values(f"'{name}'!1:1")
         if width != len(header) or not found or [str(v) for v in found[0]] != header:
             raise HistoryStructureError(f"{name}: the columns are not the history columns")
         return 0
@@ -355,8 +359,11 @@ def _ensure_sheet(client, metadata: dict, name: str, header: list[str]) -> int:
     return 2 * len(header)
 
 
-def _present(client, name: str, run_id: str, attempt: int) -> set[str]:
-    values = client.get_values(f"'{name}'!A2:C")
+def _present(client, name: str, run_id: str, attempt: int,
+             values: list | None = None) -> set[str]:
+    """Keys (seq / store) of this run already in the sheet; ``values``: A2:C read."""
+    if values is None:
+        values = client.get_values(f"'{name}'!A2:C")
     return {str(v[2]) for v in values
             if len(v) >= 3 and str(v[0]) == run_id and str(v[1]) == str(attempt)}
 
@@ -381,10 +388,16 @@ def append(client, observations: list[dict], runs: list[dict], *,
     if budget > STOP_CELLS:
         raise HistoryCapacityError(
             f"{title}: {budget:,}セルになるため追記を停止（上限{CELL_LIMIT:,}）。次のファイルに切り替えてください")
-    _ensure_sheet(client, metadata, obs_name, OBS_HEADER)
-    _ensure_sheet(client, metadata, run_name, RUN_HEADER)
+    # Headings and the keys already saved of both month sheets: one request.
+    titles = {s["properties"]["title"] for s in metadata["sheets"]}
+    existing = [name for name in (obs_name, run_name) if name in titles]
+    read = dict(zip([(n, part) for n in existing for part in ("1:1", "A2:C")],
+                    get_many(client, [f"'{n}'!{part}" for n in existing
+                                      for part in ("1:1", "A2:C")]))) if existing else {}
+    added = _ensure_sheet(client, metadata, obs_name, OBS_HEADER, read.get((obs_name, "1:1")))
+    added += _ensure_sheet(client, metadata, run_name, RUN_HEADER, read.get((run_name, "1:1")))
 
-    present = _present(client, obs_name, run_id, attempt)
+    present = _present(client, obs_name, run_id, attempt, read.get((obs_name, "A2:C"), []))
     missing = [o for o in observations if str(o["seq"]) not in present]
     for start in range(0, len(missing), APPEND_CHUNK):
         chunk = missing[start:start + APPEND_CHUNK]
@@ -392,12 +405,16 @@ def append(client, observations: list[dict], runs: list[dict], *,
                              [[row.get(k, "") for k, _ in OBS_COLUMNS] for row in chunk])
     if len(_present(client, obs_name, run_id, attempt)) != len(observations):
         raise HistoryError(f"{obs_name}: 実行{run_id}-{attempt}の行数が一致しません（欠損または重複）")
-    have = _present(client, run_name, run_id, attempt)
+    # 実行記録 is not written between the read above and here.
+    have = _present(client, run_name, run_id, attempt, read.get((run_name, "A2:C"), []))
     new_runs = [r for r in runs if r["store_id"] not in have]
     if new_runs:
         client.append_values(f"'{run_name}'!A1",
                              [[row.get(k, "") for k, _ in RUN_COLUMNS] for row in new_runs])
-    cells = _cells(client.metadata())
+    # Appends insert exactly their rows, so the size is known without another
+    # read (an upper bound: a new sheet's empty second row may be filled).
+    cells = (_cells(metadata) + added + len(missing) * len(OBS_HEADER)
+             + len(new_runs) * len(RUN_HEADER))
     warnings = []
     if cells >= CELL_LIMIT * WARN_RATIOS[0]:
         level = "要切替" if cells >= CELL_LIMIT * WARN_RATIOS[1] else "注意"
