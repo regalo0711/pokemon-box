@@ -449,6 +449,39 @@ class BackupRestoreTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             oc.add_settings(client)
 
+    def test_add_settings_widens_a_13_column_log_without_moving_anything(self):
+        """Production 設定・ログ ends at M (13 columns): the settings need O..T."""
+        client = scenario()
+        client.column_counts[LOG] = 13
+        before = [list(r) for r in client.grids[LOG]]
+        backup = create_backup(client)
+        result = oc.add_settings(client)
+        self.assertTrue(result["added"])
+        self.assertEqual(result["columns_added"], 7)
+        self.assertEqual(client.column_counts[LOG], 20)
+        row = client.grids[LOG][0]
+        self.assertEqual(row[14:20], [oc.DETECT_HEADER, "OFF", oc.REGISTER_HEADER, "OFF",
+                                      oc.APPROVAL_HEADER, ""][:len(row[14:20])])
+        for r, old in enumerate(before):
+            self.assertEqual(client.grids[LOG][r][:len(old)], old)
+        self.assertFalse(oc.add_settings(client)["added"])  # idempotent
+        plan_restore(client, backup)  # the earlier backup still maps (no RestoreError)
+
+    def test_add_official_settings_mode_on_a_13_column_log(self):
+        """The production failure (run #60): the whole mode, backup included."""
+        import tempfile
+        from pathlib import Path
+        from pokemon_box.pipeline import add_official_settings_from_backup, save_pre_migration_backup
+        client = scenario()
+        client.column_counts[LOG] = 13
+        with tempfile.TemporaryDirectory() as tmp:
+            path = save_pre_migration_backup(client, Path(tmp))
+            result = add_official_settings_from_backup(client, path)
+        self.assertTrue(result["added"])
+        self.assertEqual(client.column_counts[LOG], 20)
+        sw = oc.switches(client.grids[LOG][0])
+        self.assertFalse(sw.detect or sw.register or sw.approved or sw.warnings)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -612,13 +612,17 @@ def add_settings(client) -> dict:
     tabs = {s["properties"]["title"]: s["properties"] for s in client.metadata()["sheets"]}
     columns = tabs[LOG_SHEET]["gridProperties"]["columnCount"]
     last_col = max(c for _, c, _ in SETTING_CELLS) + 1
-    if columns <= last_col:
-        raise ValueError(f"{LOG_SHEET} has only {columns} columns; need {last_col + 1}")
     for n, row in enumerate(rows[:layout["log_row"] - 1], start=1):
         for _, col, _ in SETTING_CELLS:
             for c in (col, col + 1):
                 if c < len(row) and row[c] not in ("", None):
                     raise ValueError(f"{LOG_SHEET}!{column_letter(c)}{n} is not empty")
+    if columns <= last_col:
+        # 設定・ログ usually ends at M: add empty columns at the right edge only
+        # (no existing cell moves; a restore from the earlier backup removes them).
+        client.batch_update([{"appendDimension": {
+            "sheetId": tabs[LOG_SHEET]["sheetId"], "dimension": "COLUMNS",
+            "length": last_col + 1 - columns}}])
     data = [{"range": f"'{LOG_SHEET}'!{column_letter(col)}1:{column_letter(col + 1)}1",
              "values": [[header, value]]} for header, col, value in SETTING_CELLS]
     client.batch_update_values(data)
@@ -627,4 +631,5 @@ def add_settings(client) -> dict:
     if sw.detect or sw.register or sw.warnings or sw.approved or not all(
             h in [str(v) for v in check[0]] for h, _, _ in SETTING_CELLS):
         raise RuntimeError(f"settings read-back differs: {check}")
-    return {"added": True, "cells": [d["range"] for d in data]}
+    return {"added": True, "cells": [d["range"] for d in data],
+            "columns_added": max(0, last_col + 1 - columns)}

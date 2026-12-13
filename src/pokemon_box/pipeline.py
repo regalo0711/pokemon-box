@@ -943,7 +943,14 @@ def add_store_order_from_backup(client, path: Path) -> dict:
     # メゾン5 番長6 だるま長野7.  Columns move at the next publish or sort_only.
     result = add_store_order_setting(client, REQUESTED_ORDER)
     after = create_backup(client)["backup"]
-    other = [p for p in compare(backup, after) if p != f"{LOG_SHEET}: values"]
+    allowed = {f"{LOG_SHEET}: values"}
+    if result.get("columns_added"):  # only the empty columns appended at the right edge
+        allowed.add(f"{LOG_SHEET}: column_count")
+        expected = backup["sheets"][LOG_SHEET]["column_count"] + result["columns_added"]
+        if after["sheets"][LOG_SHEET]["column_count"] != expected:
+            raise RuntimeError(f"{LOG_SHEET} column count after adding the settings is "
+                               f"{after['sheets'][LOG_SHEET]['column_count']}, expected {expected}")
+    other = [p for p in compare(backup, after) if p not in allowed]
     from .store_order import STORE_ORDER_COLUMN
 
     def without_k(rows):
@@ -977,8 +984,16 @@ def add_official_settings_from_backup(client, path: Path) -> dict:
         sheet = doc["sheets"][LOG_SHEET]
         values = [[v for c, v in enumerate(row) if not (n == 0 and c in cols)]
                   for n, row in enumerate(sheet["values"])]
-        return {"sheets": {LOG_SHEET: {**sheet, "values": values}}}
-    other = [p for p in compare(backup, after) if p != f"{LOG_SHEET}: values"]
+        # column_count is checked above (only the appended empty columns may differ)
+        return {"sheets": {LOG_SHEET: {**sheet, "values": values, "column_count": 0}}}
+    allowed = {f"{LOG_SHEET}: values"}
+    if result.get("columns_added"):  # only the empty columns appended at the right edge
+        allowed.add(f"{LOG_SHEET}: column_count")
+        expected = backup["sheets"][LOG_SHEET]["column_count"] + result["columns_added"]
+        if after["sheets"][LOG_SHEET]["column_count"] != expected:
+            raise RuntimeError(f"{LOG_SHEET} column count after adding the settings is "
+                               f"{after['sheets'][LOG_SHEET]['column_count']}, expected {expected}")
+    other = [p for p in compare(backup, after) if p not in allowed]
     if compare(outside(backup), outside(after)):
         other.append(f"{LOG_SHEET}: cells outside the new settings")
     if other:
