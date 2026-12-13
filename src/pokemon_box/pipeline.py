@@ -309,9 +309,10 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
     store_order = (_apply_store_order(client, entries, known)
                    if (summary is not None or category_summaries) else None)
     logged_at = now()  # the rows' 実行日時 and the day the repeats are compared on
-    write_run_records(client, statuses, drop_repeated_entries(entries, layout["rows"], logged_at),
-                      now=logged_at)
-    return {"publish": summary, "categories": category_summaries, "store_order": store_order,
+    record_error = write_run_records(
+        client, statuses, drop_repeated_entries(entries, layout["rows"], logged_at),
+        now=logged_at)
+    return {"publish": summary, "record_error": record_error, "categories": category_summaries, "store_order": store_order,
             "sort": sort, "product_order": product_order, "category_errors": bad_categories,
             "stores": {label: {"state": o.state, "detail": o.detail, "counts": o.counts,
                                "failures": o.failures,
@@ -687,6 +688,12 @@ def actions_report(result: dict | None, *, error: str = "") -> tuple[str, list[s
         else:
             lines.append(f"- {sheet}：{category.get('records', 0)}件、"
                          f"商品 {category.get('products', 0)}、新規商品 {category.get('new_products', 0)}")
+    if result.get("record_error"):
+        # Prices are published; the scheduled run fails so it is noticed (M2).
+        lines.append(f"- 設定・ログ：**店舗の状態を記録できませんでした**（価格は反映済み）"
+                     f"：{result['record_error']}")
+        notes.append(f"::error title=設定・ログ 記録異常::{result['record_error']}")
+        failed.append("設定・ログ")
     order = result.get("store_order") or {}
     for warning in order.get("warnings") or []:
         # In the run log once a day (E4); here on every run until fixed.

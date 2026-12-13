@@ -341,8 +341,11 @@ class _CollectWrites:
         return {}
 
 
+RECORD_FAILURE_KIND = "記録異常"
+
+
 def write_run_records(client, statuses: list[tuple], entries: list[tuple], *,
-                      now: datetime | None = None) -> None:
+                      now: datetime | None = None) -> str | None:
     """Write every store status and every run-log row of a run in one read
     and one write (values:batchUpdate).
 
@@ -350,9 +353,31 @@ def write_run_records(client, statuses: list[tuple], entries: list[tuple], *,
     ``update_store_status``; ``entries``: (kind, status, count, detail, shop).
     設定・ログ is read right before the write: the store rows are found again
     by store name and the log is appended after its current last row, so
-    nothing edited by hand during the run is overwritten."""
+    nothing edited by hand during the run is overwritten.
+
+    Returns None, or the reason the store statuses could not be written
+    (audit M2: e.g. a store name typed twice during the run).  Then the log
+    rows are still appended on their own, with one 記録異常 error row; this
+    never raises, because the prices are already published."""
     if not statuses and not entries:
-        return
+        return None
+    try:
+        _write_run_records(client, statuses, entries, now)
+        return None
+    except Exception as exc:
+        reason = f"{type(exc).__name__}: {exc}"
+    note = (RECORD_FAILURE_KIND, "error", 0,
+            f"店舗の状態（{LOG_SHEET}のC〜I列）を書けませんでした（価格は反映済み）: {reason}",
+            "全店舗")
+    try:
+        append_run_logs(client, [*entries, note], now=now)
+    except Exception as exc:
+        return f"{reason}／実行ログも書けませんでした: {type(exc).__name__}: {exc}"
+    return reason
+
+
+def _write_run_records(client, statuses: list[tuple], entries: list[tuple],
+                       now: datetime | None) -> None:
     layout = read_layout(client)
     collect = _CollectWrites()
     for settings, counts, fetched_at, status, kwargs in statuses:
