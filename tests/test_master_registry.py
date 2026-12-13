@@ -166,8 +166,13 @@ class OfficialMatchingTest(unittest.TestCase):
         self.assertIn("別々", result["official"]["needs_review"][0]["reason"])
 
     def test_unknown_release_date_stays_blank_and_unreleased_registers(self):
-        recs = [official("拡張パック「ミライ」", "ミライ", release_date=None, release_date_status="未定")]
-        result = plan(master(), official_records=recs, now=NOW)
+        recs = [official("拡張パック「ミライ」", "ミライ", release_date=None, release_date_status="未定",
+                         series_code="M9")]
+        # Undated: reviewed, unless the operator approved its series code.
+        reviewed = plan(master(), official_records=recs, now=NOW)
+        self.assertEqual(reviewed["master_appends"], [])
+        self.assertIn("発売日が未定", reviewed["official"]["needs_review"][0]["reason"])
+        result = plan(master(), official_records=recs, now=NOW, approved_codes=["M9"])
         r = dict(zip(MASTER_COLUMNS, result["master_appends"][0]["values"]))
         self.assertEqual(r["release_date"], "")
         self.assertIn("発売日は空欄", r["notes"])
@@ -423,14 +428,81 @@ class RecencyTest(unittest.TestCase):
                       listings=[listing("homura", "ニューワールド", "ニューワールド")])
         self.assertEqual(outcomes(result), {"auto_register": ["ニューワールド"]})
 
-    def test_unknown_release_date_is_registered_blank(self):
-        rec = official("拡張パック「ニューワールド」", "ニューワールド", release_date=None,
-                       release_date_status="未定")
-        result = plan(master(), official_records=[rec], enabled=True, now=NOW)
+    def test_unknown_release_date_is_registered_blank_once_approved(self):
+        rec = official("ブースターパック 新世界【OP-30】", "新世界【OP-30】", "one_piece_box", "one_piece",
+                       series_code="OP-30", release_date=None, release_date_status="未定",
+                       official_url="https://www.onepiece-cardgame.com/products/op30.html")
+        self.assertEqual(outcomes(plan(master(), official_records=[rec], enabled=True, now=NOW)),
+                         {"needs_review": ["新世界【OP-30】"]})
+        result = plan(master(), official_records=[rec], enabled=True, now=NOW,
+                      approved_codes=["OP-30"])
         r = dict(zip(MASTER_COLUMNS, result["master_appends"][0]["values"]))
         self.assertEqual(r["release_date"], "")
         self.assertIn("発売日は空欄", r["notes"])
         self.assertNotIn("公式発売日", r["notes"])
+
+
+class PastVsNewPolicyTest(unittest.TestCase):
+    """The parser's ``registration`` decides; the same rule applies without it."""
+
+    def op(self, code, name, date, **kw):
+        return official(f"ブースターパック {name}【{code}】", f"{name}【{code}】", "one_piece_box",
+                        "one_piece", series_code=code, release_date=date,
+                        official_url=f"https://www.onepiece-cardgame.com/products/{code.lower()}.html",
+                        **kw)
+
+    def test_windows_without_parser_decision(self):
+        recs = [self.op("OP-30", "未来", "2027-02-27"),       # upcoming -> auto
+                self.op("OP-29", "最近", "2026-11-01"),       # recent -> review
+                self.op("OP-28", "昔", "2025-01-01")]         # past -> not listed
+        result = plan(master(), official_records=recs, now=NOW)
+        self.assertEqual(outcomes(result), {"auto_register": ["未来【OP-30】"],
+                                            "needs_review": ["最近【OP-29】"],
+                                            "not_listed": ["昔【OP-28】"]})
+
+    def test_parser_decision_wins(self):
+        rec = self.op("OP-30", "未来", "2027-02-27",
+                      registration={"action": "review", "reason": "新しい型番系列（X）の最初の商品"})
+        result = plan(master(), official_records=[rec], now=NOW)
+        self.assertEqual(result["official"]["needs_review"][0]["reason"],
+                         "新しい型番系列（X）の最初の商品")
+        rec = self.op("OP-28", "昔", "2025-01-01", registration={"action": "auto", "reason": "x"})
+        self.assertEqual(outcomes(plan(master(), official_records=[rec], now=NOW)),
+                         {"auto_register": ["昔【OP-28】"]})
+
+    def test_first_of_a_new_series_needs_an_approval(self):
+        peb = official("プレミアムエクストラブースター 夢の一枚【PEB-01】", "夢の一枚【PEB-01】",
+                       "one_piece_box", "one_piece", series_code="PEB-01", release_date="2027-04-24",
+                       official_url="https://www.onepiece-cardgame.com/products/peb01.html",
+                       registration={"action": "review",
+                                     "reason": "新しい型番系列（PEB）の最初の商品。BOX買取の対象か一度確認する"})
+        self.assertEqual(outcomes(plan(master(), official_records=[peb], now=NOW)),
+                         {"needs_review": ["夢の一枚【PEB-01】"]})
+        for approval in (["PEB-01"], ["peb01"], ["PEB"]):
+            result = plan(master(), official_records=[peb], enabled=True, now=NOW,
+                          approved_codes=approval)
+            self.assertEqual(outcomes(result), {"auto_register": ["夢の一枚【PEB-01】"]}, approval)
+            r = dict(zip(MASTER_COLUMNS, result["master_appends"][0]["values"]))
+            self.assertEqual((r["normalized_name"], r["display_name"]), ("peb-01", "夢の一枚【PEB-01】"))
+        # Another code's approval does not count; an incomplete fetch is never approved.
+        self.assertEqual(outcomes(plan(master(), official_records=[peb], now=NOW,
+                                       approved_codes=["PRB-03"])), {"needs_review": ["夢の一枚【PEB-01】"]})
+        partial = dict(peb, registration={"action": "review",
+                                          "reason": "公式一覧の取得が不完全なため自動登録しない"})
+        self.assertEqual(outcomes(plan(master(), official_records=[partial], now=NOW,
+                                       approved_codes=["PEB"])), {"needs_review": ["夢の一枚【PEB-01】"]})
+
+    def test_too_many_new_products_at_once_are_all_reviewed(self):
+        recs = [self.op(f"OP-{n}", f"新{n}", "2027-03-01") for n in range(30, 36)]
+        result = plan(master(), official_records=recs, now=NOW)
+        self.assertEqual(result["master_appends"], [])
+        self.assertEqual(len(result["official"]["needs_review"]), 6)
+        self.assertIn("上限5件", result["official"]["needs_review"][0]["reason"])
+
+    def test_approval_cell(self):
+        from pokemon_box.master_registry import parse_approvals
+        self.assertEqual(parse_approvals("PEB-01、ｐｒｂ03\nPEB  x?"), ["PEB", "PEB-01", "PRB-03"])
+        self.assertEqual(parse_approvals(""), [])
 
 
 class HelpersTest(unittest.TestCase):
@@ -438,6 +510,11 @@ class HelpersTest(unittest.TestCase):
         self.assertEqual(series_code("【BOX】OP18 神の支配", "one_piece"), "OP-18")
         self.assertEqual(series_code("eb-2", "one_piece"), "EB-02")
         self.assertEqual(series_code("sv11b", "pokemon"), "SV11B")
+        self.assertEqual(series_code("夢の一枚【PEB-01】", "one_piece"), "PEB-01")
+        self.assertEqual(series_code("PEB01", "one_piece"), "PEB-01")
+        self.assertEqual(series_code("【BOX】PEB-1 夢の一枚", "one_piece"), "PEB-01")
+        self.assertEqual(series_code("新世界【XYZ-03】", "one_piece"), "XYZ-03")
+        self.assertEqual(series_code("【BOX】新世界 PSA10", "one_piece"), "")
         self.assertEqual(normalize_url("https://www.pokemon-card.com/products/index.html?keyword=x"), "")
         self.assertEqual(normalize_url("http://www.a.com/b/"), normalize_url("https://a.com/b"))
         self.assertNotEqual(edition_words("X 限定版"), edition_words("X"))

@@ -34,7 +34,7 @@ import re
 import unicodedata
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -92,7 +92,13 @@ _OUT_OF_SCOPE = (
 _STATE_WORDS = re.compile(r"シュリンク|テープ|輸送箱|段ボール|配送箱|バラ|開封|外装|内容物|"
                           r"店舗独自|オリジナル|福袋|まとめ|美品|傷|へこみ|凹み|"
                           r"\d+\s*box|box\s*\d|カートン|ケース(?!セット)", re.I)
-_OP_CODE = re.compile(r"(?<![A-Za-z])(OP|EB|PRB|ST)\s*[-‐－ー―]?\s*(\d{1,2})(?!\d)", re.I)
+_OP_CODE = re.compile(r"(?<![A-Za-z])(PEB|PRB|OP|EB|ST)\s*[-‐－ー―]?\s*(\d{1,2})(?!\d)", re.I)
+# Any booster code the official parser puts in scope (a new line such as PEB
+# or a future one): 【XXX-NN】 in a name, or the bare series_code field.
+_OP_FORM = re.compile(r"^\s*(?:プレミアムエクストラブースター|エクストラブースター|プレミアムブースター|"
+                      r"ブースターパック)\s*")
+_OP_CODE_BRACKETED = re.compile(r"[【\[]\s*([A-Z]{2,4})\s*-\s*(\d{1,3})\s*[】\]]")
+_OP_CODE_FIELD = re.compile(r"([A-Z]{2,4})\s*-?\s*(\d{1,3})")
 _NOTE_CODE = re.compile(r"型番\s*[:：]?\s*([A-Za-z0-9][A-Za-z0-9\-]*)")
 _NOTE_JAN = re.compile(r"JAN\s*[:：]?\s*(\d{8,13})")
 _DATE = re.compile(r"(\d{4})-(\d{2})-(\d{2})")
@@ -120,6 +126,63 @@ def parser_recency(rec: dict) -> str:
     if rec.get("is_new") is True or rec.get("is_past") is False:
         return "new"
     return ""
+
+
+RECENT_DAYS = 120
+MAX_AUTO_PER_RUN = 5
+_JST = timezone(timedelta(hours=9))
+
+
+def registration_action(rec: dict, now: datetime, recent_days: int = RECENT_DAYS
+                        ) -> tuple[str, str]:
+    """(auto / review / store_only / none, reason) of a new official product.
+
+    The parser's own decision (``registration`` = {action, reason}) wins; the
+    same stateless rule is applied here for a record without one:
+    upcoming (release ≥ today JST) → auto; recent (≤ ``recent_days`` before)
+    → review; older → store_only (registered only when a store lists it);
+    no confirmed date → review.  A parser 「past」 flag → store_only."""
+    given = rec.get("registration")
+    if isinstance(given, dict) and given.get("action") in ("auto", "review", "store_only", "none"):
+        return given["action"], str(given.get("reason") or "")
+    if parser_recency(rec) == "past":
+        return "store_only", "公式側の判定で過去の商品。店舗の掲載があるときだけ登録"
+    released = _official_date(rec)
+    today = now.astimezone(_JST).date()
+    if released is None:
+        status = rec.get("release_date_status") or "不明"
+        return "review", f"発売日が{status}（確認してから登録）"
+    if released >= today:
+        return "auto", f"これから発売（発売日 {released.isoformat()}）"
+    if (today - released).days <= recent_days:
+        return "review", f"発売済み（発売日 {released.isoformat()}、{recent_days}日以内）。確認してから登録"
+    return "store_only", f"過去の商品（発売日 {released.isoformat()}）。店舗の掲載があるときだけ登録"
+
+
+def approval_key(text) -> str:
+    """A 「自動登録の承認」 entry: a series code (PEB-01) or a prefix (PEB)."""
+    value = re.sub(r"\s+", "", normalize_name(str(text or ""))).upper()
+    if re.fullmatch(r"[A-Z]{1,4}", value):
+        return value
+    found = _OP_CODE_FIELD.fullmatch(value)
+    if found:
+        return f"{found.group(1)}-{int(found.group(2)):02d}"
+    return value if re.fullmatch(r"[A-Z0-9]{1,8}", value) else ""
+
+
+def parse_approvals(cell) -> list[str]:
+    """The 「自動登録の承認」 cell: codes separated by comma, 、, space or newline."""
+    return sorted({k for k in (approval_key(x) for x in re.split(r"[\s,、;；]+", str(cell or ""))) if k})
+
+
+def _approved(rec: dict, game: str, approved: set) -> bool:
+    if not approved:
+        return False
+    code = series_code(rec.get("series_code") or "", game) or next(
+        (series_code(n, game) for n in _record_names(rec) if series_code(n, game)), "")
+    if not code:
+        return False
+    return code in approved or code.split("-")[0] in approved or code.replace("-", "") in approved
 
 
 def master_date(value) -> date | None:
@@ -172,7 +235,9 @@ def series_code(text: str, game: str) -> str:
     if not text:
         return ""
     if game == "one_piece":
-        found = _OP_CODE.search(normalize_name(text).upper())
+        value = normalize_name(text).upper()
+        found = (_OP_CODE.search(value) or _OP_CODE_BRACKETED.search(value)
+                 or _OP_CODE_FIELD.fullmatch(value.strip()))
         return f"{found.group(1).upper()}-{int(found.group(2)):02d}" if found else ""
     value = re.sub(r"\s+", "", normalize_name(text)).upper()
     return value if re.fullmatch(r"[A-Z]{1,4}[0-9]{0,3}[A-Z]{0,2}(-[A-Z0-9]+)?", value) else ""
@@ -553,6 +618,10 @@ def classify_official(rec: dict, index: MasterIndex,
         if str(rec.get("release_date_status") or "").lower() in _UNKNOWN_DATE_STATUS:
             return Decision(rec, "needs_review", "発売日があるのに状態が未定", game=game, kind=kind)
     short, official = (rec.get("short_name") or ""), (rec.get("official_name") or "")
+    if game == "one_piece":
+        # The official booster form word (プレミアムエクストラブースター …) is
+        # the product type, not an edition: the short name drops it.
+        official = _OP_FORM.sub("", official, count=1)
     if official and edition_words(short) != edition_words(official):
         return Decision(rec, "needs_review", "略称と正式名称で版・形態の語が異なる"
                         f"（略称「{short}」）", game=game, kind=kind)
@@ -731,17 +800,19 @@ def _when(text: str, now: datetime) -> str:
     return display_time(value)
 
 
-RECENT_DAYS = 120
-
 
 def plan(master_rows: list[list], *, official_records=(), listings=(), enabled: bool = False,
-         now: datetime | None = None, recent_days: int = RECENT_DAYS) -> dict:
+         now: datetime | None = None, recent_days: int = RECENT_DAYS,
+         approved_codes=()) -> dict:
     """Read-only dry plan.  Same input → same output (sorted, deterministic).
 
-    A certain new product is registered when it is recent or upcoming (release
-    date unknown or within ``recent_days`` before ``now``) or a store listing
-    names it; older products nobody lists are reported as not_listed, so the
-    official back catalogue never floods 商品マスタ."""
+    A certain new product is registered when ``registration_action`` says
+    auto (upcoming: released on or after today, JST), when its series code is
+    in ``approved_codes`` (the operator's 「自動登録の承認」 list) and it would
+    otherwise be reviewed, or when it is a past product a store listing names.
+    Recent and undated products go to review; past products nobody lists
+    are reported as not_listed, so the official back catalogue never floods
+    商品マスタ.  More than MAX_AUTO_PER_RUN at once: all reviewed."""
     now = now or datetime.now(timezone.utc)
     index = MasterIndex(master_rows)
     header, cols = index.header, index.cols
@@ -789,13 +860,29 @@ def plan(master_rows: list[list], *, official_records=(), listings=(), enabled: 
     for d in auto:
         if d.pid in clash:
             d.outcome, d.reason = "needs_review", "同じバッチの別の新商品と名前が近い"
-    cutoff = (now.date().toordinal() - recent_days)
+    # Past vs new (see ``registration_action``); an approved series code
+    # turns a review into a registration (never an incomplete fetch).
+    approved = {a for a in (approval_key(x) for x in approved_codes) if a}
     for d in auto:
-        released = d.row["release_date"]
-        if released and date(*map(int, released.split("/"))).toordinal() < cutoff:
-            d.outcome, d.reason = "not_listed", f"過去の商品（発売日 {released}）で店舗掲載なし"
-        elif parser_recency(d.record) == "past":
-            d.outcome, d.reason = "not_listed", "公式側の判定で過去の商品、店舗掲載なし"
+        action, why = registration_action(d.record, now, recent_days)
+        if action == "review" and _approved(d.record, d.game, approved) \
+                and "不完全" not in why:
+            action, d.method = "auto", "新規（承認済みの型番）"
+        if action == "auto":
+            continue
+        if action == "store_only":
+            d.outcome, d.reason = "not_listed", why or "過去の商品で店舗掲載なし"
+        elif action == "review":
+            d.outcome, d.reason = "needs_review", why or "公式側の判定で要確認"
+        else:
+            d.outcome, d.reason = "needs_review", (
+                f"公式側の判定（{action}）と商品マスタ照合（新商品）が一致しない")
+    auto = [d for d in auto if d.outcome == "auto_register"]
+    if len(auto) > MAX_AUTO_PER_RUN:
+        for d in auto:
+            d.outcome, d.reason = "needs_review", (
+                f"自動登録の候補が一度に{len(auto)}件（上限{MAX_AUTO_PER_RUN}件）。"
+                "公式一覧の解析異常の可能性があるため確認する")
     parsed = [listing_from_dict(x) for x in listings]
     for listing in parsed:
         if not listing.in_scope or match_listing(listing, index)[0]:
