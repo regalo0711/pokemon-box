@@ -52,13 +52,14 @@ SETTING_ON = "ON"
 
 def auto_register_enabled(log_row1: list | None) -> bool:
     """True only when row 1 has exactly one 「商品マスタ自動登録」 cell whose
-    right neighbour is exactly ON.  Missing, blank, OFF or anything else: OFF."""
+    right neighbour is exactly ON (half-width capitals, no spaces).  Missing,
+    blank, OFF, 「on」, 「 ON」 or anything else: OFF."""
     row = list(log_row1 or [])
     if row.count(SETTING_HEADER) != 1:
         return False
     i = row.index(SETTING_HEADER)
     value = row[i + 1] if i + 1 < len(row) else ""
-    return isinstance(value, str) and value.strip().upper() == SETTING_ON
+    return value == SETTING_ON
 
 
 # --- vocabulary ----------------------------------------------------------------

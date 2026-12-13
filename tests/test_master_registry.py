@@ -68,7 +68,9 @@ class KillSwitchTest(unittest.TestCase):
         self.assertFalse(auto_register_enabled(["商品マスタ自動登録", "OFF"]))
         self.assertFalse(auto_register_enabled(["商品マスタ自動登録", "はい"]))
         self.assertFalse(auto_register_enabled(["商品マスタ自動登録", "ON", "商品マスタ自動登録", "ON"]))
-        self.assertTrue(auto_register_enabled(["表示順", "x", "商品マスタ自動登録", " on "]))
+        self.assertFalse(auto_register_enabled(["表示順", "x", "商品マスタ自動登録", " on "]))
+        self.assertFalse(auto_register_enabled(["商品マスタ自動登録", "ON "]))
+        self.assertTrue(auto_register_enabled(["表示順", "x", "商品マスタ自動登録", "ON"]))
 
     def test_off_plans_rows_but_writes_nothing(self):
         recs = [official("拡張パック「ニューワールド」", "ニューワールド")]
