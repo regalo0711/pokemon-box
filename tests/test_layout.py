@@ -204,7 +204,11 @@ class WidthTests(unittest.TestCase):
         for spec in SPECS:
             self.assertEqual(self.width_of(spec.sheet, "商品名"), NAME_WIDTHS[spec.key])
             for field in spec.price_fields:
+                if field.endswith("_highest"):
+                    continue  # hidden in v2: width left as it is
                 self.assertEqual(self.width_of(spec.sheet, spec.columns[field]), PRICE_WIDTH)
+            for heading in spec.own_headings:  # 当店買取: width only
+                self.assertEqual(self.width_of(spec.sheet, heading), PRICE_WIDTH)
         self.assertEqual(NAME_WIDTHS, {"box": 300, "pokemon_sets": 400, "one_piece_box": 320})
         self.assertEqual(self.width_of(MASTER_SHEET, "商品名"), 400)
         self.assertEqual(self.width_of(LOG_SHEET, "取得状態"), 420)

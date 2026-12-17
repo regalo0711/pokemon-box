@@ -188,8 +188,8 @@ class PriceStateTests(unittest.TestCase):
         self.assertEqual(row["lounge_second_fetched_at"], T1.isoformat())
         self.assertEqual(row["lounge_second_attempted_at"], T2.isoformat())
         self.assertEqual(row["lounge_second_issue"], "HTTP 500")
-        self.assertEqual((row["first_highest"], row["first_median"]), (10000, 10000))
-        self.assertEqual((row["second_highest"], row["second_median"]), ("", ""))
+        self.assertEqual(row["first_highest"], 10000)
+        self.assertEqual(row["second_highest"], "")
         # Homura was not run: its cells unchanged.
         self.assertEqual((row["homura_first_price"], row["homura_first_status"]),
                          (10000, "success"))
@@ -202,7 +202,7 @@ class PriceStateTests(unittest.TestCase):
         row = cells(self.client, "ブラックボルト")
         self.assertEqual((row["masai_first_status"], row["masai_first_issue"]), ("success", ""))
         self.assertEqual((row["lounge_second_status"], row["lounge_second_issue"]), ("success", ""))
-        self.assertEqual((row["first_highest"], row["first_median"]), (52000, 31000))
+        self.assertEqual(row["first_highest"], 52000)
         self.assertEqual(row["second_highest"], 41000)
 
     def test_unavailable_then_failure_is_not_a_price(self):
@@ -407,7 +407,7 @@ class MigrationAdversarialTests(unittest.TestCase):
             rec("masai", "黒炎の支配者", "シュリンクあり", 8000)])])
         row = cells(client, "黒炎の支配者")
         self.assertEqual((row["homura_first_price"], row["masai_first_price"]), (19000, 8000))
-        self.assertEqual(row["first_median"], 13500)
+        self.assertEqual(row["first_highest"], 19000)  # 中央値 is no longer computed
         # Run log row count +append still below the heading.
         append_run_log(client, "全件取得", "success", 1, "after", shop="マサイ", now=T2)
         self.assertEqual(read_layout(client)["log_row"], layout["log_row"])

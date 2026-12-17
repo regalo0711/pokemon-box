@@ -26,7 +26,8 @@ from __future__ import annotations
 import re
 
 from .sheet_logging import LAST_ROW, read_layout
-from .sheet_schema import LOG_SHEET, SPECS, ComparisonSpec, column_letter, shop_key
+from .sheet_schema import (LOG_SHEET, SPECS, ComparisonSpec, column_letter, is_sheet_owned,
+                           shop_key)
 from .shops import SHOPS
 
 STORE_ORDER_HEADER = "店舗表示順"
@@ -143,9 +144,13 @@ def _grid(client, spec: ComparisonSpec, props: dict | None = None) -> tuple[dict
 
 
 def _columns_by_heading(rows: list[list]) -> dict[str, list]:
+    """Every column by heading, except the sheet-owned 当店買取 columns (their
+    formula values are the sheet's; the columns themselves never move)."""
     header = [str(h) for h in rows[0]]
     out = {}
     for c, heading in enumerate(header):
+        if is_sheet_owned(heading):
+            continue
         column = [row[c] if c < len(row) else "" for row in rows[1:]]
         while column and column[-1] in ("", None):
             column.pop()
@@ -186,13 +191,14 @@ def apply_store_order(client, spec: ComparisonSpec, order: tuple[str, ...],
     if not rows:
         raise StoreOrderError(f"{spec.sheet} is empty")
     header = [str(h) for h in rows[0]]
-    current = spec.store_order_of(header)
-    if current is None:
+    found = spec.layout_of(header)  # layout v2, or v1 until migrate-v2
+    if found is None:
         raise StoreOrderError(f"{spec.sheet}: headings are not the expected layout")
+    layout, current = found
     if current == tuple(order):
         return {"sheet": spec.sheet, "changed": False, "moves": 0}
     before = _columns_by_heading(rows)
-    first, width = spec.store_block
+    first, width = spec.store_block_of(layout)
     requests, cur = [], list(current)
     for i, shop_id in enumerate(order):
         j = cur.index(shop_id)
@@ -207,7 +213,7 @@ def apply_store_order(client, spec: ComparisonSpec, order: tuple[str, ...],
     _, after_rows = _grid(client, spec, {spec.sheet: props})
     after_header = [str(h) for h in after_rows[0]]
     problems = []
-    if after_header != spec.headers_for(order):
+    if after_header != spec.headers_for(order, layout):
         problems.append("headings")
     if _columns_by_heading(after_rows) != before:
         problems.append("values moved apart from their headings")

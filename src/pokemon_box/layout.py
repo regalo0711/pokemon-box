@@ -42,8 +42,8 @@ from .shops import SHOP_BY_ID
 
 UPDATED_LABEL = "最終更新："
 COLOUR_LEGEND = ("店舗の価格の色：黄色＝前回の価格（今回の一覧になし・取得OFF）、"
-                 "赤＝取得失敗（前回の価格）。どちらも最高値・中央値に含めません。"
-                 "最高値の列の薄い黄色・太字は別の意味（強調）です。"
+                 "赤＝取得失敗（前回の価格）。どちらも最高値に含めません。"
+                 "薄い緑・太字＝その商品・状態の最高値（同額はすべて）。"
                  "理由は非表示の「店舗名・第1異常理由」などの列に文字で入っています。")
 PARTIAL_LABEL = "（一部店舗未更新）"
 _JST = ZoneInfo("Asia/Tokyo")
@@ -177,6 +177,9 @@ def comparison_widths(spec: ComparisonSpec, header: list) -> dict[int, int]:
     out = {position[spec.columns["display_name"]]: NAME_WIDTHS[spec.key]}
     for field in spec.price_fields:
         out[position[spec.columns[field]]] = PRICE_WIDTH
+    for heading in spec.own_headings:  # 当店買取 (v2): width only, never a value
+        if heading in position:
+            out[position[heading]] = PRICE_WIDTH
     for field, pixels in COMPARISON_OTHER_WIDTHS.items():
         out[position[spec.columns[field]]] = pixels
     return out
@@ -208,7 +211,9 @@ def layout_requests(client) -> tuple[list[dict], dict]:
         if spec.store_order_of(header) is None:
             raise ValueError(f"{spec.sheet}: headings are not the expected layout; not changed")
         sid = tabs[spec.sheet]["sheetId"]
-        widths = comparison_widths(spec, header)
+        # Hidden columns (v2: 最高値, 商品種別 … on the right) keep their widths.
+        hidden = _hidden_columns(client, spec.sheet)
+        widths = {c: px for c, px in comparison_widths(spec, header).items() if c not in hidden}
         requests += [_width(sid, c, px) for c, px in sorted(widths.items())]
         # Long names wrap; long price headings wrap in row 1 (nothing else).
         requests.append(_wrap(sid, header.index(spec.columns["display_name"]), start_row=1))

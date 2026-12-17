@@ -10,6 +10,7 @@ from pokemon_box.backup import create_backup, save_backup
 from pokemon_box.category_sheets import add_category_sheets, plan as category_plan
 from pokemon_box.export import ShopRun, publish_prices, sort_setting
 from pokemon_box.migration import migrate, plan as migration_plan
+from pokemon_box.migration_v2 import migrate as migrate_v2
 from pokemon_box.models import FetchStatus, make_record
 from pokemon_box.pipeline import add_store_order_from_backup, run_all
 from pokemon_box.restore import compare, plan_restore, restore
@@ -27,10 +28,12 @@ LABEL = {s.shop_id: s.label for s in SHOPS}
 
 
 def five_sheets():
-    """The official layout: migrated BOX価格比較 (with its formats), the two
-    category sheets with one product each, 商品マスタ and 設定・ログ."""
+    """The official layout: migrated BOX価格比較 (with its formats, layout v2
+    after migrate-v2), the two category sheets with one product each,
+    商品マスタ and 設定・ログ."""
     client = legacy_workbook()
     migrate(client, enable_stores=("hokusai", "masai", "lounge"))
+    migrate_v2(client)
     add_category_sheets(client)
     publish_prices(client, [ShopRun("homura", [set_rec("homura", "スペシャルBOX ヒロシマ", 9000)]),
                             ShopRun("lounge", [set_rec("lounge", "スペシャルBOX ヒロシマ", 9500)])],
@@ -118,8 +121,14 @@ class ApplyStoreOrderTests(unittest.TestCase):
                     formulas = [r["booleanRule"]["condition"]["values"][0]["userEnteredValue"]
                                 for r in rules if r["ranges"][0]["startColumnIndex"] == price
                                 and r["booleanRule"]["condition"]["type"] == "CUSTOM_FORMULA"]
-                    self.assertEqual(sorted(formulas), sorted([f'=${status}2="stale"',
-                                                               f'=${status}2="error"']))
+                    highlight = [f for f in formulas if f.startswith("=AND(")]
+                    self.assertEqual(sorted(set(formulas) - set(highlight)),
+                                     sorted([f'=${status}2="stale"', f'=${status}2="error"']))
+                    # The 最高値 highlight reads the same store's 状態 column.
+                    # (Sheets shifts its relative D2 with the column; the
+                    # in-memory copy does not rewrite formulas.)
+                    self.assertEqual(len(highlight), 1)
+                    self.assertIn(f'${status}2="success"', highlight[0])
 
     def test_off_store_keeps_its_columns_and_on_off_is_unchanged(self):
         settings_before = [r[:10] for r in self.client.grids[LOG_SHEET]]

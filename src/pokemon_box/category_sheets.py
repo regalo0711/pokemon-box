@@ -2,39 +2,19 @@
 
 BOX価格比較, 商品マスタ and 設定・ログ are never touched here: only a missing
 ポケカセット価格比較 / ワンピBOX価格比較 is created, with the same layout
-rules as BOX価格比較 (frozen heading row and name column, visible columns up
-to 更新日時, internal columns hidden on the right, store price columns 150px,
-最高値 highlight and yellow/red cells for stale/error prices).  A sheet that
-already exists must have exactly the expected headings; it is left as it is.
+rules as BOX価格比較 (layout v2: frozen heading row and name column, the
+当店買取 heading(s) after 商品名 with rows 2.. left to the operator's formula,
+visible columns up to the last store, 最高値 and internal columns hidden on
+the right, store price columns 150px, the 最高値 highlight and yellow/red
+cells for stale/error prices).  A sheet that already exists must have exactly
+the expected headings (v2, or v1 until migrate-v2); it is left as it is.
 """
-from .migration import ERROR_COLOR, HIGHLIGHT_FORMAT, STALE_COLOR
-from .sheet_schema import CATEGORY_SPECS, COMPARISON_SHEET, ComparisonSpec, column_letter, shop_key
+from .migration_v2 import OWN_WIDTH, comparison_rules
+from .sheet_schema import CATEGORY_SPECS, COMPARISON_SHEET, column_letter, shop_key
 from .shops import SHOPS
 
 ROWS = 1000
 PRICE_WIDTH = 150
-
-
-def _rules(sheet_id: int, spec: ComparisonSpec, highlight: dict) -> list[dict]:
-    headers = spec.headers
-
-    def rule(columns, condition, fmt):
-        return {"addConditionalFormatRule": {"index": 0, "rule": {
-            "ranges": [{"sheetId": sheet_id, "startRowIndex": 1, "endRowIndex": ROWS,
-                        "startColumnIndex": columns[0], "endColumnIndex": columns[-1] + 1}],
-            "booleanRule": {"condition": condition, "format": fmt}}}}
-
-    highest = [headers.index(spec.columns[f"{p}_highest"]) for p in spec.prefixes]
-    requests = [rule(highest, {"type": "NUMBER_GREATER", "values": [{"userEnteredValue": "0"}]},
-                     highlight)]
-    for shop in SHOPS:
-        for prefix in spec.prefixes:
-            price = headers.index(spec.columns[shop_key(shop.shop_id, prefix, "price")])
-            status = column_letter(headers.index(spec.columns[shop_key(shop.shop_id, prefix, "status")]))
-            for value, color in (("stale", STALE_COLOR), ("error", ERROR_COLOR)):
-                requests.append(rule([price], {"type": "CUSTOM_FORMULA", "values": [
-                    {"userEnteredValue": f'=${status}2="{value}"'}]}, {"backgroundColor": color}))
-    return requests
 
 
 def plan(client, specs=CATEGORY_SPECS) -> dict:
@@ -90,9 +70,15 @@ def add_category_sheets(client, specs=CATEGORY_SPECS) -> dict:
                           "startIndex": c, "endIndex": c + 1},
                 "properties": {"pixelSize": PRICE_WIDTH}, "fields": "pixelSize"}}
               for c in prices],
-            *_rules(sheet_id, spec, HIGHLIGHT_FORMAT)])
+            *[{"updateDimensionProperties": {
+                "range": {"sheetId": sheet_id, "dimension": "COLUMNS",
+                          "startIndex": c, "endIndex": c + 1},
+                "properties": {"pixelSize": OWN_WIDTH}, "fields": "pixelSize"}}
+              for c in range(1, 1 + len(spec.own_headings))],
+            *comparison_rules(sheet_id, spec, headers)])
         client.format_number_columns(sheet_id, [headers.index(spec.columns[k])
-                                                for k in spec.price_fields], ROWS,
+                                                for k in spec.price_fields]
+                                     + list(range(1, 1 + len(spec.own_headings))), ROWS,
                                      date_columns=(headers.index(spec.columns["release_date"]),))
         created.append(spec.sheet)
     after = plan(client, specs)

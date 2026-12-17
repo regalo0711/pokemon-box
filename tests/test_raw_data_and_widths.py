@@ -179,10 +179,10 @@ class OverLimitTests(unittest.TestCase):
                     now=lambda: T2)
             row = cells(client, "ブラックボルト")
             if result.records[0].status == FetchStatus.SUCCESS:
-                self.assertEqual((row["first_highest"], row["first_median"]), (30000, 25000))
+                self.assertEqual(row["first_highest"], 30000)
         # The earlier 30,000 yen is no longer used once the price is over the cap.
         self.assertEqual((row["lounge_first_price"], row["lounge_first_status"]), ("", "over_limit"))
-        self.assertEqual((row["first_highest"], row["first_median"]), (20000, 20000))
+        self.assertEqual(row["first_highest"], 20000)
 
 
 class LoungeRuleTests(unittest.TestCase):

@@ -69,8 +69,8 @@ class HokusaiPipelineTests(unittest.TestCase):
         self.assertEqual(out["stores"]["北斎"]["counts"], {"シュリンクあり": 43, "シュリンクなし": 18})
         hadou = cells(client, "ハドウシーカー")
         self.assertEqual((hadou["hokusai_first_price"], hadou["hokusai_second_price"]), (6800, 6100))
-        self.assertEqual((hadou["first_highest"], hadou["first_median"]), (6800, 6650))
-        self.assertEqual((hadou["second_highest"], hadou["second_median"]), (6300, 6200))
+        self.assertEqual(hadou["first_highest"], 6800)
+        self.assertEqual(hadou["second_highest"], 6300)
         self.assertEqual(hadou["hokusai_first_raw_condition"], "2価格掲載の左")
         self.assertEqual(hadou["hokusai_second_raw_condition"], "2価格掲載の右")
         self.assertEqual(hadou["hokusai_first_raw_name"], "ハドウシーカー [M7]")
@@ -104,7 +104,7 @@ class HokusaiPipelineTests(unittest.TestCase):
         self.assertEqual((hadou["hokusai_first_price"], hadou["hokusai_first_status"]),
                          (6800, "error"))
         # a failed store's old price stays visible but is not in the summary
-        self.assertEqual((hadou["first_highest"], hadou["first_median"]), (7000, 7000))
+        self.assertEqual(hadou["first_highest"], 7000)
         self.assertEqual(hadou["second_highest"], 6000)
 
 

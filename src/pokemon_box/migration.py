@@ -1,5 +1,8 @@
 """One-time, verified move from the ホムラ-only layout to the multi-store layout.
 
+Frozen (2026-12-17): this step builds layout v1 (with 中央値) exactly as it
+did on 2026-12-11; ``migration_v2`` then converts v1 into the current layout.
+
 BOX価格比較: the 28 existing columns are accepted in any order (they are found
 by heading).  The 96 new columns are appended, then every column is moved
 (``moveDimension`` carries values, formats and validation with it) into the
@@ -15,10 +18,11 @@ changed.  Running it again on a migrated workbook does nothing.
 """
 import re
 
-from .sheet_schema import (BOX_SPEC, COMPARISON_COLUMNS, COMPARISON_HEADERS, COMPARISON_SHEET,
+from .sheet_schema import (BOX_SPEC, COMPARISON_COLUMNS_V1 as COMPARISON_COLUMNS,
+                           COMPARISON_HEADERS_V1 as COMPARISON_HEADERS, COMPARISON_SHEET,
                            LEGACY_SETTINGS_HEADERS, LOG_HEADERS, LOG_SHEET, MIN_COLUMN_WIDTHS,
-                           SETTINGS_HEADERS, VISIBLE_COMPARISON_COUNT, column_letter,
-                           shop_key)
+                           SETTINGS_HEADERS, VISIBLE_COMPARISON_COUNT_V1 as VISIBLE_COMPARISON_COUNT,
+                           column_letter, shop_key)
 from .shops import GROUP_PREFIXES, SHOPS
 
 # The ホムラ-only layout as it is on the official sheet (2026-12-11).  Any order

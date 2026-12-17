@@ -138,7 +138,7 @@ class ScheduledPublishBehaviourTests(unittest.TestCase):
         self.assertEqual(hadou["homura_first_price"], 6600)
         self.assertEqual(hadou["hokusai_first_price"], 6800)      # previous price kept
         self.assertEqual(hadou["hokusai_first_status"], "error")
-        self.assertEqual((hadou["first_highest"], hadou["first_median"]), (6600, 6600))
+        self.assertEqual(hadou["first_highest"], 6600)
         self.assertEqual(out["stores"]["メゾン"]["state"], "skipped")  # OFF is respected
 
         text, notes, failed = actions_report(out)

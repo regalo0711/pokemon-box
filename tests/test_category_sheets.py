@@ -80,23 +80,35 @@ def rows_of(client, spec):
 
 
 class LayoutTests(unittest.TestCase):
-    def test_box_sheet_layout_is_unchanged(self):
+    def test_box_sheet_layout_v2(self):
+        # Spec v2 §1: A 商品名, B・C 当店, D..Q stores, R・S 最高値 (hidden), T.. internal.
         self.assertEqual(len(COMPARISON_HEADERS), 124)
-        self.assertEqual(VISIBLE_COMPARISON_COUNT, 22)
+        self.assertEqual(VISIBLE_COMPARISON_COUNT, 17)
         self.assertEqual(BOX_SPEC.headers, COMPARISON_HEADERS)
-        self.assertEqual(COMPARISON_HEADERS[:3], ["商品名", "最高値（有・未開封）", "最高値（無・カット）"])
+        self.assertEqual(COMPARISON_HEADERS[:4], ["商品名", "当店買取・シュリンクあり",
+                                                  "当店買取・シュリンクなし", "ホムラ（有・未開封）"])
+        self.assertEqual(COMPARISON_HEADERS[17:20], ["最高値（有・未開封）", "最高値（無・カット）",
+                                                     "商品種別"])
+        self.assertNotIn("中央値（有・未開封）", COMPARISON_HEADERS)
+        # The frozen v1 layout is still defined (migration and transition).
+        self.assertEqual(BOX_SPEC.headers_v1[:3], ["商品名", "最高値（有・未開封）", "最高値（無・カット）"])
+        self.assertEqual(BOX_SPEC.headers_v1[17:19], ["中央値（有・未開封）", "中央値（無・カット）"])
+        self.assertEqual(len(BOX_SPEC.headers_v1), 124)
 
     def test_added_sheets_layout(self):
-        self.assertEqual((len(SET_SPEC.headers), SET_SPEC.visible_count), (66, 13))
-        self.assertEqual(SET_SPEC.headers[:3], ["商品名", "最高値（未開封）", "ホムラ（未開封）"])
+        self.assertEqual((len(SET_SPEC.headers), SET_SPEC.visible_count), (66, 9))
+        self.assertEqual(SET_SPEC.headers[:3], ["商品名", "当店買取・未開封", "ホムラ（未開封）"])
+        self.assertEqual(SET_SPEC.headers[9], "最高値（未開封）")
         self.assertNotIn("最高値（無・カット）", SET_SPEC.headers)  # no empty second price
-        self.assertEqual((len(ONE_PIECE_SPEC.headers), ONE_PIECE_SPEC.visible_count), (124, 22))
+        self.assertEqual((len(ONE_PIECE_SPEC.headers), ONE_PIECE_SPEC.visible_count), (124, 17))
+        self.assertEqual(ONE_PIECE_SPEC.headers[1:3], ["当店買取・テープ未カット", "当店買取・テープカット"])
         self.assertIn("マサイ（テープカット）", ONE_PIECE_SPEC.headers)
         for spec in (SET_SPEC, ONE_PIECE_SPEC):
             visible = spec.headers[:spec.visible_count]
-            for heading in ("商品名", "発売日", "更新日時", "商品種別"):
-                self.assertIn(heading, visible)
-            self.assertEqual(spec.headers[spec.visible_count], "商品ID")  # internal = hidden right
+            self.assertIn("商品名", visible)
+            for heading in ("発売日", "更新日時", "商品種別", f"最高値（{spec.groups[0][2]}）"):
+                self.assertNotIn(heading, visible)  # hidden (spec v2 §1)
+            self.assertTrue(spec.headers[spec.visible_count].startswith("最高値"))
 
     def test_adding_sheets_leaves_the_three_sheets_and_is_idempotent(self):
         client = workbook(categories=False)
@@ -106,7 +118,7 @@ class LayoutTests(unittest.TestCase):
         for name, grid in before.items():
             self.assertEqual(client.grids[name], grid)
         self.assertEqual(client.grids[SET_SPEC.sheet][0], SET_SPEC.headers)
-        self.assertEqual(min(client.meta[SET_SPEC.sheet]["hidden_columns"]), 13)
+        self.assertEqual(min(client.meta[SET_SPEC.sheet]["hidden_columns"]), 9)
         self.assertEqual(client.meta[ONE_PIECE_SPEC.sheet]["frozen"][0], 1)
         self.assertEqual(add_category_sheets(client)["created"], [])
 
@@ -131,7 +143,7 @@ class PublishTests(unittest.TestCase):
         row = rows["スペシャルbox ヒロシマ"]
         self.assertEqual((row[idx["homura_first_price"]], row[idx["lounge_first_price"]]),
                          (9000, 9500))
-        self.assertEqual((row[idx["first_highest"]], row[idx["first_median"]]), (9500, 9250))
+        self.assertEqual(row[idx["first_highest"]], 9500)
         self.assertEqual(row[idx["product_label"]], "ポケカスペシャルセット")
         master = client.grids["商品マスタ"]
         self.assertEqual(master[-1][MASTER_HEADERS.index("登録状態")], "要確認")

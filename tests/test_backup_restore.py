@@ -293,9 +293,10 @@ class ColumnOrderTests(unittest.TestCase):
                 "U": "発売日", "V": "更新日時", "W": "商品ID", "DT": "ラウンジ・第2異常理由"}
 
     def check_layout(self, client):
-        from pokemon_box.sheet_schema import COMPARISON_HEADERS, column_letter
+        # The legacy migration builds the frozen layout v1 (then migrate-v2).
+        from pokemon_box.sheet_schema import COMPARISON_HEADERS_V1, column_letter
         header = client.grids[COMPARISON_SHEET][0]
-        self.assertEqual(header, COMPARISON_HEADERS)
+        self.assertEqual(header, COMPARISON_HEADERS_V1)
         self.assertEqual(len(header), 124)
         letters = {column_letter(i): h for i, h in enumerate(header)}
         for letter, heading in self.EXPECTED.items():

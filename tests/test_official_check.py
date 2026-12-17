@@ -174,7 +174,7 @@ class PublishWithCheckTest(unittest.TestCase):
         grid = client.grids[ONE_PIECE_SPEC.sheet]
         idx = header_index(grid[0], ONE_PIECE_SPEC.columns)
         (op19,) = [r for r in grid[1:] if len(r) > idx["product_id"] and r[idx["product_id"]] == OP19]
-        prices = [op19[i] for k, i in idx.items() if k.endswith(("_price", "_highest", "_median"))]
+        prices = [op19[i] for k, i in idx.items() if k.endswith(("_price", "_highest"))]
         self.assertTrue(prices)
         self.assertTrue(all(p == "" for p in prices), prices)
         # Prices of the stores were published as usual.

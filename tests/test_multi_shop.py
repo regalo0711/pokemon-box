@@ -13,7 +13,8 @@ from pokemon_box.sheet_logging import append_run_log, read_layout, store_setting
 from pokemon_box.sheet_schema import (COMPARISON_COLUMNS, COMPARISON_HEADERS,
                                       LEGACY_SETTINGS_HEADERS, LOG_HEADERS,
                                       MASTER_HEADERS, SETTINGS_HEADERS,
-                                      VISIBLE_COMPARISON_COUNT, header_index)
+                                      VISIBLE_COMPARISON_COUNT, VISIBLE_COMPARISON_COUNT_V1,
+                                      BOX_SPEC, header_index)
 from pokemon_box.shops import SHOPS
 
 # Stores ON in the official sheet (北斎 and the SNS stores stay OFF).
@@ -94,7 +95,7 @@ class CrossStorePublishTests(unittest.TestCase):
                               rec("masai", "ブラックボルトdx", "シュリンクなし", 30000)]),
         ])
         regular, dx = cells(self.client, "ブラックボルト"), cells(self.client, "ブラックボルトDX")
-        self.assertEqual((regular["first_highest"], regular["first_median"]), (20000, 19500))
+        self.assertEqual(regular["first_highest"], 20000)
         self.assertEqual(regular["masai_first_raw_name"], "『ブラックボルト』(SV11B)")
         self.assertEqual(dx["masai_second_price"], 30000)
         self.assertEqual(dx["first_highest"], "")
@@ -167,8 +168,8 @@ class CrossStorePublishTests(unittest.TestCase):
         self.assertEqual(report["excluded"], {})
         self.assertEqual((row["lounge_first_price"], row["lounge_second_price"]), (19500, 16300))
         self.assertEqual(row["lounge_first_raw_condition"], "未開封")  # kept as published
-        self.assertEqual((row["first_highest"], row["first_median"]), (19500, 19250))
-        self.assertEqual((row["second_highest"], row["second_median"]), (17000, 16650))
+        self.assertEqual(row["first_highest"], 19500)
+        self.assertEqual(row["second_highest"], 17000)
 
     def test_store_not_run_keeps_its_cells_and_failed_scope_keeps_price(self):
         publish_prices(self.client, [
@@ -181,7 +182,7 @@ class CrossStorePublishTests(unittest.TestCase):
         self.assertEqual(row["masai_first_fetched_at"], T1.isoformat())
         self.assertEqual(row["masai_first_attempted_at"], T2.isoformat())
         self.assertEqual(row["masai_first_issue"], "HTTP 503")
-        self.assertEqual((row["first_highest"], row["first_median"]), (19000, 19000))
+        self.assertEqual(row["first_highest"], 19000)
         # Recovery on the next successful run.
         publish_prices(self.client, [ShopRun("masai", [
             rec("masai", "ブラックボルト", "シュリンクあり", 21000, at=T2)])])
@@ -338,8 +339,8 @@ class MigrationTests(unittest.TestCase):
         steps = migrate(client, enable_stores=("masai",))
         self.assertEqual(steps["new_store_rows"], [s.label for s in SHOPS[1:]])
         rows = client.grids["BOX価格比較"]
-        self.assertEqual(rows[0], COMPARISON_HEADERS)
-        self.assertEqual(rows[0][VISIBLE_COMPARISON_COUNT - 1], "更新日時")
+        self.assertEqual(rows[0], BOX_SPEC.headers_v1)  # the frozen v1 (then migrate-v2)
+        self.assertEqual(rows[0][VISIBLE_COMPARISON_COUNT_V1 - 1], "更新日時")
         row = cells(client, "ブラックボルト")
         self.assertEqual((row["homura_first_price"], row["homura_first_source_url"]),
                          (19000, "https://api.example/"))

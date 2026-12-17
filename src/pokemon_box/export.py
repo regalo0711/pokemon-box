@@ -10,7 +10,6 @@ from collections import defaultdict
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from hashlib import sha256
-from statistics import median
 import math
 import re
 
@@ -24,7 +23,7 @@ from .sheet_schema import (BOX_SPEC, COMPARISON_COLUMNS, COMPARISON_SHEET, LOG_S
                            MASTER_COLUMNS, MASTER_SHEET, SORT_OPTIONS,
                            SORT_SETTING_HEADER, column_letter, display_time,
                            header_index, product_label, published_display_name,
-                           ComparisonSpec, shop_key)
+                           ComparisonSpec, is_sheet_owned, shop_key)
 from .sheets import get_many
 from .shops import GROUP_PREFIXES, SHOP_BY_ID, SHOPS
 
@@ -76,18 +75,47 @@ class PublishReport:
         return dict(self.__dict__)
 
 
-def _summary(prices: list[int]) -> tuple[int | str, int | float | str]:
-    return (max(prices), median(prices)) if prices else ("", "")
+def writable_columns(header: list, spec: ComparisonSpec) -> list[bool]:
+    """Per column of row 1: may GitHub write rows >= 2 of it?
+
+    Only the headings GitHub owns (``spec.columns``, plus the v1 中央値
+    columns that still move with their rows until migrate-v2): a 当店買取
+    (sheet-owned formula) column, or any heading GitHub does not know, is
+    never written, cleared, compared or moved."""
+    known = set(spec.columns.values()) | spec.legacy_headings
+    return [str(h) in known and not is_sheet_owned(str(h)) for h in header]
+
+
+def _masked(row: list, writable: list[bool]) -> list:
+    """The row with every column GitHub does not write blanked (for checks)."""
+    return [value if ok else "" for value, ok in zip(row, writable)]
+
+
+def _row_updates(sheet: str, row_number: int, row: list, writable: list[bool]) -> list[dict]:
+    """One range per run of writable columns of a row (all in the same
+    values:batchUpdate call, so no extra request)."""
+    out, start = [], None
+    for c in range(len(row) + 1):
+        ok = c < len(row) and writable[c]
+        if ok and start is None:
+            start = c
+        elif not ok and start is not None:
+            out.append({"range": f"'{sheet}'!{column_letter(start)}{row_number}:"
+                                 f"{column_letter(c - 1)}{row_number}",
+                        "values": [row[start:c]]})
+            start = None
+    return out
 
 
 def compare_store_columns(row: list[object], headings: list[str],
                           game: str, kind: str, spec: ComparisonSpec = BOX_SPEC
                           ) -> dict[str, object]:
-    """Aggregate only successful prices with the same exact condition.
+    """最高値 of each price group: only successful prices with the same exact
+    condition.
 
     Stale, error, suspended, unlisted and unknown-condition cells are left out,
     and so is any price at or above the safety cap (it stays in the cell's raw
-    data, never in 最高値・中央値)."""
+    data, never in 最高値)."""
     indexes = header_index(headings, spec.columns)
     result = {}
     for group, prefix in GROUP_PREFIX.items():
@@ -112,9 +140,7 @@ def compare_store_columns(row: list[object], headings: list[str],
             prices.append(price)
             conditions.add(comparison_condition(shop.shop_id, game, kind, condition,
                                                 raw_condition))
-        high, med = _summary(prices) if len(conditions) <= 1 else ("", "")
-        result[f"{prefix}_highest"] = high
-        result[f"{prefix}_median"] = med
+        result[f"{prefix}_highest"] = max(prices) if prices and len(conditions) <= 1 else ""
     return result
 
 
@@ -158,8 +184,7 @@ def snapshot_rows(records: list[PriceRecord], spec: ComparisonSpec = BOX_SPEC
             for attr in ("source_url", "raw_name", "raw_condition"):
                 row[shop_key(shop, prefix, attr)] = getattr(r, attr) if r else ""
         for prefix, price in prices.items():
-            high, med = _summary([price] if type(price) is int else [])
-            row[f"{prefix}_highest"], row[f"{prefix}_median"] = high, med
+            row[f"{prefix}_highest"] = price if type(price) is int else ""
         source = groups.get(PriceGroup.FIRST) or groups.get(PriceGroup.SECOND)
         pid = product_id(game, kind, name)
         row.update({"display_name": _display_name(source),
@@ -398,9 +423,12 @@ def sort_comparison(client, spec: ComparisonSpec = BOX_SPEC, *,
     cols = header_index(rows[0], spec.columns)
     master_cols = header_index(masters[0], MASTER_COLUMNS)
     master_by_id, _, _ = _master_lookup(masters, master_cols)
+    writable = writable_columns(rows[0], spec)
     values = []
     # Every data row as it is now, blank rows included, by its row position.
-    current_rows = [(row + [""] * len(rows[0]))[:len(rows[0])] for row in rows[1:]]
+    # Sheet-owned (当店買取) columns are blanked: never read, moved or written.
+    current_rows = [_masked((row + [""] * len(rows[0]))[:len(rows[0])], writable)
+                    for row in rows[1:]]
     seen = set()
     for row in current_rows:
         row = row[:]
@@ -440,15 +468,16 @@ def sort_comparison(client, spec: ComparisonSpec = BOX_SPEC, *,
     # or a gap become blank, so no product is left behind twice.
     blank = [""] * len(rows[0])
     target = ordered + [blank] * (len(current_rows) - len(ordered))
-    updates = []
+    updates, moved = [], 0
     for i, row in enumerate(target, 2):
         if i - 2 >= len(current_rows) or row != current_rows[i - 2]:
-            updates.append({"range": f"'{spec.sheet}'!A{i}:{column_letter(len(rows[0]) - 1)}{i}",
-                            "values": [row]})
+            moved += 1
+            updates += _row_updates(spec.sheet, i, row, writable)
     if updates:
         client.batch_update_values(updates)
         actual = client.get_values(f"'{spec.sheet}'!A1:{column_letter(width - 1)}{len(target) + 1}")
-        check = [(row + [""] * len(rows[0]))[:len(rows[0])] for row in actual[1:]]
+        check = [_masked((row + [""] * len(rows[0]))[:len(rows[0])], writable)
+                 for row in actual[1:]]
         check += [blank] * (len(target) - len(check))
         if check != target:
             raise RuntimeError("comparison sort readback mismatch")
@@ -459,7 +488,7 @@ def sort_comparison(client, spec: ComparisonSpec = BOX_SPEC, *,
                                  max(tabs[spec.sheet]["gridProperties"]["rowCount"],
                                      len(ordered) + 1),
                                  date_columns=(cols["release_date"],))
-    result = {"order": mode, "products": len(ordered), "moved_rows": len(updates)}
+    result = {"order": mode, "products": len(ordered), "moved_rows": moved}
     if sort is not None:
         result["sort"] = sort
     return result
@@ -485,9 +514,9 @@ def _failure_prefixes(run: ShopRun, spec: ComparisonSpec = BOX_SPEC) -> dict[str
 
 
 # Issue text of a price kept from a store that is now OFF (status "stale":
-# yellow, never in 最高値・中央値).  Only a fresh successful fetch after the
+# yellow, never in 最高値).  Only a fresh successful fetch after the
 # store is ON again makes the cell "success" again.
-STOPPED_ISSUE = "取得OFF（停止中）の前回価格。参考値で、最高値・中央値には含めない"
+STOPPED_ISSUE = "取得OFF（停止中）の前回価格。参考値で、最高値には含めない"
 
 
 def _over_cap(record: PriceRecord) -> bool:
@@ -574,6 +603,7 @@ def publish_prices(client, runs: list[ShopRun], spec: ComparisonSpec = BOX_SPEC,
     tabs = _tabs(client, spec)
     _, rows, master_rows = _read_publish_inputs(client, tabs, spec, resolve=False)
     indexes = header_index(rows[0], spec.columns)
+    writable = writable_columns(rows[0], spec)
     master_indexes = header_index(master_rows[0], MASTER_COLUMNS)
     master_by_id, master_names, master_keys = _master_lookup(master_rows, master_indexes)
     for pid, master in master_by_id.items():
@@ -666,7 +696,7 @@ def publish_prices(client, runs: list[ShopRun], spec: ComparisonSpec = BOX_SPEC,
         current = (current + [""] * len(rows[0]))[:len(rows[0])]
         pid = current[indexes["product_id"]]
         if not pid:
-            if any(value not in (None, "") for value in current):
+            if any(value not in (None, "") for value in _masked(current, writable)):
                 raise ValueError(f"unidentified row {row_number}")
             continue
         if pid in existing:
@@ -818,10 +848,9 @@ def publish_prices(client, runs: list[ShopRun], spec: ComparisonSpec = BOX_SPEC,
             if changes:
                 _append_updates(updates, spec.sheet, row_number, indexes, changes)
         else:
-            updates.append({"range": f"'{spec.sheet}'!A{row_number}:"
-                                     f"{column_letter(len(current) - 1)}{row_number}",
-                            "values": [current]})
-        expected[pid] = current
+            # A new row: every GitHub column, never a 当店買取 column.
+            updates += _row_updates(spec.sheet, row_number, current, writable)
+        expected[pid] = _masked(current, writable)
         assigned[pid] = row_number
 
     for n, pid in enumerate(new_master_ids):
@@ -851,8 +880,8 @@ def publish_prices(client, runs: list[ShopRun], spec: ComparisonSpec = BOX_SPEC,
         client, tabs, spec, rows=max(assigned.values(), default=1),
         master_rows=len(master_rows) + len(new_master_ids), log_rows=log_rows)
     for pid, row_number in assigned.items():
-        row = (actual[row_number - 1] + [""] * len(rows[0]))[:len(rows[0])] \
-            if row_number - 1 < len(actual) else None
+        row = _masked((actual[row_number - 1] + [""] * len(rows[0]))[:len(rows[0])],
+                      writable) if row_number - 1 < len(actual) else None
         if row != expected[pid]:
             raise RuntimeError(f"comparison readback failed for {pid}")
     report.sort = sort

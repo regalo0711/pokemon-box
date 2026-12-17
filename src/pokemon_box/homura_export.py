@@ -9,7 +9,7 @@ from datetime import datetime
 from .export import (ShopRun, compare_store_columns, product_id,  # noqa: F401
                      publish_prices, snapshot_rows, sort_comparison)
 from .models import PriceRecord
-from .sheet_schema import (COMPARISON_COLUMNS, COMPARISON_HEADERS, display_time,
+from .sheet_schema import (COMPARISON_COLUMNS, display_time,
                            product_label, published_display_name)
 
 
@@ -28,7 +28,8 @@ LEGACY_HEADER = [
     "homura_first_raw_name", "homura_second_raw_name",
     "homura_first_raw_condition", "homura_second_raw_condition",
 ]
-HEADER = COMPARISON_HEADERS
+# GitHub-written headings only (this legacy entry point has no 当店買取 column).
+HEADER = list(COMPARISON_COLUMNS.values())
 
 
 def migrate_legacy_rows(rows: list[list[object]]) -> list[list[object]]:

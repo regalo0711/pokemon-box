@@ -139,7 +139,7 @@ class OffStoreTests(unittest.TestCase):
         self.assertEqual(row["masai_first_price"], 12000)             # column and value kept
         self.assertEqual(row["masai_first_status"], "stale")          # existing yellow style
         self.assertEqual(row["masai_first_issue"], STOPPED_ISSUE)
-        self.assertEqual((row["first_highest"], row["first_median"]), (9100, 9100))
+        self.assertEqual(row["first_highest"], 9100)
         self.assertEqual(out["publish"]["stopped"], 1)
         self.assertIn("参考値", actions_report(out)[0])
 
@@ -194,7 +194,7 @@ class OffStoreTests(unittest.TestCase):
                       factory=lambda s: fakes[s.shop_id], now=lambda: T2)
         self.assertEqual(out["stores"]["マサイ"]["state"], "error")
         row = cells(self.client, "ブラックボルト")
-        self.assertEqual((row["first_highest"], row["first_median"]), (9100, 9100))
+        self.assertEqual(row["first_highest"], 9100)
         self.assertEqual(row["masai_first_status"], "stale")
 
 class PriceCapTests(unittest.TestCase):
@@ -207,7 +207,7 @@ class PriceCapTests(unittest.TestCase):
         report = publish_prices(client, [ShopRun("homura", [normal]), ShopRun("masai", [huge])])
         row = cells(client, "ブラックボルト")
         self.assertEqual((row["masai_first_price"], row["masai_first_status"]), ("", "over_limit"))
-        self.assertEqual((row["first_highest"], row["first_median"]), (9000, 9000))
+        self.assertEqual(row["first_highest"], 9000)
         entry = next(e for e in report["resolution"] if e["shop_id"] == "masai")
         self.assertEqual((entry["compared"], entry["raw_price"]), (False, MAX_PRICE))
         self.assertEqual(report["counts"]["マサイ"]["安全上限除外"], 1)
@@ -222,7 +222,7 @@ class PriceCapTests(unittest.TestCase):
             row[idx[f"{shop}_first_status"]] = "success"
             row[idx[f"{shop}_first_raw_condition"]] = "シュリンクあり"
         summary = compare_store_columns(row, headers, "pokemon", "box")
-        self.assertEqual((summary["first_highest"], summary["first_median"]), (9000, 9000))
+        self.assertEqual(summary["first_highest"], 9000)
 
     def test_history_keeps_the_raw_price_but_never_an_adopted_one(self):
         client = workbook(master_row("ブラックボルト", "ブラックボルト"))

@@ -98,7 +98,7 @@ class PartialUpdateTests(unittest.TestCase):
         self.assertEqual(row[ix["homura_first_status"]], "unavailable")
         self.assertEqual(row[ix["homura_first_fetched_at"]], OLD.isoformat())
         self.assertEqual(row[ix["homura_first_attempted_at"]], NEW.isoformat())
-        self.assertEqual(row[ix["first_median"]], "")
+        self.assertEqual(row[ix["first_highest"]], "")
 
     def test_other_store_remains_active_when_homura_is_stale(self):
         headings = list(COMPARISON_COLUMNS.values())
@@ -111,8 +111,7 @@ class PartialUpdateTests(unittest.TestCase):
         row[ix["masai_first_status"]] = "success"
         row[ix["masai_first_raw_condition"]] = "シュリンクあり"
         result = compare_store_columns(row, headings, "pokemon", "box")
-        self.assertEqual((result["first_highest"], result["first_median"]),
-                         (10000, 10000))
+        self.assertEqual(result["first_highest"], 10000)
         row[ix["masai_first_status"]] = "error"
         result = compare_store_columns(row, headings, "pokemon", "box")
         self.assertEqual(result["first_highest"], "")

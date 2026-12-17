@@ -7,8 +7,6 @@ the copy only.  Stores listed in ``enable`` are switched ON in the copy, never
 in the official sheet.  The report lists what the user needs to approve the
 real migration.
 """
-from statistics import median
-
 from .backup import create_backup
 from .memory_sheets import MemorySheets
 from .migration import migrate, plan
@@ -23,8 +21,8 @@ def sort_setting_value(client) -> str:
     sort = resolve_sort_setting(client)
     return sort["order"] if not sort["warning"] else f"{sort['order']}（M1不正のため代替）"
 from .sheet_logging import _log_header_row, read_layout
-from .sheet_schema import (BOX_SPEC, COMPARISON_COLUMNS, COMPARISON_HEADERS, COMPARISON_SHEET, LOG_SHEET,
-                           MASTER_SHEET, VISIBLE_COMPARISON_COUNT, column_letter, shop_key)
+from .sheet_schema import (BOX_SPEC, COMPARISON_COLUMNS, COMPARISON_SHEET, LOG_SHEET,
+                           MASTER_SHEET, column_letter, shop_key)
 from .shops import GROUP_PREFIXES, SHOPS
 
 
@@ -61,7 +59,7 @@ def _price_columns():
 
 
 def _check_summaries(rows) -> tuple[list[dict], list[dict]]:
-    """Recompute 最高値・中央値 from success cells and return samples and mismatches."""
+    """Recompute 最高値 from success cells and return samples and mismatches."""
     samples, wrong = [], []
     for row in rows:
         for prefix, _, visible in GROUP_PREFIXES:
@@ -69,13 +67,11 @@ def _check_summaries(rows) -> tuple[list[dict], list[dict]]:
                       if p == prefix and row.get(status) == "success"
                       and isinstance(row.get(price), (int, float)) and row[price] > 0}
             want_high = max(prices.values()) if prices else ""
-            want_med = median(prices.values()) if prices else ""
             got_high = row[COMPARISON_COLUMNS[f"{prefix}_highest"]]
-            got_med = row[COMPARISON_COLUMNS[f"{prefix}_median"]]
             entry = {"商品名": row["商品名"], "区分": visible, "店舗価格": prices,
-                     "最高値": got_high, "中央値": got_med}
-            if (got_high, got_med) != (want_high, want_med):
-                wrong.append(entry | {"期待値": [want_high, want_med]})
+                     "最高値": got_high}
+            if got_high != want_high:
+                wrong.append(entry | {"期待値": want_high})
             elif len(prices) >= 3 and len(samples) < 6:
                 samples.append(entry)
     return samples, wrong
@@ -141,11 +137,14 @@ def rehearse(live, *, enable=("masai", "lounge"), factory=None, raw_dir=None,
     report["plan"] = plan(memory)
     migrate(memory, enable_stores=tuple(enable))
     header = memory.grids[COMPARISON_SHEET][0]
+    found = BOX_SPEC.layout_of(header)
+    visible = min(memory.meta[COMPARISON_SHEET]["hidden_columns"], default=len(header))
     report["after_migration"] = {
-        "headings_match_spec": BOX_SPEC.store_order_of(header) is not None,
+        "headings_match_spec": found is not None,
+        "layout": found[0] if found else None,  # v1 until migrate-v2
         "columns": len(header),
-        "visible": {column_letter(i): h for i, h in enumerate(header[:VISIBLE_COMPARISON_COUNT])},
-        "hidden": f"{column_letter(VISIBLE_COMPARISON_COUNT)}..{column_letter(len(header) - 1)}",
+        "visible": {column_letter(i): h for i, h in enumerate(header[:visible])},
+        "hidden": f"{column_letter(visible)}..{column_letter(len(header) - 1)}",
         "all_headings": header,
         "existing_value_changes": _diff(before_ids, _by_id(memory)),
         "master_unchanged": _rows(memory, MASTER_SHEET)[1] == before_master,

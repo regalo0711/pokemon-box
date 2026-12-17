@@ -11,21 +11,43 @@ COMPARISON_SHEET = "BOX価格比較"
 MASTER_SHEET = "商品マスタ"
 LOG_SHEET = "設定・ログ"
 
-# Visible (A..V): 商品名, 最高値 ×2, two adjacent price columns per store in
-# registry order, 中央値 ×2, 商品種別, 発売日, 更新日時.  Everything from
-# product_id onward (W..) is retained for matching and provenance and hidden.
+# Sheet-owned columns: their row-1 heading starts with this prefix.  The
+# operator's array formula (in row 1) fills rows 2..; GitHub never writes,
+# clears, compares or sorts rows >= 2 of these columns (stage-2 spec §1).
+OWN_PRICE_PREFIX = "当店買取"
+# 設定・ログ row 1: the cell with this text and everything right of it is the
+# private own-buyback area (never written, backed up or published).
+LOG_PRIVATE_MARKER = "当店買取設定"
+
+
+def is_sheet_owned(header) -> bool:
+    """True for a heading of a sheet-owned (formula) column."""
+    return isinstance(header, str) and header.startswith(OWN_PRICE_PREFIX)
+
+
+# Layout v2 (2026-12-17): A 商品名, the sheet-owned 当店買取 columns, two
+# adjacent price columns per store (店舗表示順), 最高値 ×groups (hidden),
+# 商品種別, 発売日, 更新日時, then the hidden internal columns.  ``columns``
+# below are the GitHub-written fields only (no 当店買取 heading), so finding
+# them by heading works on a v1 sheet as well during the transition.
+#
+# Layout v1 (frozen, until migrate-v2): A 商品名, 最高値 ×groups, stores,
+# 中央値 ×groups, 商品種別, 発売日, 更新日時, hidden internal columns.
 # Store columns are generated from ``shops.SHOPS`` so adding a store never
-# needs hand-written headings; ホムラ headings follow the same pattern.
-# The added category sheets use the same builder with their own price groups.
-def _build_comparison_columns(groups=GROUP_PREFIXES) -> dict[str, str]:
+# needs hand-written headings.
+def _build_comparison_columns(groups=GROUP_PREFIXES, layout: str = "v2") -> dict[str, str]:
     columns = {"display_name": "商品名"}
-    for prefix, _, visible in groups:
-        columns[f"{prefix}_highest"] = f"最高値（{visible}）"
+    if layout == "v1":
+        for prefix, _, visible in groups:
+            columns[f"{prefix}_highest"] = f"最高値（{visible}）"
     for shop in SHOPS:
         for prefix, _, visible in groups:
             columns[f"{shop.shop_id}_{prefix}_price"] = f"{shop.label}（{visible}）"
     for prefix, _, visible in groups:
-        columns[f"{prefix}_median"] = f"中央値（{visible}）"
+        if layout == "v1":
+            columns[f"{prefix}_median"] = f"中央値（{visible}）"
+        else:
+            columns[f"{prefix}_highest"] = f"最高値（{visible}）"
     columns.update({
         "product_label": "商品種別",
         "release_date": "発売日",
@@ -44,7 +66,6 @@ def _build_comparison_columns(groups=GROUP_PREFIXES) -> dict[str, str]:
 
 
 COMPARISON_COLUMNS = _build_comparison_columns()
-VISIBLE_COMPARISON_COUNT = list(COMPARISON_COLUMNS).index("updated_at") + 1
 
 
 @dataclass(frozen=True)
@@ -53,72 +74,115 @@ class ComparisonSpec:
 
     ``groups``: (prefix, ordinal, visible heading) like shops.GROUP_PREFIXES.
     ``failure_scopes``: collector failure keys that mean every price group of
-    this sheet failed (the BOX sheet maps condition labels instead)."""
+    this sheet failed (the BOX sheet maps condition labels instead).
+    ``own_labels``: the condition word of each group in the 当店買取 headings."""
     key: str
     sheet: str
     game: str
     kind: str
     groups: tuple
     failure_scopes: tuple = ()
+    own_labels: tuple = ()
 
     @property
     def columns(self) -> dict[str, str]:
+        """GitHub-written fields of layout v2 (no sheet-owned column)."""
         return _COLUMNS_BY_GROUPS[self.groups]
 
     @property
+    def columns_v1(self) -> dict[str, str]:
+        return _V1_COLUMNS_BY_GROUPS[self.groups]
+
+    @property
+    def own_headings(self) -> list[str]:
+        return [f"{OWN_PRICE_PREFIX}・{label}" for label in self.own_labels]
+
+    def headers_of(self, layout: str = "v2") -> list[str]:
+        if layout == "v1":
+            return list(self.columns_v1.values())
+        fields = list(self.columns.values())
+        return fields[:1] + self.own_headings + fields[1:]
+
+    @property
     def headers(self) -> list[str]:
-        return list(self.columns.values())
+        """Full row 1 of layout v2 (store blocks in registry order)."""
+        return self.headers_of("v2")
+
+    @property
+    def headers_v1(self) -> list[str]:
+        return self.headers_of("v1")
+
+    @property
+    def legacy_headings(self) -> set[str]:
+        """Headings only layout v1 has (中央値): still moved with their rows
+        by sorting until migrate-v2 deletes them; never computed."""
+        return set(self.columns_v1.values()) - set(self.columns.values())
 
     @property
     def visible_count(self) -> int:
-        return list(self.columns).index("updated_at") + 1
+        """v2: everything from the first 最高値 column on is hidden."""
+        return self.headers.index(self.columns[f"{self.prefixes[0]}_highest"])
 
     @property
     def prefixes(self) -> tuple:
         return tuple(prefix for prefix, _, _ in self.groups)
 
+    def store_block_of(self, layout: str = "v2") -> tuple[int, int]:
+        """(first column, width per store) of the visible store price columns."""
+        first = self.headers_of(layout).index(
+            self.columns[shop_key(SHOPS[0].shop_id, self.prefixes[0], "price")])
+        return first, len(self.prefixes)
+
     @property
     def store_block(self) -> tuple[int, int]:
-        """(first column, width per store) of the visible store price columns."""
-        first = self.headers.index(self.columns[shop_key(SHOPS[0].shop_id, self.prefixes[0], "price")])
-        return first, len(self.prefixes)
+        return self.store_block_of("v2")
 
     def store_headings(self, shop) -> list[str]:
         return [self.columns[shop_key(shop.shop_id, p, "price")] for p in self.prefixes]
 
-    def headers_for(self, order) -> list[str]:
+    def headers_for(self, order, layout: str = "v2") -> list[str]:
         """Headings with the visible store blocks in ``order`` (shop IDs).
 
         Only the visible price columns move; each store keeps its price
-        groups next to each other.  Hidden internal columns never move."""
-        first, width = self.store_block
+        groups next to each other.  The 当店買取 columns and the hidden
+        columns never move."""
+        first, width = self.store_block_of(layout)
         by_id = {shop.shop_id: shop for shop in SHOPS}
         if sorted(order) != sorted(by_id):
             raise ValueError(f"store order must list every store once: {order}")
         blocks = [h for shop_id in order for h in self.store_headings(by_id[shop_id])]
-        headers = self.headers
+        headers = self.headers_of(layout)
         return headers[:first] + blocks + headers[first + width * len(SHOPS):]
 
-    def store_order_of(self, header) -> tuple[str, ...] | None:
-        """The store order of a sheet header, or None if it is not this
-        sheet's layout with the store blocks in some order."""
-        first, width = self.store_block
+    def layout_of(self, header) -> tuple[str, tuple[str, ...]] | None:
+        """(layout, store order) of a sheet header — "v2" or the frozen
+        "v1" — or None if it is neither with the store blocks in some order."""
         header = [str(h) for h in header]
         by_heading = {tuple(self.store_headings(shop)): shop.shop_id for shop in SHOPS}
-        order = []
-        for n in range(len(SHOPS)):
-            block = tuple(header[first + n * width:first + (n + 1) * width])
-            if block not in by_heading:
-                return None
-            order.append(by_heading[block])
-        order = tuple(order)
-        if len(set(order)) != len(SHOPS) or header != self.headers_for(order):
-            return None
-        return order
+        for layout in ("v2", "v1"):
+            first, width = self.store_block_of(layout)
+            order = []
+            for n in range(len(SHOPS)):
+                block = tuple(header[first + n * width:first + (n + 1) * width])
+                if block not in by_heading:
+                    break
+                order.append(by_heading[block])
+            else:
+                order = tuple(order)
+                if len(set(order)) == len(SHOPS) and header == self.headers_for(order, layout):
+                    return layout, order
+        return None
+
+    def store_order_of(self, header) -> tuple[str, ...] | None:
+        """The store order of a sheet header (v2 or v1), or None if it is not
+        this sheet's layout with the store blocks in some order."""
+        found = self.layout_of(header)
+        return found[1] if found else None
 
     @property
     def price_fields(self) -> list[str]:
-        return ([f"{p}_{kind}" for p in self.prefixes for kind in ("highest", "median")] +
+        """Number-formatted columns: 最高値 and the store prices."""
+        return ([f"{p}_highest" for p in self.prefixes] +
                 [shop_key(s.shop_id, p, "price") for s in SHOPS for p in self.prefixes])
 
 
@@ -126,11 +190,15 @@ SET_GROUPS = (("first", "第1", "未開封"),)
 ONE_PIECE_GROUPS = (("first", "第1", "テープ未カット"), ("second", "第2", "テープカット"))
 _COLUMNS_BY_GROUPS = {groups: _build_comparison_columns(groups)
                       for groups in (GROUP_PREFIXES, SET_GROUPS, ONE_PIECE_GROUPS)}
-BOX_SPEC = ComparisonSpec("box", COMPARISON_SHEET, "pokemon", "box", GROUP_PREFIXES)
+_V1_COLUMNS_BY_GROUPS = {groups: _build_comparison_columns(groups, "v1")
+                         for groups in (GROUP_PREFIXES, SET_GROUPS, ONE_PIECE_GROUPS)}
+BOX_SPEC = ComparisonSpec("box", COMPARISON_SHEET, "pokemon", "box", GROUP_PREFIXES,
+                          own_labels=("シュリンクあり", "シュリンクなし"))
 SET_SPEC = ComparisonSpec("pokemon_sets", "ポケカセット価格比較", "pokemon", "special_set",
-                          SET_GROUPS, failure_scopes=("ポケカセット",))
+                          SET_GROUPS, failure_scopes=("ポケカセット",), own_labels=("未開封",))
 ONE_PIECE_SPEC = ComparisonSpec("one_piece_box", "ワンピBOX価格比較", "one_piece", "box",
-                                ONE_PIECE_GROUPS, failure_scopes=("ワンピースBOX",))
+                                ONE_PIECE_GROUPS, failure_scopes=("ワンピースBOX",),
+                                own_labels=("テープ未カット", "テープカット"))
 CATEGORY_SPECS = (SET_SPEC, ONE_PIECE_SPEC)
 SPECS = (BOX_SPEC, *CATEGORY_SPECS)
 SPEC_BY_KEY = {spec.key: spec for spec in SPECS}
@@ -140,7 +208,13 @@ def shop_key(shop_id: str, prefix: str, field: str) -> str:
     return f"{shop_id}_{prefix}_{field}"
 
 
-COMPARISON_HEADERS = list(COMPARISON_COLUMNS.values())
+# Full row 1 of BOX価格比較: layout v2 (with the 当店買取 headings) and the
+# frozen layout v1 (with 中央値) that migrate-v2 converts.
+COMPARISON_HEADERS = BOX_SPEC.headers
+COMPARISON_HEADERS_V1 = BOX_SPEC.headers_v1
+COMPARISON_COLUMNS_V1 = BOX_SPEC.columns_v1
+VISIBLE_COMPARISON_COUNT = BOX_SPEC.visible_count
+VISIBLE_COMPARISON_COUNT_V1 = list(COMPARISON_COLUMNS_V1).index("updated_at") + 1
 
 # Column widths of BOX価格比較 chosen by the operator (2026-12-11: F..Q = the
 # price columns of 北斎..ラウンジ at 150px).  Collection, publish, sorting and
