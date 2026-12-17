@@ -159,6 +159,14 @@ def _diff(name: str, current: dict, backup: dict) -> SheetPlan:
         if now < before:
             raise RestoreError("run log moved up; cannot map rows")
         delete_rows = list(range(before, now))  # migration inserts right above the log
+        if delete_rows and private_now:
+            # Whole-row deletes would also cut rows out of the private
+            # 当店買取設定 area (V1 and right), which restore cannot show or
+            # put back (review finding 3).  Stop; the rows must be handled by hand.
+            raise RestoreError(
+                f"{name}: rows were inserted above the run log after the backup "
+                "and the sheet has a private 当店買取設定 area; deleting whole rows "
+                "would also shift that area, so the restore is refused")
     kept_rows = [r for r in range(max(len(rows), len(original) + len(delete_rows)))
                  if r not in delete_rows]
     plan = SheetPlan(name, kept_cols, kept_rows, delete_cols, delete_rows)
@@ -200,6 +208,9 @@ def plan_restore(client, document: dict) -> dict:
     """Read-only: verify the backup and list what a restore would change."""
     backup = verify_backup(document)
     current = create_backup(client)["backup"]
+    if backup.get("target") and current.get("target") and backup["target"] != current["target"]:
+        raise RestoreError("the backup was taken from a different spreadsheet "
+                           "(e.g. a temporary verification copy); not restored")
     if current.get("title") != backup.get("title"):
         raise RestoreError("backup belongs to a different spreadsheet title")
     plans = {}

@@ -360,6 +360,20 @@ class MemorySheets:
                                    "merges": [], "widths": {}}
             elif kind == "repeatCell":
                 continue  # cell formats are not modelled
+            elif kind == "updateCells":
+                # String values only (used for headings); formats ignored.
+                start = body["start"]
+                grid = self.grids[names[start["sheetId"]]]
+                for dr, row in enumerate(body["rows"]):
+                    r = start.get("rowIndex", 0) + dr
+                    while len(grid) <= r:
+                        grid.append([])
+                    for dc, cell in enumerate(row.get("values", [])):
+                        c = start.get("columnIndex", 0) + dc
+                        line = grid[r]
+                        while len(line) <= c:
+                            line.append("")
+                        line[c] = cell.get("userEnteredValue", {}).get("stringValue", "")
             elif kind == "setDataValidation":
                 rng = body["range"]
                 validation = self.meta[names[rng["sheetId"]]]["validation"]

@@ -95,6 +95,16 @@ def backup_sheet_names(client) -> list[str]:
     return list(SHEETS) + [spec.sheet for spec in CATEGORY_SPECS if spec.sheet in titles]
 
 
+def target_fingerprint(client) -> str:
+    """A short hash of the spreadsheet ID (the ID itself never goes into the
+    public artifact), so a backup of a temporary verification copy can never
+    be restored onto the official sheet, or the other way round."""
+    sid = getattr(client, "spreadsheet_id", "") or ""
+    if not sid:
+        return ""
+    return hashlib.sha256(f"pokemon-box:{sid}".encode("utf-8")).hexdigest()[:16]
+
+
 def create_backup(client, *, now: datetime | None = None, source: dict | None = None) -> dict:
     """Read everything needed to restore the sheets (read-only): the three
     operational sheets and the added comparison sheets that exist."""
@@ -110,6 +120,8 @@ def create_backup(client, *, now: datetime | None = None, source: dict | None = 
                 "title": structure.get("properties", {}).get("title", ""),
                 "source": source or {},
                 "sheets": {}}
+        if target_fingerprint(client):
+            body["target"] = target_fingerprint(client)
         for name in names:
             grid = sheets[name]["properties"]["gridProperties"]
             a1 = f"'{name}'!A1:{column_letter(grid['columnCount'] - 1)}{grid['rowCount']}"

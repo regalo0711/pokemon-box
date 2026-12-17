@@ -206,6 +206,27 @@ class RestoreLeavesPrivateCellsTests(unittest.TestCase):
             self.assertNotEqual(kind, "deleteDimension", request)
         self.assertEqual(compare(document["backup"], create_backup(client)["backup"]), [])
 
+    def test_restore_refuses_row_deletes_through_the_private_area(self):
+        """Review finding 3: a row inserted above the run log after the backup
+        (e.g. a store row added by hand) would be deleted across every column,
+        private 当店買取設定 area included.  restore must refuse instead."""
+        from pokemon_box.restore import RestoreError
+        client = decorated_legacy()
+        migrate(client)
+        marker = add_private_cells(client)
+        document = create_backup(client, now=NOW)
+        log = client.grids[LOG_SHEET]
+        at = next(n for n, row in enumerate(log) if str(row[0]) == "実行日時")
+        client.batch_update([{"insertDimension": {"range": {
+            "sheetId": client.ids[LOG_SHEET], "dimension": "ROWS",
+            "startIndex": at, "endIndex": at + 1}}}])
+        before = private_state(client, marker)
+        with self.assertRaises(RestoreError):
+            plan_restore(client, document)
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaises(RestoreError):
+            restore(client, document, discard_changes=True, pre_restore_dir=Path(tmp))
+        self.assertEqual(private_state(client, marker), before)
+
     def test_v1_backup_restore_after_private_area_was_added_keeps_it(self):
         client = decorated_legacy()
         document = create_backup(client, now=NOW)       # before migration and own cells
@@ -219,16 +240,40 @@ class RestoreLeavesPrivateCellsTests(unittest.TestCase):
         migrate(client)
         marker = add_private_cells(client)
         before = private_state(client, marker)
-        steps = plan_restore(client, document)
-        self.assertEqual(steps["changes"], [])
-        self.assertNotIn("B", steps["delete_columns"][COMPARISON_SHEET])
-        self.assertNotIn("C", steps["delete_columns"][COMPARISON_SHEET])
-        self.assertFalse([c for c in steps["delete_columns"][LOG_SHEET]
-                          if len(c) > 1 or c >= column_letter(marker)])
-        result = restore(client, document)
-        self.assertTrue(result["verified"])
+        # migrate() inserted the store rows above the run log after this
+        # backup; deleting those whole rows would cut through the private
+        # area, so restore refuses (review finding 3) and changes nothing.
+        from pokemon_box.restore import RestoreError
+        with self.assertRaises(RestoreError) as caught:
+            plan_restore(client, document)
+        assert_clean(self, str(caught.exception))
+        with self.assertRaises(RestoreError):
+            restore(client, document)
         self.assertEqual(private_state(client, marker), before)
-        assert_clean(self, json.dumps(result, ensure_ascii=False, default=str))
+
+
+class BackupTargetTests(unittest.TestCase):
+    """Review finding 4: a backup of a temporary verification copy can never
+    be restored onto the official sheet (and the ID is stored only hashed)."""
+
+    def test_backup_from_another_spreadsheet_is_refused(self):
+        from pokemon_box.restore import RestoreError
+        copy = decorated_legacy()
+        migrate(copy)
+        copy.spreadsheet_id = "TEMPORARYCOPYID123"
+        document = create_backup(copy, now=NOW)
+        self.assertNotIn("TEMPORARYCOPYID123", json.dumps(document, ensure_ascii=False))
+        official = decorated_legacy()
+        migrate(official)
+        official.spreadsheet_id = "OFFICIALSHEETID456"
+        with self.assertRaises(RestoreError):
+            plan_restore(official, document)
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaises(RestoreError):
+            restore(official, document, discard_changes=True, pre_restore_dir=Path(tmp))
+        copy_again = decorated_legacy()
+        migrate(copy_again)
+        copy_again.spreadsheet_id = "TEMPORARYCOPYID123"
+        self.assertEqual(plan_restore(copy_again, document)["changes"], [])
 
 
 class WorkflowGuardTests(unittest.TestCase):

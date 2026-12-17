@@ -157,7 +157,7 @@ def migrate(client, specs=SPECS) -> dict:
     before = {spec.sheet: _grid(client, tabs, spec.sheet) for spec in todo}
     structures = {s["properties"]["title"]: s for s in
                   client.get_structure([spec.sheet for spec in todo])["sheets"]}
-    structural, headings = [], []
+    structural = []
     for spec in todo:
         sid = tabs[spec.sheet]["sheetId"]
         header = [str(h) for h in before[spec.sheet][0]]
@@ -183,12 +183,13 @@ def migrate(client, specs=SPECS) -> dict:
         if not all(is_sheet_owned(h) for h in spec.own_headings) or len(header) != len(
                 spec.headers_v1):
             raise AssertionError("v2 layout definition")
-        headings.append({"range": f"'{spec.sheet}'!B1:{column_letter(groups)}1",
-                         "values": [spec.own_headings]})
-    client.batch_update(structural)
-    # Row 1 only: the new columns were inserted empty, so there is no
-    # operator formula to keep yet.
-    client.batch_update_values(headings)
+        # Row 1 only: the new columns were inserted empty, so there is no
+        # operator formula to keep yet.
+        structural.append({"updateCells": {
+            "start": {"sheetId": sid, "rowIndex": 0, "columnIndex": 1},
+            "rows": [{"values": [{"userEnteredValue": {"stringValue": h}}
+                                 for h in spec.own_headings]}],
+            "fields": "userEnteredValue"}})
     formats = []
     for spec in todo:
         sid = tabs[spec.sheet]["sheetId"]
@@ -217,7 +218,9 @@ def migrate(client, specs=SPECS) -> dict:
                                                                 "pattern": "#,##0"}}},
                 "fields": "userEnteredFormat.numberFormat"}},
             *comparison_rules(sid, spec, header)]
-    client.batch_update(formats)
+    # One batchUpdate: Sheets applies it all or nothing, so a failure can
+    # never leave a sheet half migrated (review finding 2).
+    client.batch_update(structural + formats)
 
     # Verification: v2 headings in the same store order, same rows, every
     # GitHub value unchanged under its heading, 当店買取 rows 2.. empty.

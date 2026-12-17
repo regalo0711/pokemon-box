@@ -11,7 +11,7 @@ only, never its formula) and the marker cell, so a restore can find and skip
 the columns; every other value, formula, input rule and conditional format
 inside them is dropped before anything is saved or compared.
 """
-from .sheet_schema import LOG_SHEET
+from .sheet_schema import LOG_SHEET, SPECS
 
 OWN_PREFIX = "当店買取"
 PRIVATE_MARKER = "当店買取設定"
@@ -35,9 +35,17 @@ def private_columns(name: str, header: list, column_count: int = 0,
                 return list(range(c, width))
         return []
     formulas = header_formulas or {}
-    return [c for c in range(width)
+    cols = {c for c in range(width)
             if _text(header[c] if c < len(header) else "").startswith(OWN_PREFIX)
-            or f'"{OWN_PREFIX}' in _text(formulas.get(c, ""))]
+            or f'"{OWN_PREFIX}' in _text(formulas.get(c, ""))}
+    # Belt and braces: on a sheet recognised as layout v2 the own-price
+    # positions (B, and C for two states) are private whatever they show.
+    for spec in SPECS:
+        if spec.sheet == name:
+            found = spec.layout_of([_text(h) for h in header])
+            if found and found[0] == "v2":
+                cols.update(range(1, 1 + len(spec.own_headings)))
+    return sorted(cols)
 
 
 def _intersects(grid_range: dict, columns: set[int]) -> bool:

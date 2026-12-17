@@ -421,8 +421,8 @@ class OwnHeadingErrorTests(unittest.TestCase):
                 broken[i] = "#ERROR!"
                 self.assertEqual(spec.layout_of(broken), ("v2", order), spec.sheet)
                 blank = list(header)
-                blank[i] = ""
-                self.assertEqual(spec.layout_of(blank), ("v2", order), spec.sheet)
+                blank[i] = ""          # e.g. a half-finished migration: not v2
+                self.assertIsNone(spec.layout_of(blank), spec.sheet)
 
     def test_github_heading_in_own_position_is_rejected(self):
         from pokemon_box.sheet_schema import SPECS, SHOPS
@@ -431,3 +431,25 @@ class OwnHeadingErrorTests(unittest.TestCase):
             header = list(spec.headers_for(order, "v2"))
             header[1] = header[-1]          # a GitHub heading where 当店買取 belongs
             self.assertIsNone(spec.layout_of(header), spec.sheet)
+
+
+class OwnHeadingTextTests(unittest.TestCase):
+    def test_arbitrary_text_in_own_position_is_not_v2(self):
+        """Review finding 1: only a 当店買取 heading or an error value is
+        accepted in the own positions, so a hand-typed heading cannot turn
+        the column into a public one that backups would keep."""
+        from pokemon_box.sheet_schema import SPECS, SHOPS
+        for spec in SPECS:
+            order = tuple(s.shop_id for s in SHOPS)
+            header = list(spec.headers_for(order, "v2"))
+            header[1] = "手入力価格"
+            self.assertIsNone(spec.layout_of(header), spec.sheet)
+
+    def test_error_heading_column_is_private(self):
+        from pokemon_box.private_area import private_columns
+        from pokemon_box.sheet_schema import SPECS, SHOPS
+        for spec in SPECS:
+            order = tuple(s.shop_id for s in SHOPS)
+            header = list(spec.headers_for(order, "v2"))
+            header[1] = "#REF!"
+            self.assertIn(1, private_columns(spec.sheet, header, len(header)), spec.sheet)

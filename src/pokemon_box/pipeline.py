@@ -1078,7 +1078,10 @@ def migrate_v2_from_backup(client, path: Path) -> dict:
     from .restore import compare
 
     backup = load_backup(path)
-    changed = compare(backup, create_backup(client)["backup"])
+    current = create_backup(client)["backup"]
+    if backup.get("target") and current.get("target") and backup["target"] != current["target"]:
+        raise BackupError("the backup was taken from a different spreadsheet; take a new backup")
+    changed = compare(backup, current)
     if changed:
         raise BackupError(f"sheet changed after the backup ({changed[:3]}); take a new backup")
     steps = migrate_v2(client)

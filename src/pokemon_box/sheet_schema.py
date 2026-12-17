@@ -31,6 +31,11 @@ def before_private(row1: list) -> list:
     return row1[:hits[0]] if hits else row1
 
 
+def _is_formula_error(text: str) -> bool:
+    """A Sheets error value shown by a broken formula (#REF!, #ERROR!, #N/A …)."""
+    return isinstance(text, str) and text.startswith("#") and len(text) <= 10
+
+
 def is_sheet_owned(header) -> bool:
     """True for a heading of a sheet-owned (formula) column."""
     return isinstance(header, str) and header.startswith(OWN_PRICE_PREFIX)
@@ -172,12 +177,12 @@ class ComparisonSpec:
         by_heading = {tuple(self.store_headings(shop)): shop.shop_id for shop in SHOPS}
         # The 当店買取 headings come from the sheet's own formula (B1/C1): a
         # formula error there (#ERROR!, #REF!) must not stop the market-price
-        # update, so their text is not checked — only that they are not
-        # GitHub headings.
+        # update.  Only a 当店買取 heading or an error value is accepted there
+        # (never arbitrary text, so backups can always tell the column is
+        # private).
         own = range(1, 1 + len(self.own_headings))
-        known = set(self.headers_for(tuple(s.shop_id for s in SHOPS), "v2"))
         if (len(header) > own.stop - 1
-                and all(header[i] not in known or is_sheet_owned(header[i]) for i in own)):
+                and all(is_sheet_owned(header[i]) or _is_formula_error(header[i]) for i in own)):
             v2_header = header[:1] + self.own_headings + header[own.stop:]
         else:
             v2_header = None
