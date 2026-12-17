@@ -156,12 +156,8 @@ class NeverWrittenTests(unittest.TestCase):
 
 
 class RestoreWithFormulaTests(unittest.TestCase):
-    @unittest.expectedFailure
     def test_restore_keeps_the_formula_intact(self):
-        """restore.py (owned by the confidentiality work, not this branch)
-        still writes the whole grid, so it lands in the 当店買取 spill range.
-        This turns into an unexpected success once restore skips those
-        columns (rows >= 2)."""
+        """restore must never write into the 当店買取 spill range (rows >= 2)."""
         from pokemon_box.backup import create_backup
         from pokemon_box.restore import restore
         client = with_formulas(five_sheets())
