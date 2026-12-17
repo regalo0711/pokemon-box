@@ -170,6 +170,17 @@ class ComparisonSpec:
         "v1" — or None if it is neither with the store blocks in some order."""
         header = [str(h) for h in header]
         by_heading = {tuple(self.store_headings(shop)): shop.shop_id for shop in SHOPS}
+        # The 当店買取 headings come from the sheet's own formula (B1/C1): a
+        # formula error there (#ERROR!, #REF!) must not stop the market-price
+        # update, so their text is not checked — only that they are not
+        # GitHub headings.
+        own = range(1, 1 + len(self.own_headings))
+        known = set(self.headers_for(tuple(s.shop_id for s in SHOPS), "v2"))
+        if (len(header) > own.stop - 1
+                and all(header[i] not in known or is_sheet_owned(header[i]) for i in own)):
+            v2_header = header[:1] + self.own_headings + header[own.stop:]
+        else:
+            v2_header = None
         for layout in ("v2", "v1"):
             first, width = self.store_block_of(layout)
             order = []
@@ -180,7 +191,8 @@ class ComparisonSpec:
                 order.append(by_heading[block])
             else:
                 order = tuple(order)
-                if len(set(order)) == len(SHOPS) and header == self.headers_for(order, layout):
+                candidate = v2_header if layout == "v2" else header
+                if len(set(order)) == len(SHOPS) and candidate == self.headers_for(order, layout):
                     return layout, order
         return None
 

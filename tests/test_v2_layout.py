@@ -406,3 +406,28 @@ class PrivateSettingsAreaTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OwnHeadingErrorTests(unittest.TestCase):
+    """A broken 当店買取 formula (error text in B1/C1) must not stop GitHub."""
+
+    def test_layout_still_recognised_with_error_in_own_heading(self):
+        from pokemon_box.sheet_schema import SPECS, SHOPS
+        for spec in SPECS:
+            order = tuple(s.shop_id for s in SHOPS)
+            header = list(spec.headers_for(order, "v2"))
+            for i in range(1, 1 + len(spec.own_headings)):
+                broken = list(header)
+                broken[i] = "#ERROR!"
+                self.assertEqual(spec.layout_of(broken), ("v2", order), spec.sheet)
+                blank = list(header)
+                blank[i] = ""
+                self.assertEqual(spec.layout_of(blank), ("v2", order), spec.sheet)
+
+    def test_github_heading_in_own_position_is_rejected(self):
+        from pokemon_box.sheet_schema import SPECS, SHOPS
+        for spec in SPECS:
+            order = tuple(s.shop_id for s in SHOPS)
+            header = list(spec.headers_for(order, "v2"))
+            header[1] = header[-1]          # a GitHub heading where 当店買取 belongs
+            self.assertIsNone(spec.layout_of(header), spec.sheet)

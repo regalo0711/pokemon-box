@@ -213,7 +213,7 @@ def apply_store_order(client, spec: ComparisonSpec, order: tuple[str, ...],
     _, after_rows = _grid(client, spec, {spec.sheet: props})
     after_header = [str(h) for h in after_rows[0]]
     problems = []
-    if after_header != spec.headers_for(order, layout):
+    if spec.layout_of(after_header) != (layout, tuple(order)):
         problems.append("headings")
     if _columns_by_heading(after_rows) != before:
         problems.append("values moved apart from their headings")

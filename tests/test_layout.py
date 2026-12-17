@@ -243,7 +243,9 @@ class WidthTests(unittest.TestCase):
                              if "updateDimensionProperties" in r))
 
     def test_unexpected_headings_change_nothing(self):
-        self.client.grids[SET_SPEC.sheet][0][1] = "別の見出し"
+        # Column C (first store price): B1 belongs to the sheet's own
+        # 当店買取 formula and its text is deliberately not checked.
+        self.client.grids[SET_SPEC.sheet][0][2] = "別の見出し"
         self.client.requests.clear()
         with self.assertRaises(ValueError):
             apply_layout(self.client)
