@@ -93,6 +93,16 @@ jobs:
           access_token_scopes: https://www.googleapis.com/auth/spreadsheets
           create_credentials_file: false
 
+      - name: Verify the temporary-copy target strictly (verification runs only)
+        if: ${{ inputs.test_spreadsheet_id != '' }}
+        env:
+          ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+          TEST_SPREADSHEET_ID: ${{ inputs.test_spreadsheet_id }}
+          OFFICIAL_SPREADSHEET_ID: ${{ vars.SPREADSHEET_ID }}
+          HISTORY_CONFIG: ${{ vars.HISTORY_SPREADSHEETS }}
+          PYTHONPATH: src:.
+        run: python3 -m pokemon_box.test_target
+
       - name: Read-only Google Sheets connection test
         env:
           ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
