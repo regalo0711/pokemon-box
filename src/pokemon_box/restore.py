@@ -20,6 +20,12 @@ to confirm the result equals the backup.
 Sheet-owned cells (``private_area``: 当店買取 columns, the 当店買取設定 area
 of 設定・ログ) are outside the restore: they are never listed, compared,
 written, cleared or deleted, whether the backup is format 1 or 2.
+
+A comparison column whose heading is blank (e.g. the 当店買取 formula in B1
+was deleted) is not recognised as sheet-owned, and its values are never in a
+backup.  ``plan_restore`` therefore reports how many of its cells are filled
+(``blank_heading_values``, counts only), and ``restore`` refuses while any are
+filled unless ``discard_changes`` is passed.
 """
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -27,6 +33,7 @@ from pathlib import Path
 from .backup import BackupError, create_backup, save_backup, verify_backup
 from .memory_sheets import SHEETS
 from .migration import DEFAULT_THRESHOLD
+from .private_area import blank_heading_columns
 from .sheet_schema import (COMPARISON_HEADERS, LOG_HEADERS, LOG_SHEET, SORT_SETTING_HEADER,
                            column_letter)
 from .shops import SHOPS
@@ -222,6 +229,7 @@ def plan_restore(client, document: dict) -> dict:
             raise RestoreError(f"{name} is a different tab than in the backup")
         plans[name] = _diff(name, current["sheets"][name], backup["sheets"][name])
     return {
+        "blank_heading_values": _blank_heading_values(client, current, plans),
         "backup_created_at": backup["created_at"],
         "backup_source": backup.get("source", {}),
         "delete_columns": {n: [column_letter(c) for c in p.delete_columns] for n, p in plans.items()},
@@ -233,6 +241,30 @@ def plan_restore(client, document: dict) -> dict:
         "sheets_added_after_backup": [n for n in current["sheets"] if n not in backup["sheets"]],
         "_plans": plans,
     }
+
+
+def _blank_heading_values(client, current: dict, plans: dict) -> list[dict]:
+    """Comparison columns whose row-1 heading is blank now (e.g. a deleted
+    当店買取 formula in B1) but that hold values below it.
+
+    Backups never store those values (they may be own prices), so a restore
+    would overwrite or delete them with no way back.  Only the number of
+    filled cells is returned — never a value."""
+    out = []
+    for name, sheet in current["sheets"].items():
+        header = sheet["values"][0] if sheet.get("values") else []
+        columns = blank_heading_columns(name, header, sheet["column_count"])
+        if not columns or sheet["row_count"] < 2:
+            continue
+        for c in columns:
+            letter = column_letter(c)
+            rows = client.get_values(f"'{name}'!{letter}2:{letter}{sheet['row_count']}") or []
+            filled = sum(1 for row in rows if row and not _blank(row[0]))
+            if filled:
+                deleted = name in plans and c in plans[name].delete_columns
+                out.append({"sheet": name, "column": letter, "filled_cells": filled,
+                            "action": "列ごと削除" if deleted else "空欄で上書き"})
+    return out
 
 
 def _runs(indices: list[int]) -> list[tuple[int, int]]:
@@ -252,6 +284,13 @@ def restore(client, document: dict, *, discard_changes: bool = False,
     if steps["changes"] and not discard_changes:
         raise RestoreError(f"{len(steps['changes'])} cells changed after the backup; "
                            "review them (restore-dry-run) and pass discard_changes")
+    lost = sum(item["filled_cells"] for item in steps["blank_heading_values"])
+    if lost and not discard_changes:
+        # Also when nothing else changed: these values are in no backup.
+        raise RestoreError(f"{lost} filled cells under a blank heading would be lost "
+                           "(not in any backup; e.g. own prices after B1 was cleared); "
+                           "put the heading/formula back or copy them away, review "
+                           "restore-dry-run, and pass discard_changes")
     if pre_restore_dir is not None:
         try:
             save_backup(create_backup(client), Path(pre_restore_dir) / "pre-restore.json")

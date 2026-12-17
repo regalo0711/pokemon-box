@@ -1095,7 +1095,14 @@ def _print_restore_plan(steps: dict) -> None:
     shown = {k: v for k, v in steps.items() if k != "_plans"}
     shown["changes_total"] = len(steps["changes"])
     shown["changes"] = steps["changes"][:200]
+    lost = steps.get("blank_heading_values", [])
+    shown["blank_heading_values_total"] = sum(item["filled_cells"] for item in lost)
     print(json.dumps(shown, ensure_ascii=False, indent=2, default=str))
+    for item in lost:  # counts and positions only, never a value
+        print(f"::warning title=復元で消える値::{item['sheet']} の {item['column']} 列は見出しが空欄で、"
+              f"{item['filled_cells']} 個の値が入っています（バックアップには保存されないため、"
+              f"復元すると{item['action']}され戻せません）。当店買取の数式を戻すか、値を別の場所へ"
+              "退避してから復元してください。")
 
 
 def main() -> int:

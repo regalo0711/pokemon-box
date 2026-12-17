@@ -335,3 +335,60 @@ class UnknownHeadingIsPrivateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
             path = save_backup(document, Path(tmp) / "b.json")
             self.assertEqual(check_backup_file(path), [])
+
+
+class BlankHeadingRestoreTests(unittest.TestCase):
+    """Review minor item (a): with B1 blank, values typed under it are in no
+    backup; restore-dry-run shows how many, and restore refuses without
+    discard_changes even when nothing else changed."""
+
+    def setup_blank_b1(self):
+        client = decorated_legacy()
+        migrate(client)
+        add_private_cells(client)
+        rows = client.grids[COMPARISON_SHEET]
+        rows[0][1] = ""  # the own formula/heading in B1 was deleted
+        document = create_backup(client, now=NOW)
+        return client, document, rows
+
+    def test_dry_run_counts_values_under_a_blank_heading_without_showing_them(self):
+        client, document, rows = self.setup_blank_b1()
+        filled = sum(1 for row in rows[1:] if row[1] not in ("", None))
+        self.assertGreater(filled, 0)
+        steps = plan_restore(client, document)
+        self.assertEqual(steps["changes"], [])
+        self.assertEqual(steps["blank_heading_values"], [
+            {"sheet": COMPARISON_SHEET, "column": "B", "filled_cells": filled,
+             "action": "空欄で上書き"}])
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            _print_restore_plan(steps)
+        text = out.getvalue()
+        assert_clean(self, text)
+        self.assertIn(f'"blank_heading_values_total": {filled}', text)
+        self.assertIn("::warning title=復元で消える値::", text)
+
+    def test_restore_refuses_without_discard_and_leaves_the_values(self):
+        client, document, rows = self.setup_blank_b1()
+        before = [row[1] for row in rows]
+        writes = len(client.writes)
+        from pokemon_box.restore import RestoreError
+        with self.assertRaisesRegex(RestoreError, "under a blank heading would be lost"):
+            restore(client, document)
+        self.assertEqual([row[1] for row in client.grids[COMPARISON_SHEET]], before)
+        self.assertEqual(len(client.writes), writes)
+
+    def test_restore_with_discard_goes_ahead_and_keeps_no_value_anywhere(self):
+        client, document, _ = self.setup_blank_b1()
+        with tempfile.TemporaryDirectory() as tmp:
+            result = restore(client, document, discard_changes=True, pre_restore_dir=Path(tmp))
+            for path in Path(tmp).rglob("*"):
+                assert_clean(self, path.read_text(encoding="utf-8"))
+        self.assertTrue(result["verified"])
+        assert_clean(self, json.dumps(result, ensure_ascii=False, default=str))
+
+    def test_no_count_when_the_heading_is_there(self):
+        client = decorated_legacy()
+        migrate(client)
+        add_private_cells(client)
+        document = create_backup(client, now=NOW)
+        self.assertEqual(plan_restore(client, document)["blank_heading_values"], [])
