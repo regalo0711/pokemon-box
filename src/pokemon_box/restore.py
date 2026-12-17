@@ -16,6 +16,10 @@ current state (when given a directory), then deletes the inserted columns and
 rows, rewrites values and formulas, conditional formats, hidden columns,
 frozen panes and data validation from the backup, and reads everything back
 to confirm the result equals the backup.
+
+Sheet-owned cells (``private_area``: 当店買取 columns, the 当店買取設定 area
+of 設定・ログ) are outside the restore: they are never listed, compared,
+written, cleared or deleted, whether the backup is format 1 or 2.
 """
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -142,7 +146,10 @@ def _diff(name: str, current: dict, backup: dict) -> SheetPlan:
         kept_cols = [positions[str(h)][0] for h in header]
     else:
         kept_cols = _align(current_header, header)  # insertions only
-    delete_cols = [c for c in range(current["column_count"]) if c not in kept_cols]
+    private_now = set(current.get("private_columns", []))
+    private_then = set(backup.get("private_columns", []))
+    delete_cols = [c for c in range(current["column_count"])
+                   if c not in kept_cols and c not in private_now]
 
     delete_rows: list[int] = []
     if name == LOG_SHEET:
@@ -165,6 +172,8 @@ def _diff(name: str, current: dict, backup: dict) -> SheetPlan:
     for r in range(len(rows)):
         for c in range(len(rows[r])):
             value = rows[r][c]
+            if c in private_now:
+                continue
             if _blank(value) or (r not in delete_rows and c not in delete_cols):
                 continue
             # Cell in an inserted row or column: only migration output is expected.
@@ -174,6 +183,8 @@ def _diff(name: str, current: dict, backup: dict) -> SheetPlan:
                    _cell(rows, 0, c))
     for i, r in enumerate(kept_rows):
         for j, c in enumerate(kept_cols):
+            if c in private_now or j in private_then:
+                continue
             before, after = _cell(original, i, j), _cell(rows, r, c)
             if _blank(before) and _blank(after) or before == after:
                 continue
@@ -273,10 +284,17 @@ def restore(client, document: dict, *, discard_changes: bool = False,
             client.batch_update(moves)
 
     meta = {s["properties"]["title"]: s["properties"] for s in client.metadata()["sheets"]}
+    # Sheet-owned columns as they sit now (after the structural steps).
+    placed = create_backup(client)["backup"]["sheets"]
+    private = {name: set(placed[name].get("private_columns", []))
+               | set(backup["sheets"][name].get("private_columns", []))
+               for name in backup["sheets"]}
     for name in backup["sheets"]:
         sheet = backup["sheets"][name]
         sid = meta[name]["sheetId"]
         grid = meta[name]["gridProperties"]
+        # Own columns added right of the backed-up grid stay; they are not "larger".
+        extra = sum(1 for c in private[name] if c >= sheet["column_count"])
         requests = []
         if grid["rowCount"] < sheet["row_count"]:
             requests.append({"appendDimension": {"sheetId": sid, "dimension": "ROWS",
@@ -286,7 +304,8 @@ def restore(client, document: dict, *, discard_changes: bool = False,
                                                  "length": sheet["column_count"] - grid["columnCount"]}})
         if requests:
             client.batch_update(requests)
-        if grid["rowCount"] > sheet["row_count"] or grid["columnCount"] > sheet["column_count"]:
+        if (grid["rowCount"] > sheet["row_count"]
+                or grid["columnCount"] - extra > sheet["column_count"]):
             raise RestoreError(f"{name} is larger than the backup after removing inserted cells")
 
     # 2. Values (RAW) over the whole backed-up grid, then formulas.
@@ -299,9 +318,18 @@ def restore(client, document: dict, *, discard_changes: bool = False,
         for key in sheet["formulas"]:
             r, c = map(int, key.split(","))
             rows[r][c] = ""
-        data.append({"range": f"'{name}'!A1:{last}{sheet['row_count']}", "values": rows})
+        skip = private[name]
+        if not skip:
+            data.append({"range": f"'{name}'!A1:{last}{sheet['row_count']}", "values": rows})
+        for start, end in (_runs([c for c in range(sheet["column_count"]) if c not in skip])
+                           if skip else []):
+            data.append({"range": f"'{name}'!{column_letter(start)}1:"
+                                  f"{column_letter(end - 1)}{sheet['row_count']}",
+                         "values": [row[start:end] for row in rows]})
         for key, formula in sheet["formulas"].items():
             r, c = map(int, key.split(","))
+            if c in skip:
+                continue
             formulas.append({"range": f"'{name}'!{column_letter(c)}{r + 1}", "values": [[formula]]})
     client.batch_update_values(data)
     if formulas:
@@ -313,18 +341,28 @@ def restore(client, document: dict, *, discard_changes: bool = False,
     for name in backup["sheets"]:
         sheet, now = backup["sheets"][name], current["sheets"][name]
         sid = sheet["sheet_id"]
-        for _ in now["conditional_formats"]:
-            requests.append({"deleteConditionalFormatRule": {"sheetId": sid, "index": 0}})
+        kept_rules = now.get("private_conditional_format_indices", [])
+        if not kept_rules:
+            for _ in now["conditional_formats"]:
+                requests.append({"deleteConditionalFormatRule": {"sheetId": sid, "index": 0}})
+        else:  # leave the rules on sheet-owned columns where they are
+            total = len(now["conditional_formats"]) + len(kept_rules)
+            for index in sorted(set(range(total)) - set(kept_rules), reverse=True):
+                requests.append({"deleteConditionalFormatRule": {"sheetId": sid, "index": index}})
         for index, rule in enumerate(sheet["conditional_formats"]):
             requests.append({"addConditionalFormatRule": {"index": index, "rule": rule}})
         for dimension, key, count in (("COLUMNS", "hidden_columns", sheet["column_count"]),
                                       ("ROWS", "hidden_rows", sheet["row_count"])):
-            if sorted(now[key]) == sorted(sheet[key]):
+            skip = private[name] if dimension == "COLUMNS" else set()
+            if (sorted(c for c in now[key] if c not in skip)
+                    == sorted(c for c in sheet[key] if c not in skip)):
                 continue
-            requests.append({"updateDimensionProperties": {
-                "range": {"sheetId": sid, "dimension": dimension, "startIndex": 0, "endIndex": count},
-                "properties": {"hiddenByUser": False}, "fields": "hiddenByUser"}})
-            for start, end in _runs(sheet[key]):
+            for start, end in _runs([i for i in range(count) if i not in skip]):
+                requests.append({"updateDimensionProperties": {
+                    "range": {"sheetId": sid, "dimension": dimension,
+                              "startIndex": start, "endIndex": end},
+                    "properties": {"hiddenByUser": False}, "fields": "hiddenByUser"}})
+            for start, end in _runs([i for i in sheet[key] if i not in skip]):
                 requests.append({"updateDimensionProperties": {
                     "range": {"sheetId": sid, "dimension": dimension, "startIndex": start, "endIndex": end},
                     "properties": {"hiddenByUser": True}, "fields": "hiddenByUser"}})
@@ -386,7 +424,16 @@ def compare(expected: dict, actual: dict) -> list[str]:
             problems.append(f"{name}: missing")
             continue
         e, a = expected["sheets"][name], actual["sheets"][name]
+        private = set(e.get("private_columns", [])) | set(a.get("private_columns", []))
+        # Own columns appended right of the expected grid are not a difference.
+        extra = sum(1 for c in a.get("private_columns", [])
+                    if c >= e["column_count"] and c not in e.get("private_columns", []))
         ev, av = _trim(e["values"]), _trim(a["values"])
+        for rows in (ev, av):
+            for row in rows:
+                for c in private:
+                    if c < len(row):
+                        row[c] = ""
         for key in set(e["formulas"]):  # computed values may differ; formulas must not
             r, c = map(int, key.split(","))
             for rows in (ev, av):
@@ -394,8 +441,13 @@ def compare(expected: dict, actual: dict) -> list[str]:
                     rows[r][c] = ""
         if _trim(ev) != _trim(av):
             problems.append(f"{name}: values")
-        for key in ("formulas", "row_count", "column_count", "frozen_rows", "frozen_columns",
-                    "hidden_columns", "hidden_rows", "conditional_formats", "data_validation",
+        if e["column_count"] != a["column_count"] - extra:
+            problems.append(f"{name}: column_count")
+        if ([c for c in e["hidden_columns"] if c not in private]
+                != [c for c in a["hidden_columns"] if c not in private]):
+            problems.append(f"{name}: hidden_columns")
+        for key in ("formulas", "row_count", "frozen_rows", "frozen_columns",
+                    "hidden_rows", "conditional_formats", "data_validation",
                     "merges", "protected_ranges"):
             if e[key] != a[key]:
                 problems.append(f"{name}: {key}")
