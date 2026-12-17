@@ -41,6 +41,10 @@ on:
         description: 'dry-run only: also run the official new-product check now (even with 新商品検知 OFF) and show the 商品マスタ registration plan in the run summary. Writes nothing'
         type: boolean
         default: false
+      test_spreadsheet_id:
+        description: 'Verification only: ID of a restricted TEMPORARY COPY of the official spreadsheet to use instead of the official one (shared with the service account). The price history is not written while this is set. Leave empty for normal operation'
+        type: string
+        default: ''
       import_staging_sheet:
         description: 'history-import modes: ID of a restricted staging spreadsheet of local- history rows (made by pokemon_box.history_staging, shared with the service account as viewer)'
         type: string
@@ -70,6 +74,12 @@ jobs:
       - name: Record the job start time
         run: echo "JOB_STARTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
 
+      - name: Mark a verification run on a temporary copy
+        if: ${{ inputs.test_spreadsheet_id != '' }}
+        run: |
+          echo "::notice title=検証用の一時コピー::正式シートではなく一時コピーに対して実行しています（価格履歴は書きません）"
+          echo "## 検証用の一時コピーに対する実行（正式シートは対象外、価格履歴は書かない）" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Check out repository
         uses: actions/checkout@v5
 
@@ -86,7 +96,7 @@ jobs:
       - name: Read-only Google Sheets connection test
         env:
           ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
-          SPREADSHEET_ID: ${{ vars.SPREADSHEET_ID }}
+          SPREADSHEET_ID: ${{ inputs.test_spreadsheet_id || vars.SPREADSHEET_ID }}
           PYTHONPATH: src:.
         run: |
           python3 - <<'PY'
@@ -127,7 +137,7 @@ jobs:
         if: ${{ inputs.publish_homura }}
         env:
           ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
-          SPREADSHEET_ID: ${{ vars.SPREADSHEET_ID }}
+          SPREADSHEET_ID: ${{ inputs.test_spreadsheet_id || vars.SPREADSHEET_ID }}
           PYTHONPATH: src:.
         run: python3 -m pokemon_box.pipeline --mode publish --only homura
 
@@ -135,7 +145,7 @@ jobs:
         if: ${{ (env.STORE_MODE == 'migrate' || env.STORE_MODE == 'migrate-v2' || env.STORE_MODE == 'add-category-sheets' || env.STORE_MODE == 'add-store-order' || env.STORE_MODE == 'backup-only' || env.STORE_MODE == 'add-official-settings') && !inputs.publish_homura }}
         env:
           ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
-          SPREADSHEET_ID: ${{ vars.SPREADSHEET_ID }}
+          SPREADSHEET_ID: ${{ inputs.test_spreadsheet_id || vars.SPREADSHEET_ID }}
           PYTHONPATH: src:.
         run: python3 -m pokemon_box.pipeline --mode backup --backup-dir backups
 
@@ -191,9 +201,9 @@ jobs:
         if: ${{ env.STORE_MODE != 'none' && !inputs.publish_homura }}
         env:
           ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
-          SPREADSHEET_ID: ${{ vars.SPREADSHEET_ID }}
+          SPREADSHEET_ID: ${{ inputs.test_spreadsheet_id || vars.SPREADSHEET_ID }}
           # 価格履歴の保存先（半期ごとの別ファイル）: {"2026下期": "<ID>", ...}
-          HISTORY_SPREADSHEETS: ${{ vars.HISTORY_SPREADSHEETS }}
+          HISTORY_SPREADSHEETS: ${{ inputs.test_spreadsheet_id == '' && vars.HISTORY_SPREADSHEETS || '' }}
           PYTHONPATH: src:.
           DISCARD: ${{ inputs.discard_changes }}
           IMPORT_RUN_IDS: ${{ inputs.import_run_ids }}
@@ -310,7 +320,7 @@ jobs:
         if: ${{ inputs.sort_only && !inputs.publish_homura && env.STORE_MODE == 'none' }}
         env:
           ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
-          SPREADSHEET_ID: ${{ vars.SPREADSHEET_ID }}
+          SPREADSHEET_ID: ${{ inputs.test_spreadsheet_id || vars.SPREADSHEET_ID }}
           PYTHONPATH: src:.
         # 価格は取得しない。店舗表示順（設定・ログK列）と商品の表示順を、
         # 存在する比較シート（BOX・ポケカセット・ワンピBOX）すべてに反映する
