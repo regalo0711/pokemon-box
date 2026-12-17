@@ -33,7 +33,11 @@ def before_private(row1: list) -> list:
 
 def _is_formula_error(text: str) -> bool:
     """A Sheets error value shown by a broken formula (#REF!, #ERROR!, #N/A …)."""
-    return isinstance(text, str) and text.startswith("#") and len(text) <= 10
+    return isinstance(text, str) and text.strip() in _SHEETS_ERRORS
+
+
+_SHEETS_ERRORS = {"#REF!", "#ERROR!", "#N/A", "#VALUE!", "#NAME?", "#DIV/0!",
+                  "#NUM!", "#NULL!", "#SPILL!", "#CALC!", "#LOADING..."}
 
 
 def is_sheet_owned(header) -> bool:

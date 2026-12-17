@@ -89,7 +89,8 @@ def assert_clean(test, text):
 
 class PrivateColumnsTests(unittest.TestCase):
     def test_detection(self):
-        self.assertEqual(private_columns(COMPARISON_SHEET, ["商品名", "当店買取・未開封", "x"]), [1])
+        self.assertEqual(private_columns(COMPARISON_SHEET, ["商品名", "当店買取・未開封", "x"]), [1, 2])
+        self.assertEqual(private_columns(COMPARISON_SHEET, ["商品名", "当店買取・未開封", "商品ID"]), [1])
         self.assertEqual(private_columns(COMPARISON_SHEET, ["商品名", "#REF!"], 2,
                                          {1: OWN_FORMULA}), [1])
         self.assertEqual(private_columns(LOG_SHEET, ["店舗名", "", PRIVATE_MARKER], 6), [2, 3, 4, 5])
@@ -290,3 +291,47 @@ class WorkflowGuardTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class UnknownHeadingIsPrivateTests(unittest.TestCase):
+    """Review 1': a hand-typed or blank heading over own prices is private."""
+
+    def test_unknown_or_blank_heading_columns_are_private(self):
+        from pokemon_box.sheet_schema import BOX_SPEC, SHOPS
+        order = tuple(s.shop_id for s in SHOPS)
+        header = list(BOX_SPEC.headers_for(order, "v2"))
+        from pokemon_box.private_area import blank_heading_columns
+        for text in ("手入力価格", "", "#手入力"):
+            h = list(header)
+            h[1] = text
+            hidden = (set(private_columns(COMPARISON_SHEET, h, len(h)))
+                      | set(blank_heading_columns(COMPARISON_SHEET, h, len(h))))
+            self.assertIn(1, hidden, repr(text))
+            self.assertNotIn(0, private_columns(COMPARISON_SHEET, h, len(h)))
+            self.assertNotIn(3, private_columns(COMPARISON_SHEET, h, len(h)))
+
+    def test_backup_with_hand_typed_heading_drops_its_values(self):
+        client = decorated_legacy()
+        migrate(client)
+        add_private_cells(client)
+        client.grids[COMPARISON_SHEET][0][1] = "手入力価格"
+        client.grids[COMPARISON_SHEET][0][2] = ""
+        document = create_backup(client, now=NOW)
+        assert_clean(self, json.dumps(document, ensure_ascii=False))
+        self.assertNotIn("987654", json.dumps(document))
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            path = save_backup(document, Path(tmp) / "b.json")
+            self.assertEqual(check_backup_file(path), [])
+
+    def test_backup_while_b1_shows_an_error_passes_the_upload_check(self):
+        """Review finding 8: a backup taken while the own formula shows #REF!
+        must not fail the pre-upload check (and must not leak)."""
+        client = decorated_legacy()
+        migrate(client)
+        add_private_cells(client, own_heading_as_value=False)
+        client.grids[COMPARISON_SHEET][0][1] = "#REF!"
+        document = create_backup(client, now=NOW)
+        assert_clean(self, json.dumps(document, ensure_ascii=False))
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            path = save_backup(document, Path(tmp) / "b.json")
+            self.assertEqual(check_backup_file(path), [])

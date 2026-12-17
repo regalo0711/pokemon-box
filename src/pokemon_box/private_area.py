@@ -38,14 +38,30 @@ def private_columns(name: str, header: list, column_count: int = 0,
     cols = {c for c in range(width)
             if _text(header[c] if c < len(header) else "").startswith(OWN_PREFIX)
             or f'"{OWN_PREFIX}' in _text(formulas.get(c, ""))}
-    # Belt and braces: on a sheet recognised as layout v2 the own-price
-    # positions (B, and C for two states) are private whatever they show.
+    # Comparison sheets: every column except A whose heading is not one
+    # GitHub writes (the same rule as export.writable_columns) is private —
+    # a hand-typed or blank heading over own prices included (review 1').
     for spec in SPECS:
         if spec.sheet == name:
-            found = spec.layout_of([_text(h) for h in header])
-            if found and found[0] == "v2":
-                cols.update(range(1, 1 + len(spec.own_headings)))
+            from .migration import LEGACY_COMPARISON_HEADERS  # (no import cycle at load)
+            known = (set(spec.columns.values()) | spec.legacy_headings
+                     | set(spec.headers_v1) | set(LEGACY_COMPARISON_HEADERS))
+            known = {h for h in known if not h.startswith(OWN_PREFIX)}
+            cols.update(c for c in range(1, width)
+                        if _text(header[c] if c < len(header) else "") not in known
+                        and _text(header[c] if c < len(header) else ""))
     return sorted(cols)
+
+
+def blank_heading_columns(name: str, header: list, column_count: int = 0) -> list[int]:
+    """Comparison-sheet columns (not A) with an empty heading.  GitHub never
+    leaves a heading empty, so their values are never saved in a backup (a
+    deleted B1 formula over own prices must not leak); restore still treats
+    them as ordinary columns, e.g. ones a failed migration inserted."""
+    if not any(spec.sheet == name for spec in SPECS):
+        return []
+    width = max(column_count, len(header))
+    return [c for c in range(1, width) if not _text(header[c] if c < len(header) else "")]
 
 
 def _intersects(grid_range: dict, columns: set[int]) -> bool:
@@ -74,23 +90,28 @@ def redact_sheet(name: str, sheet: dict) -> dict:
                      if any(_intersects(r, colset) for r in rule.get("ranges", []))]
     out["conditional_formats"] = [r for i, r in enumerate(rules) if i not in private_rules]
     out["private_conditional_format_indices"] = private_rules
-    if not cols:
+    if not cols and not blank_heading_columns(name, header, sheet.get("column_count", 0)):
         return out
     if name == LOG_SHEET:
         keep_header = {cols[0]}  # only the marker cell itself
     else:  # the heading text (never the formula), so headings still map columns
         keep_header = {c for c in cols
                        if _text(header[c] if c < len(header) else "").startswith(OWN_PREFIX)}
+    blanks = blank_heading_columns(name, header, sheet.get("column_count", 0))
     redacted = []
     for r, row in enumerate(values):
         row = list(row)
         for c in cols:
             if c < len(row) and not (r == 0 and c in keep_header):
                 row[c] = ""
+        for c in blanks:
+            if c < len(row):
+                row[c] = ""
         redacted.append(row)
     out["values"] = redacted
+    dropped = colset | set(blanks)
     out["formulas"] = {k: f for k, f in sheet.get("formulas", {}).items()
-                       if int(k.split(",")[1]) not in colset}
+                       if int(k.split(",")[1]) not in dropped}
     out["data_validation"] = {k: v for k, v in sheet.get("data_validation", {}).items()
                               if int(k.split(",")[1]) not in colset}
     return out
@@ -109,10 +130,11 @@ def check_backup_file(path) -> list[str]:
             continue
         values = sheet.get("values") or []
         header = list(values[0]) if values else []
-        cols = set(private_columns(name, header, sheet.get("column_count", 0)))
-        if not cols >= set(sheet["private_columns"]):
-            problems.append(f"{name}: private columns changed")
-        cols |= set(sheet["private_columns"])
+        # Union with what was stored: a heading redacted at save time (e.g.
+        # #REF! over an own column) is blank now (review finding 8).
+        cols = (set(private_columns(name, header, sheet.get("column_count", 0)))
+                | set(sheet["private_columns"])
+                | set(blank_heading_columns(name, header, sheet.get("column_count", 0))))
         for r, row in enumerate(values[1:], start=1):
             if any(c < len(row) and _text(row[c]) for c in cols):
                 problems.append(f"{name}: row {r + 1} holds a private value")
