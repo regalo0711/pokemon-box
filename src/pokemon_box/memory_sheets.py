@@ -4,7 +4,11 @@ It applies value writes and the structural requests used by migration and
 restore (insert/append/delete rows and columns, hidden columns, frozen
 panes, conditional formats, data validation) so a whole run can be
 rehearsed against a copy of the live workbook without writing to it.
-Formulas are stored as strings starting with "=" and are not evaluated.
+Formulas are stored as strings starting with "=" and are not evaluated,
+except the sheet-owned array formulas a test installs with
+``add_array_formula``: like a Google Sheets array formula in row 1, its
+values fill rows 2.. of its column, and any value written into that spill
+range breaks it (#REF!) and is recorded in ``spill_collisions``.
 """
 import copy
 import re
@@ -64,6 +68,9 @@ class MemorySheets:
         self.requests: list[dict] = []
         self.fail_after_batches = fail_after_batches  # simulate a mid-run outage
         self.title = "dry-run"
+        # {sheet: {heading: compute(header, row) -> value}} (see add_array_formula)
+        self.array_formulas: dict[str, dict[str, object]] = {}
+        self.spill_collisions: list[str] = []
 
     @classmethod
     def from_backup(cls, body: dict) -> "MemorySheets":
@@ -94,6 +101,42 @@ class MemorySheets:
                 "widths": {c: w for c, w in enumerate(sheet.get("column_widths") or [])
                            if w is not None and w != DEFAULT_WIDTH}}
         return client
+
+    # --- sheet-owned array formulas (tests) ----------------------------------
+    def add_array_formula(self, name: str, heading: str, compute) -> None:
+        """Install a row-1 array formula whose header value is ``heading``
+        (found by heading, so it follows inserted/moved columns) and whose
+        value in each row >= 2 is ``compute(header, row)``."""
+        if heading not in [str(h) for h in self.grids[name][0]]:
+            raise ValueError(f"no column {heading} in {name}")
+        self.array_formulas.setdefault(name, {})[heading] = compute
+        self.recalc()
+
+    def _spill_columns(self, name: str) -> dict[int, str]:
+        header = [str(h) for h in self.grids[name][0]] if self.grids.get(name) else []
+        return {c: h for c, h in enumerate(header) if h in self.array_formulas.get(name, {})}
+
+    def recalc(self) -> None:
+        """Recompute every intact array formula (rows 2.. up to the last
+        non-blank row of the other columns); a broken one shows #REF!."""
+        for name in list(self.array_formulas):
+            grid = self.grids[name]
+            spill = self._spill_columns(name)
+            if not spill:
+                continue
+            header = [str(h) for h in grid[0]]
+            last = max((r for r, row in enumerate(grid) if any(
+                v not in ("", None) for c, v in enumerate(row) if c not in spill)), default=0)
+            for r in range(1, len(grid)):
+                row = grid[r]
+                row += [""] * (len(header) - len(row))
+                for c, heading in spill.items():
+                    row[c] = self.array_formulas[name][heading](header, row) if r <= last else ""
+
+    def _collides(self, sheet: str, r1: int, c1: int, values: list[list[object]]) -> bool:
+        spill = self._spill_columns(sheet)
+        return any(r1 + i >= 1 and c1 + j in spill
+                   for i, vals in enumerate(values) for j in range(len(vals)))
 
     def column_width(self, name: str, column: int) -> int:
         return self.meta[name]["widths"].get(column, DEFAULT_WIDTH)
@@ -138,6 +181,7 @@ class MemorySheets:
                                    "frozenColumnCount": frozen_cols}}
 
     def get_values(self, range_a1: str, render: str = "UNFORMATTED_VALUE") -> list[list[object]]:
+        self.recalc()
         sheet, r1, c1, r2, c2 = _parse_range(range_a1)
         grid = self.grids[sheet]
         r2 = len(grid) - 1 if r2 is None else r2
@@ -187,6 +231,12 @@ class MemorySheets:
     def _write(self, range_a1: str, values: list[list[object]]) -> None:
         sheet, r1, c1, _, _ = _parse_range(range_a1)
         grid = self.grids[sheet]
+        if self._collides(sheet, r1, c1, values):
+            # Like Sheets: a value in the spill range breaks the array formula.
+            self.spill_collisions.append(range_a1)
+            for c, heading in self._spill_columns(sheet).items():
+                if any(r1 + i >= 1 and c1 <= c < c1 + len(v) for i, v in enumerate(values)):
+                    self.array_formulas[sheet][heading] = lambda header, row: "#REF!"
         for i, vals in enumerate(values):
             while len(grid) <= r1 + i:
                 grid.append([])

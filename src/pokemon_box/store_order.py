@@ -26,7 +26,7 @@ from __future__ import annotations
 import re
 
 from .sheet_logging import LAST_ROW, read_layout
-from .sheet_schema import (LOG_SHEET, SPECS, ComparisonSpec, column_letter, is_sheet_owned,
+from .sheet_schema import (LOG_PUBLIC_LAST_COLUMN, LOG_SHEET, SPECS, ComparisonSpec, column_letter, is_sheet_owned,
                            shop_key)
 from .shops import SHOPS
 
@@ -68,7 +68,7 @@ def read_store_order(client) -> dict:
     ``order`` is None when the setting is absent or invalid: the caller then
     leaves every sheet in its current order."""
     # One read: the store rows (A:J), 店舗表示順 (K) and the log heading.
-    rows = client.get_values(f"'{LOG_SHEET}'!A1:Z{LAST_ROW}")
+    rows = client.get_values(f"'{LOG_SHEET}'!A1:{LOG_PUBLIC_LAST_COLUMN}{LAST_ROW}")
     layout = read_layout(client, rows)
     column = _setting_column(rows[0] if rows else [])
     if column is None:
@@ -108,7 +108,7 @@ def add_store_order_setting(client, order=CURRENT_ORDER) -> dict:
     Only empty cells are written; an existing setting is left as it is."""
     layout = read_layout(client)
     last = layout["log_row"] - 1
-    rows = client.get_values(f"'{LOG_SHEET}'!A1:Z{last}")
+    rows = client.get_values(f"'{LOG_SHEET}'!A1:{LOG_PUBLIC_LAST_COLUMN}{last}")
     existing = _setting_column(rows[0] if rows else [])
     if existing is not None:
         return {"added": False, "column": column_letter(existing)}

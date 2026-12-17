@@ -39,7 +39,7 @@ from typing import Callable
 
 from . import master_registry
 from .sheet_logging import LAST_ROW, _log_header_row
-from .sheet_schema import LOG_SHEET, MASTER_SHEET, column_letter, product_label
+from .sheet_schema import LOG_PUBLIC_LAST_COLUMN, LOG_SHEET, MASTER_SHEET, before_private, column_letter, product_label
 from .shops import SHOP_BY_ID
 
 JST = timezone(timedelta(hours=9))
@@ -695,9 +695,11 @@ def add_settings(client) -> dict:
     - Nothing to do → no write at all.
     The result lists every cell written or cleared, for the caller's check."""
     from .sheet_logging import read_layout
-    rows = client.get_values(f"'{LOG_SHEET}'!A1:Z{LAST_ROW}")
+    rows = client.get_values(f"'{LOG_SHEET}'!A1:{LOG_PUBLIC_LAST_COLUMN}{LAST_ROW}")
     layout = read_layout(client, rows)
-    row1 = [str(v).strip() for v in (rows[0] if rows else [])]
+    # The private 当店買取設定 area (its marker cell and everything right of
+    # it) is never read, checked or written here.
+    row1 = [str(v).strip() for v in before_private(rows[0] if rows else [])]
     for header, _, _ in SETTING_CELLS:
         if row1.count(header) > 1:
             raise ValueError(f"「{header}」の見出しが1行目に{row1.count(header)}つあります。手で1つにしてください")
@@ -740,8 +742,8 @@ def add_settings(client) -> dict:
         client.batch_update_values(data)
     changed = bool(data or stray or columns_added)
     if changed:
-        check = client.get_values(f"'{LOG_SHEET}'!A1:Z1")
-        row = [str(v).strip() for v in (check[0] if check else [])]
+        check = client.get_values(f"'{LOG_SHEET}'!A1:{LOG_PUBLIC_LAST_COLUMN}1")
+        row = [str(v).strip() for v in before_private(check[0] if check else [])]
         sw = switches(row)
         added = {h for h, _, _ in missing}
         expected = (False if DETECT_HEADER in added else before.detect,
@@ -749,7 +751,11 @@ def add_settings(client) -> dict:
                     [] if APPROVAL_HEADER in added else before.approved)
         if (not all(h in row for h, _, _ in SETTING_CELLS)
                 or (sw.detect, sw.register, sw.approved) != expected):
-            raise RuntimeError(f"settings read-back differs: {check}")
+            # Name only the settings, never echo the row (no other cell value).
+            missing_now = [h for h, _, _ in SETTING_CELLS if h not in row]
+            raise RuntimeError(f"settings read-back differs: missing {missing_now}, "
+                               f"read {(sw.detect, sw.register, sw.approved)} "
+                               f"expected {expected}")
         if any(k in _validation_cells(client) for k in stray):
             raise RuntimeError("copied input rules are still on the settings cells")
     return {"added": bool(missing), "settings_added": [h for h, _, _ in missing],

@@ -18,7 +18,7 @@ changed.  Running it again on a migrated workbook does nothing.
 """
 import re
 
-from .sheet_schema import (BOX_SPEC, COMPARISON_COLUMNS_V1 as COMPARISON_COLUMNS,
+from .sheet_schema import (LOG_PUBLIC_LAST_COLUMN, BOX_SPEC, COMPARISON_COLUMNS_V1 as COMPARISON_COLUMNS,
                            COMPARISON_HEADERS_V1 as COMPARISON_HEADERS, COMPARISON_SHEET,
                            LEGACY_SETTINGS_HEADERS, LOG_HEADERS, LOG_SHEET, MIN_COLUMN_WIDTHS,
                            SETTINGS_HEADERS, VISIBLE_COMPARISON_COUNT_V1 as VISIBLE_COMPARISON_COUNT,
@@ -48,8 +48,10 @@ def _tabs(client) -> dict:
 
 def _grid(client, tabs, name) -> list[list[object]]:
     props = tabs[name]["gridProperties"]
-    return client.get_values(f"'{name}'!A1:{column_letter(props['columnCount'] - 1)}"
-                             f"{props['rowCount']}")
+    # 設定・ログ: never past column U (the private 当店買取設定 area is V..).
+    last = (LOG_PUBLIC_LAST_COLUMN if name == LOG_SHEET and props["columnCount"] > 21
+            else column_letter(props["columnCount"] - 1))
+    return client.get_values(f"'{name}'!A1:{last}{props['rowCount']}")
 
 
 def _by_heading(rows: list[list[object]]) -> list[dict[str, object]]:
@@ -137,6 +139,11 @@ def plan(client) -> dict:
     slots = (log_row + insert_rows) - 3  # rows 2 .. (log row - 2); one blank spacer
     if occupied + len(missing) > slots:
         raise ValueError("not enough free store rows above the run log")
+    if (settings_columns or insert_rows) and \
+            tabs[LOG_SHEET]["gridProperties"]["columnCount"] > 21:
+        # Inserting rows or columns would shift the private area right of U.
+        raise ValueError("設定・ログ has columns right of U (private area): rows/columns "
+                         "are not inserted automatically; not changed")
     return {"comparison": comparison_step, "settings_columns": settings_columns,
             "log_row": log_row, "insert_rows": insert_rows,
             "new_store_rows": [s.label for s in missing],
@@ -264,7 +271,7 @@ def migrate(client, *, enable_stores: tuple[str, ...] = ()) -> dict:
         if old.get("店舗") and any(new_stores[old["店舗"]].get(h, "") != v
                                    for h, v in old.items() if h in SETTINGS_HEADERS):
             raise RuntimeError(f"store settings changed: {old['店舗']}")
-    if "表示順" not in [str(v) for v in client.get_values(f"'{LOG_SHEET}'!A1:Z1")[0]]:
+    if "表示順" not in [str(v) for v in client.get_values(f"'{LOG_SHEET}'!A1:{LOG_PUBLIC_LAST_COLUMN}1")[0]]:
         raise RuntimeError("表示順 setting lost")
     new_log = after_settings[_log_row(after_settings) - 1:]
     if [r[:6] for r in new_log] != [r[:6] for r in before_logs]:

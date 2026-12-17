@@ -18,6 +18,17 @@ OWN_PRICE_PREFIX = "当店買取"
 # 設定・ログ row 1: the cell with this text and everything right of it is the
 # private own-buyback area (never written, backed up or published).
 LOG_PRIVATE_MARKER = "当店買取設定"
+# GitHub reads 設定・ログ only up to column U (U stays empty; the private area
+# starts at V1), so private values are never fetched, logged or echoed.
+LOG_PUBLIC_LAST_COLUMN = "U"
+
+
+def before_private(row1: list) -> list:
+    """設定・ログ row 1 without the private area (the 当店買取設定 cell and
+    everything right of it)."""
+    row1 = list(row1)
+    hits = [c for c, v in enumerate(row1) if str(v).strip() == LOG_PRIVATE_MARKER]
+    return row1[:hits[0]] if hits else row1
 
 
 def is_sheet_owned(header) -> bool:

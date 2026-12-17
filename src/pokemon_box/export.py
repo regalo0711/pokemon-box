@@ -19,7 +19,7 @@ from .models import (FetchStatus, PriceGroup, PriceRecord, comparison_condition,
                      output_group)
 from .normalize import loose_match_key, normalize_condition, normalize_name
 from .safety import validate_batch
-from .sheet_schema import (BOX_SPEC, COMPARISON_COLUMNS, COMPARISON_SHEET, LOG_SHEET,
+from .sheet_schema import (LOG_PUBLIC_LAST_COLUMN, BOX_SPEC, COMPARISON_COLUMNS, COMPARISON_SHEET, LOG_SHEET,
                            MASTER_COLUMNS, MASTER_SHEET, SORT_OPTIONS,
                            SORT_SETTING_HEADER, column_letter, display_time,
                            header_index, product_label, published_display_name,
@@ -307,7 +307,7 @@ def _entry(record: PriceRecord, label: str, *, product_id: str = "", match: str,
             "compared": compared, "reason": reason}
 
 
-SORT_SETTING_RANGE = f"'{LOG_SHEET}'!A1:Z1"
+SORT_SETTING_RANGE = f"'{LOG_SHEET}'!A1:{LOG_PUBLIC_LAST_COLUMN}1"
 DEFAULT_SORT = "発売日が新しい順"
 # Run-log kind of the 表示順 (M1) memory: an "info" row whose 詳細 is the
 # option is written when a valid setting is first used or changed, so a later
