@@ -7,6 +7,12 @@ settings, product IDs, headings and the run log are cell values and are
 therefore included.  No credential, token or spreadsheet ID is stored, and
 the editor e-mail addresses of protected ranges are replaced by counts.
 
+Sheet-owned cells (``private_area``: the 当店買取 columns of the comparison
+sheets and the 当店買取設定 area of 設定・ログ) are never stored: only their
+column positions, the own-column heading text and the marker cell are kept,
+so restore can leave them in place.  Format 2 marks such redacted backups;
+a format-1 file is redacted when it is loaded.
+
 ``save_backup`` writes the file, reads it back and checks a SHA-256 digest
 and the content; any failure raises, and callers must not migrate then.
 """
@@ -16,9 +22,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .memory_sheets import SHEETS
+from .private_area import redact_sheet
 from .sheet_schema import column_letter
 
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
+READABLE_FORMATS = (1, 2)  # 1: before the private area (redacted on load)
 
 
 class BackupError(RuntimeError):
@@ -53,7 +61,7 @@ def _normalize_sheet(sheet: dict, values: list, formulas: list) -> dict:
                      for c, value in enumerate(row)
                      if isinstance(value, str) and value.startswith("=")}
     grid = props["gridProperties"]
-    return {
+    return redact_sheet(props["title"], {
         "sheet_id": props["sheetId"],
         "row_count": grid["rowCount"], "column_count": grid["columnCount"],
         "frozen_rows": grid.get("frozenRowCount", 0),
@@ -67,7 +75,7 @@ def _normalize_sheet(sheet: dict, values: list, formulas: list) -> dict:
         "protected_ranges": [_protected(p) for p in sheet.get("protectedRanges", [])],
         "values": values,
         "formulas": formula_cells,
-    }
+    })
 
 
 def run_source() -> dict:
@@ -124,8 +132,12 @@ def verify_backup(document: dict) -> dict:
     body = document["backup"]
     if _digest(body) != document.get("sha256"):
         raise BackupError("backup digest mismatch (file changed or truncated)")
-    if body.get("format") != FORMAT_VERSION:
+    if body.get("format") not in READABLE_FORMATS:
         raise BackupError("unsupported backup format")
+    if any("private_columns" not in sheet for sheet in body.get("sheets", {}).values()):
+        # A format-1 file: drop any sheet-owned cells before anyone uses it.
+        body = {**body, "sheets": {name: redact_sheet(name, sheet)
+                                   for name, sheet in body["sheets"].items()}}
     for name in SHEETS:
         sheet = body["sheets"].get(name)
         if not sheet or not sheet["values"] or not sheet["values"][0]:

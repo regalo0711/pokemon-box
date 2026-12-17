@@ -139,6 +139,15 @@ jobs:
           PYTHONPATH: src:.
         run: python3 -m pokemon_box.pipeline --mode backup --backup-dir backups
 
+      # 当店買取の列・設定・ログの非公開エリア（「当店買取設定」から右）がバックアップに
+      # 入っていないことを確かめてから成果物にする（表示はシート名と行番号だけ）
+      - name: Check the backup holds no 当店買取 cells
+        id: private_check_backup
+        if: ${{ (env.STORE_MODE == 'migrate' || env.STORE_MODE == 'add-category-sheets' || env.STORE_MODE == 'add-store-order' || env.STORE_MODE == 'backup-only' || env.STORE_MODE == 'add-official-settings') && !inputs.publish_homura }}
+        env:
+          PYTHONPATH: src:.
+        run: python3 -m pokemon_box.private_area backups/pre-migration-*.json
+
       - name: Keep the pre-migration backup before changing the sheet
         if: ${{ (env.STORE_MODE == 'migrate' || env.STORE_MODE == 'add-category-sheets' || env.STORE_MODE == 'add-store-order' || env.STORE_MODE == 'backup-only' || env.STORE_MODE == 'add-official-settings') && !inputs.publish_homura }}
         uses: actions/upload-artifact@v6
@@ -276,8 +285,17 @@ jobs:
           if-no-files-found: ignore
           retention-days: 90
 
-      - name: Keep the pre-restore state (values and layout only, no credentials)
+      - name: Check the pre-restore state holds no 当店買取 cells
+        id: private_check_restore
         if: ${{ always() && env.STORE_MODE == 'restore' }}
+        env:
+          PYTHONPATH: src:.
+        run: |
+          set -- backups/*.json
+          if [ -e "$1" ]; then python3 -m pokemon_box.private_area "$@"; fi
+
+      - name: Keep the pre-restore state (values and layout only, no credentials)
+        if: ${{ always() && env.STORE_MODE == 'restore' && steps.private_check_restore.outcome == 'success' }}
         uses: actions/upload-artifact@v6
         with:
           name: sheets-pre-restore
