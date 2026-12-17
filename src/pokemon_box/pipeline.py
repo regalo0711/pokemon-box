@@ -83,7 +83,7 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
                 disabled.add(shop.shop_id)
         except ValueError:
             # 設定異常: the store is not collected, so its kept price must not
-            # stay in 最高値・中央値 either (same as OFF).
+            # stay in 最高値 either (same as OFF).
             disabled.add(shop.shop_id)
     runs: list[ShopRun] = []
     outcomes: dict[str, StoreOutcome] = {}
@@ -714,7 +714,7 @@ def actions_report(result: dict | None, *, error: str = "") -> tuple[str, list[s
     lines = ["## 反映結果", "", "| 店舗 | 状態 | 取得件数 | 有効価格 | 警告・異常 |",
              "| --- | --- | --- | --- | --- |"]
     notes, failed = [], []
-    # 有効価格 = prices that entered 最高値・中央値 (all sheets); excluded and
+    # 有効価格 = prices that entered 最高値 (all sheets); excluded and
     # unmatched listings are counted apart in 件数の内訳.
     breakdown = [("BOX価格比較", (result.get("publish") or {}).get("counts") or {})]
     breakdown += [(SPEC_BY_KEY[k].sheet, v.get("counts") or {})
