@@ -22,7 +22,7 @@ def sort_setting_value(client) -> str:
     return sort["order"] if not sort["warning"] else f"{sort['order']}（M1不正のため代替）"
 from .sheet_logging import _log_header_row, read_layout
 from .sheet_schema import (BOX_SPEC, COMPARISON_COLUMNS, COMPARISON_SHEET, LOG_SHEET,
-                           MASTER_SHEET, column_letter, shop_key)
+                           MASTER_SHEET, column_letter, is_sheet_owned, shop_key)
 from .shops import GROUP_PREFIXES, SHOPS
 
 
@@ -30,7 +30,9 @@ def _rows(client, name):
     grid = client.get_values(f"'{name}'!A1:{column_letter(client.column_counts[name] - 1)}"
                              f"{client.row_counts[name]}")
     header = [str(h) for h in grid[0]]
-    return header, [{h: (r[i] if i < len(r) else "") for i, h in enumerate(header) if h}
+    # 当店買取 (sheet-owned) values never enter the report.
+    return header, [{h: (r[i] if i < len(r) else "") for i, h in enumerate(header)
+                     if h and not is_sheet_owned(h)}
                     for r in grid[1:] if any(v not in ("", None) for v in r)]
 
 

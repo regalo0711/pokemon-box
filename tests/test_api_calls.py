@@ -138,13 +138,16 @@ def category_result(shop, at, extra=False):
     return CollectionResult(records, {}, at, {}, [])
 
 
-def scenario():
+def scenario(formulas=False):
     """The official five sheets, 4 stores ON, 店舗表示順 set and already applied."""
     client = five_sheets()
     add_store_order_setting(client)
     set_numbers(client, {s: n for n, s in enumerate(REQUESTED_ORDER, start=1)})
     apply_configured_order(client)
-    return client
+    # Layout v2 with the operator's 当店買取 array formulas in place: any
+    # GitHub write into their rows 2.. would be recorded as a collision.
+    from test_v2_layout import with_formulas
+    return with_formulas(client) if formulas else client
 
 
 OFFICIAL_SECONDS = 15.0  # ≈6 official-site requests 2–3 s apart (no Sheets access)
@@ -211,7 +214,7 @@ VARIANTS = {
 
 
 def measure(variant: str = "normal") -> dict:
-    client = scenario()
+    client = scenario(formulas=True)
     history_sheet = FakeHistorySheet()
     with tempfile.TemporaryDirectory() as tmp:
         # The first run creates the month sheets; the second is measured.
@@ -299,6 +302,10 @@ class PublishAllBudgetTests(unittest.TestCase):
         self.assertEqual(len(master_writes), 1)
         grid = check["client"].grids["商品マスタ"]
         self.assertEqual(sum(1 for r in grid if "op-90" in r), 1)
+
+    def test_no_write_ever_lands_in_a_sheet_owned_formula_column(self):
+        for variant, result in self.results.items():
+            self.assertEqual(result["client"].spill_collisions, [], variant)
 
     def test_the_variants_did_what_they_measure(self):
         moved = [c for c in self.results["sort_moves"]["calls"]

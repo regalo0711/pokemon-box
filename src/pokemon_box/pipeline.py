@@ -896,7 +896,8 @@ def _shop_id(label: str) -> str:
     return next(s.shop_id for s in SHOPS if s.label == label)
 
 
-MODES = ("dry-run", "publish", "migrate-dry-run", "backup", "migrate", "restore-dry-run",
+MODES = ("dry-run", "publish", "migrate-dry-run", "backup", "migrate", "migrate-v2-dry-run",
+         "migrate-v2", "restore-dry-run",
          "restore", "add-category-sheets", "add-store-order", "apply-display-order",
          "apply-layout", "add-official-settings")
 
@@ -1068,6 +1069,25 @@ def migrate_from_backup(client, path: Path) -> dict:
             "steps": migrate(client)}
 
 
+def migrate_v2_from_backup(client, path: Path) -> dict:
+    """Layout v1 → v2 of the comparison sheets, only if the saved backup
+    (taken by the workflow just before, already uploaded) still equals the
+    sheets.  Nothing is changed when every sheet is already v2."""
+    from .backup import BackupError, create_backup, load_backup
+    from .migration_v2 import migrate as migrate_v2
+    from .restore import compare
+
+    backup = load_backup(path)
+    changed = compare(backup, create_backup(client)["backup"])
+    if changed:
+        raise BackupError(f"sheet changed after the backup ({changed[:3]}); take a new backup")
+    steps = migrate_v2(client)
+    return {"migrated": bool(steps["changes"]), "backup": str(path),
+            "source": backup.get("source", {}),
+            "sheets": {s: {k: v for k, v in step.items() if k != "headers_after"}
+                       for s, step in steps["sheets"].items()}}
+
+
 def _print_restore_plan(steps: dict) -> None:
     shown = {k: v for k, v in steps.items() if k != "_plans"}
     shown["changes_total"] = len(steps["changes"])
@@ -1189,6 +1209,21 @@ def main() -> int:
             result = migrate_from_backup(live, args.backup)
         except BackupError as exc:
             print(f"migration not started: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    if args.mode == "migrate-v2-dry-run":
+        # Read-only: the workbook is read once and migrated in memory.
+        from .migration_v2 import rehearse as rehearse_v2
+        print(json.dumps(rehearse_v2(live), ensure_ascii=False, indent=2, default=str))
+        return 0
+    if args.mode == "migrate-v2":
+        if not args.backup:
+            parser.error("--backup (from --mode backup, already uploaded) is required")
+        try:
+            result = migrate_v2_from_backup(live, args.backup)
+        except BackupError as exc:
+            print(f"migration v2 not started: {exc}", file=sys.stderr)
             return 2
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
