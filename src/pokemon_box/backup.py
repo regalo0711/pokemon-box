@@ -107,11 +107,25 @@ def target_fingerprint(client) -> str:
     return hashlib.sha256(f"pokemon-box:{sid}".encode("utf-8")).hexdigest()[:16]
 
 
-def create_backup(client, *, now: datetime | None = None, source: dict | None = None) -> dict:
+def _batch(client, ranges: list[str], render: str) -> list:
+    """One values:batchGet (a client without it: one read per range)."""
+    if hasattr(client, "batch_get_values"):
+        found = client.batch_get_values(ranges, render)
+        if len(found) != len(ranges):
+            raise BackupError(f"batch read returned {len(found)} of {len(ranges)} ranges")
+        return found
+    return [client.get_values(r, render) for r in ranges]
+
+
+def create_backup(client, *, now: datetime | None = None, source: dict | None = None,
+                  names: list[str] | None = None) -> dict:
     """Read everything needed to restore the sheets (read-only): the three
-    operational sheets and the added comparison sheets that exist."""
+    operational sheets and the added comparison sheets that exist.
+
+    ``names``: the sheets, when the caller has just listed them (a restore
+    re-reading the sheets it is restoring); a missing one fails the backup."""
     try:
-        names = backup_sheet_names(client)
+        names = list(names) if names is not None else backup_sheet_names(client)
         structure = client.get_structure(names)
         sheets = {s["properties"]["title"]: s for s in structure["sheets"]}
         missing = set(names) - set(sheets)
@@ -124,26 +138,37 @@ def create_backup(client, *, now: datetime | None = None, source: dict | None = 
                 "sheets": {}}
         if target_fingerprint(client):
             body["target"] = target_fingerprint(client)
+        # Every sheet's values in one values:batchGet and its formulas in a
+        # second one (two requests for all sheets instead of two per sheet).
+        plan = {}
         for name in names:
             grid = sheets[name]["properties"]["gridProperties"]
-            located = (backup_ranges(client, grid["rowCount"], grid["columnCount"]) if name == LOG_SHEET else None)
+            located = (backup_ranges(client, grid["rowCount"], grid["columnCount"])
+                       if name == LOG_SHEET else None)
+            plan[name] = (located, located.ranges(grid["rowCount"]) if located is not None else
+                          [f"'{name}'!A1:{column_letter(grid['columnCount'] - 1)}{grid['rowCount']}"])
+        ranges = [r for _, rs in plan.values() for r in rs]
+        all_values = _batch(client, ranges, "UNFORMATTED_VALUE")
+        all_formulas = _batch(client, ranges, "FORMULA")
+        at = 0
+        for name in names:
+            located, rs = plan[name]
+            values, formulas = all_values[at:at + len(rs)], all_formulas[at:at + len(rs)]
+            at += len(rs)
+            grid = sheets[name]["properties"]["gridProperties"]
             if located is not None:
                 # New 設定・ログ layout: only GitHub's blocks are read and kept
                 # (store table, 店舗表示順, details, row-1 settings, run log).
-                ranges = located.ranges(grid["rowCount"])
-                values = assemble(located, client.batch_get_values(ranges), grid["rowCount"])
+                values = assemble(located, values, grid["rowCount"])
                 values[0] = (list(values[0]) or [""])
                 values[0][0] = PRIVATE_MARKER  # A1 (checked by the locator): the marker only
-                formulas = assemble(located, client.batch_get_values(ranges, render="FORMULA"),
-                                    grid["rowCount"])
+                formulas = assemble(located, formulas, grid["rowCount"])
                 if not any(v not in ("", None) for v in values[0]):
                     raise BackupError(f"{name} has no heading row")
                 body["sheets"][name] = _normalize_sheet(sheets[name], values, formulas,
                                                         located.managed())
                 continue
-            a1 = f"'{name}'!A1:{column_letter(grid['columnCount'] - 1)}{grid['rowCount']}"
-            values = client.get_values(a1)
-            formulas = client.get_values(a1, render="FORMULA")
+            values, formulas = values[0], formulas[0]
             if not values or not values[0]:
                 raise BackupError(f"{name} has no heading row")
             body["sheets"][name] = _normalize_sheet(sheets[name], values, formulas)

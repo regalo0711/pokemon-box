@@ -272,8 +272,15 @@ def _diff(name: str, current: dict, backup: dict) -> SheetPlan:
 
 def plan_restore(client, document: dict) -> dict:
     """Read-only: verify the backup and list what a restore would change."""
+    return _plan(client, document)[0]
+
+
+def _plan(client, document: dict) -> tuple[dict, dict]:
+    """``plan_restore`` and the current state it read (a backup document,
+    never part of the printed plan)."""
     backup = verify_backup(document)
-    current = create_backup(client)["backup"]
+    current_document = create_backup(client)
+    current = current_document["backup"]
     if backup.get("target") and current.get("target") and backup["target"] != current["target"]:
         raise RestoreError("the backup was taken from a different spreadsheet "
                            "(e.g. a temporary verification copy); not restored")
@@ -287,7 +294,7 @@ def plan_restore(client, document: dict) -> dict:
         if current["sheets"][name]["sheet_id"] != backup["sheets"][name]["sheet_id"]:
             raise RestoreError(f"{name} is a different tab than in the backup")
         plans[name] = _diff(name, current["sheets"][name], backup["sheets"][name])
-    return {
+    return ({
         "blank_heading_values": _blank_heading_values(client, current, plans),
         "backup_created_at": backup["created_at"],
         "backup_source": backup.get("source", {}),
@@ -299,7 +306,7 @@ def plan_restore(client, document: dict) -> dict:
         # are left as they are; removing a sheet is never automatic.
         "sheets_added_after_backup": [n for n in current["sheets"] if n not in backup["sheets"]],
         "_plans": plans,
-    }
+    }, current_document)
 
 
 def _blank_heading_values(client, current: dict, plans: dict) -> list[dict]:
@@ -338,7 +345,9 @@ def _runs(indices: list[int]) -> list[tuple[int, int]]:
 
 def restore(client, document: dict, *, discard_changes: bool = False,
             pre_restore_dir: Path | None = None) -> dict:
-    steps = plan_restore(client, document)
+    # The state read by the plan is saved as the pre-restore backup below:
+    # nothing is written in between (no second read of every sheet).
+    steps, current_document = _plan(client, document)
     backup = verify_backup(document)
     for name, sheet in backup["sheets"].items():
         if _managed(sheet) is not None:
@@ -355,7 +364,8 @@ def restore(client, document: dict, *, discard_changes: bool = False,
                            "restore-dry-run, and pass discard_changes")
     if pre_restore_dir is not None:
         try:
-            save_backup(create_backup(client), Path(pre_restore_dir) / "pre-restore.json")
+            # Read by plan_restore above; nothing has been written since.
+            save_backup(current_document, Path(pre_restore_dir) / "pre-restore.json")
         except BackupError as exc:
             raise RestoreError(f"could not save the current state first: {exc}") from exc
     meta = {s["properties"]["title"]: s["properties"] for s in client.metadata()["sheets"]}
@@ -373,16 +383,22 @@ def restore(client, document: dict, *, discard_changes: bool = False,
             client.batch_update(requests)
 
     # 1b. Columns moved by the migration go back to the backed-up order.
+    # One metadata read and one batch read of every candidate's row 1: a
+    # column move changes neither the grid size nor another sheet's headings.
+    meta = {s["properties"]["title"]: s["properties"] for s in client.metadata()["sheets"]}
+    reorder = []
     for name in backup["sheets"]:
         header = [str(h) for h in backup["sheets"][name]["values"][0]]
         if (name == LOG_SHEET or len(header) != backup["sheets"][name]["column_count"]
                 or len(set(header)) != len(header) or any(not h for h in header)):
             continue  # only sheets with every column named (not 設定・ログ) are reordered
+        reorder.append((name, header))
+    heads = (client.batch_get_values([
+        f"'{name}'!A1:{column_letter(meta[name]['gridProperties']['columnCount'] - 1)}1"
+        for name, _ in reorder]) if reorder else [])
+    for (name, header), head in zip(reorder, heads):
         sid = backup["sheets"][name]["sheet_id"]
-        width = {t["properties"]["title"]: t["properties"]["gridProperties"]["columnCount"]
-                 for t in client.metadata()["sheets"]}[name]
-        current = [str(h) for h in (client.get_values(
-            f"'{name}'!A1:{column_letter(width - 1)}1") or [[]])[0]]
+        current = [str(h) for h in (head or [[]])[0]]
         current += [""] * (len(header) - len(current))
         moves = []
         for i, heading in enumerate(header):
@@ -395,9 +411,9 @@ def restore(client, document: dict, *, discard_changes: bool = False,
         if moves:
             client.batch_update(moves)
 
-    meta = {s["properties"]["title"]: s["properties"] for s in client.metadata()["sheets"]}
     # Sheet-owned columns as they sit now (after the structural steps).
-    placed = create_backup(client)["backup"]["sheets"]
+    names = list(backup["sheets"])
+    placed = create_backup(client, names=names)["backup"]["sheets"]
     private = {name: set(placed[name].get("private_columns", []))
                | set(backup["sheets"][name].get("private_columns", []))
                for name in backup["sheets"]}
@@ -456,7 +472,7 @@ def restore(client, document: dict, *, discard_changes: bool = False,
         client.batch_update_values(formulas, input_option="USER_ENTERED")
 
     # 3. Formats, hidden columns/rows, frozen panes, data validation.
-    current = create_backup(client)["backup"]
+    current = create_backup(client, names=names)["backup"]
     requests = []
     for name in backup["sheets"]:
         sheet, now = backup["sheets"][name], current["sheets"][name]
@@ -534,7 +550,7 @@ def restore(client, document: dict, *, discard_changes: bool = False,
     client.batch_update(requests)
 
     # 4. Read back: everything restorable must equal the backup.
-    after = create_backup(client)["backup"]
+    after = create_backup(client, names=names)["backup"]
     mismatches = compare(backup, after)
     if mismatches:
         raise RestoreError(f"restore read-back differs from backup: {mismatches[:5]}")

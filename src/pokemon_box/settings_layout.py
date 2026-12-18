@@ -336,10 +336,16 @@ def _a1(client):
     return _row(client.get_values(f"'{LOG_SHEET}'!A1:A1"), 1)[0]
 
 
-def read_settings(client, last_row: int = DEFAULT_LAST_ROW) -> SettingsRows:
+_UNREAD = object()
+
+
+def read_settings(client, last_row: int = DEFAULT_LAST_ROW, *, a1=_UNREAD) -> SettingsRows:
     """設定・ログ rows from A1 with only GitHub's blocks read (module doc).
-    Raises ``SettingsLayoutError`` when the layout is ambiguous."""
+    Raises ``SettingsLayoutError`` when the layout is ambiguous.  ``a1``: the
+    value of A1 when the caller has just read it (not read again)."""
     cached = getattr(client, _CACHE, None)
+    if a1 is not _UNREAD and _text(a1) == LOG_PRIVATE_MARKER:
+        return _read_new(client, last_row, cached if isinstance(cached, tuple) else None)
     if cached == OLD:
         head = _row(client.get_values(_rng(0, 1, len(SETTINGS_HEADERS) - 1, 1)), len(SETTINGS_HEADERS))
         if is_old_header(head):
@@ -456,6 +462,11 @@ def sort_setting_row(client) -> list:
 
 # --- backups -------------------------------------------------------------------------
 def backup_ranges(client, row_count: int, column_count: int) -> Located | None:
+    rows = backup_settings(client, row_count, column_count)
+    return None if rows is None else rows.located
+
+
+def backup_settings(client, row_count: int, column_count: int) -> SettingsRows | None:
     """The new layout's located blocks for a backup of ``row_count`` rows,
     or None for the old layout (店舗 / 取得ON/OFF in A1:B1; its private area is
     the columns from the 当店買取設定 marker, handled by ``private_area``).
@@ -465,7 +476,7 @@ def backup_ranges(client, row_count: int, column_count: int) -> Located | None:
     columns would be saved unredacted).  Raises when the layout is unclear."""
     a1 = _a1(client)
     if _text(a1) == LOG_PRIVATE_MARKER:
-        return read_settings(client, row_count).located
+        return read_settings(client, row_count, a1=a1)
     if _text(a1) != STORE_HEADER:
         raise SettingsLayoutError(f"設定・ログ: A1 is neither 「{LOG_PRIVATE_MARKER}」 nor the old "
                                   "store table; not backed up")
