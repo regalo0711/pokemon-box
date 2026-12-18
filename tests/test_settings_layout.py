@@ -5,11 +5,14 @@ All private values are dummies containing SECRET (no real rate or price)."""
 import contextlib
 import io
 import json
+import os
 import tempfile
 import unittest
+from unittest import mock
 from datetime import datetime, timezone
 from pathlib import Path
 
+from pokemon_box import pipeline
 from pokemon_box.backup import BackupError, create_backup, save_backup
 from pokemon_box.layout import layout_requests
 from pokemon_box.migration import plan
@@ -478,7 +481,7 @@ class NewLayoutBackupTests(unittest.TestCase):
         document = create_backup(self.client, now=T)
         sheet = document["backup"]["sheets"][G]
         sheet["values"][19] = (sheet["values"][19] + [""] * 6)[:6]
-        sheet["values"][19][2] = "0.85"  # C20: inside the rate table
+        sheet["values"][19][2] = "0.777"  # C20: inside the rate table (dummy)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "b.json"
             path.write_text(json.dumps(document, ensure_ascii=False), encoding="utf-8")
@@ -616,3 +619,83 @@ class OldLayoutBackupTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ActionsOutputTests(unittest.TestCase):
+    """What a job on the new layout leaves behind: the Actions log (stdout
+    and stderr), GITHUB_STEP_SUMMARY, the collected-data artifact (CSV/JSON),
+    the exception it exits with.  No private value may be in any of them,
+    in a normal run and in a failing one."""
+
+    def job(self, fail=lambda *a: False, book=None):
+        from test_audit_paths import Job
+        from test_category_sheets import workbook as category_workbook
+        job = Job(fail, book=book or new_layout(category_workbook()))
+        real_run_all = pipeline.run_all
+        from test_audit_paths import Collector, box_result, category_result
+
+        def run_all(client, **kwargs):
+            return real_run_all(
+                client, factory=lambda shop: Collector(box_result(shop.shop_id)),
+                category_factory=lambda shop_id, box: (Collector(category_result())
+                                                       if shop_id == "homura" else None),
+                **kwargs)
+        from test_audit_paths import CONFIG, OFFICIAL
+        with tempfile.TemporaryDirectory() as tmp:
+            raw = Path(tmp) / "collected-data"
+            summary = Path(tmp) / "summary.md"
+            argv = ["pipeline", "--mode", "publish", "--raw-dir", str(raw),
+                    "--categories", "pokemon_sets,one_piece_box", *job.flags]
+            env = {"SPREADSHEET_ID": OFFICIAL, "ACCESS_TOKEN": "token",
+                   "GITHUB_STEP_SUMMARY": str(summary), "HISTORY_SPREADSHEETS": CONFIG,
+                   "GITHUB_RUN_ID": job.run_id, "GITHUB_RUN_ATTEMPT": job.attempt}
+            out = io.StringIO()
+            raised = None
+            with mock.patch.dict(os.environ, env), mock.patch("sys.argv", argv), \
+                    mock.patch("pokemon_box.sheets.SheetsClient",
+                               lambda sid, token: job.client if sid == OFFICIAL
+                               else job.histories[sid]), \
+                    mock.patch.object(pipeline, "run_all", run_all), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                try:
+                    pipeline.main()
+                except Exception as exc:
+                    raised = exc
+            files = {str(p.relative_to(tmp)): p.read_text(encoding="utf-8", errors="replace")
+                     for p in Path(tmp).rglob("*") if p.is_file()}
+        return job, out.getvalue(), files, raised
+
+    def assert_clean(self, job, log, files, raised):
+        self.assertNotIn(SECRET, log)
+        for name, text in files.items():
+            self.assertNotIn(SECRET, text, name)
+        self.assertNotIn(SECRET, str(raised or ""))
+        # The private cells themselves are untouched.
+        self.assertEqual(private_snapshot(job.book), {
+            k: v for k, v in private_cells().items()})
+
+    def test_a_normal_run(self):
+        job, log, files, raised = self.job()
+        self.assertIsNone(raised)
+        self.assertTrue(any(name.endswith(".csv") for name in files))   # the artifact exists
+        self.assertTrue(any(name.endswith("summary.md") for name in files))
+        self.assertTrue(job.histories)
+        self.assert_clean(job, log, files, raised)
+
+    def test_a_run_whose_writes_fail(self):
+        from test_audit_paths import writes_to
+        job, log, files, raised = self.job(writes_to(G))
+        self.assertIn("::", log)  # warnings / errors were reported
+        self.assert_clean(job, log, files, raised)
+
+    def test_a_run_stopped_by_the_layout_check(self):
+        from test_category_sheets import workbook as category_workbook
+        book = new_layout(category_workbook())
+        set_cell(book, "A1", "店舗")  # the two layouts mixed
+        before = [list(r) for r in book.grids[G]]
+        job, log, files, raised = self.job(book=book)
+        self.assertIsInstance(raised, SettingsLayoutError)
+        self.assertEqual(book.grids[G], before)  # nothing written
+        self.assertNotIn(SECRET, log + str(raised))
+        for name, text in files.items():
+            self.assertNotIn(SECRET, text, name)

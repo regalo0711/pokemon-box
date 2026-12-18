@@ -1,6 +1,6 @@
 """Test helper: turn an old-layout 設定・ログ grid into the stage-6 layout.
 
-New layout (LAYOUT_SPEC stage 6): A1 「当店買取設定」, private settings in
+New layout (stage 6): A1 「当店買取設定」, private settings in
 A1:K57 around the store table F1:K12 (L 店舗表示順), store details
 AG1:AJ12, システム設定 from M1, run log heading at A61, private option lists
 AH60:AM155 and helper formulas AS:CB.  Every private cell holds a text with
@@ -49,7 +49,7 @@ def private_cells():
             put(f"{c}{r}", f"{SECRET}-率{c}{r}")
     for r in range(37, 43):
         put(f"A{r}", f"{SECRET}-状態{r}")
-        put(f"B{r}", 0.9)
+        put(f"B{r}", 0.111)  # a dummy number (no real rate)
     for r in range(44, 58):
         for c in "ABC":
             put(f"{c}{r}", f"{SECRET}-詳細{c}{r}")
