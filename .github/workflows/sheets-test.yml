@@ -159,7 +159,7 @@ jobs:
           PYTHONPATH: src:.
         run: python3 -m pokemon_box.pipeline --mode backup --backup-dir backups
 
-      # 当店買取の列・設定・ログの非公開エリア（「当店買取設定」から右）がバックアップに
+      # 当店買取の列・設定・ログの非公開エリア（旧レイアウト：「当店買取設定」から右／新レイアウト：店舗表・詳細・M1:U1・実行ログ以外の全セル）がバックアップに
       # 入っていないことを確かめてから成果物にする（表示はシート名と行番号だけ）
       - name: Check the backup holds no 当店買取 cells
         id: private_check_backup
@@ -339,6 +339,6 @@ jobs:
           ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
           SPREADSHEET_ID: ${{ inputs.test_spreadsheet_id || vars.SPREADSHEET_ID }}
           PYTHONPATH: src:.
-        # 価格は取得しない。店舗表示順（設定・ログK列）と商品の表示順を、
+        # 価格は取得しない。店舗表示順（設定・ログ：旧K列／新L列）と商品の表示順を、
         # 存在する比較シート（BOX・ポケカセット・ワンピBOX）すべてに反映する
         run: python3 -m pokemon_box.pipeline --mode apply-display-order

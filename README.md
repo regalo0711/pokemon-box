@@ -33,6 +33,7 @@
 - `src/pokemon_box/migration.py`: ホムラ単独レイアウトから7店舗レイアウトへの検証付き移行
 - `src/pokemon_box/memory_sheets.py`: ドライラン・テスト用のメモリ上のシート
 - `src/pokemon_box/sheet_logging.py`: 店舗別設定、件数急減の判定、実行ログ
+- `src/pokemon_box/settings_layout.py`: 「設定・ログ」のGitHub管理範囲を見出しから特定（旧レイアウト：A〜J店舗表・K店舗表示順・M1:U1・実行ログ／新レイアウト：F1:K12店舗表・L店舗表示順・AG1:AJ12店舗詳細・M1:U1・A58以下の「実行日時」から実行ログ）。新レイアウトではそれ以外のセル（当店買取設定 A1:K57 など）を読まず・書かず・バックアップせず、配置が曖昧なら書き込まずに停止
 - `src/pokemon_box/release_dates.py`: 確認済み発売日のSheets日付値への変換
 - `collectors/`: 店舗別収集器の追加場所
 - `collectors/common.py`: 共通の取得結果・例外・1秒間隔の再試行付き取得・価格解析・CLI
