@@ -74,9 +74,10 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
     files (None: not configured).  Used only when a layout-v3 sheet is
     published, once per run, at the publish time; a failure leaves the
     7日前価格 cells blank and adds a 7日前価格 warning to the run log."""
-    # A:Z so row 1 also brings the 新商品検知 / 商品マスタ自動登録 settings
-    # (same single request as before).
-    layout = read_layout(client, client.get_values(f"'{LOG_SHEET}'!A1:{LOG_PUBLIC_LAST_COLUMN}{LAST_ROW}"))
+    # Only GitHub's blocks of 設定・ログ (settings_layout): row 1 also brings
+    # the 新商品検知 / 商品マスタ自動登録 settings.  An ambiguous layout
+    # raises here, before anything is collected or written.
+    layout = read_layout(client)
     bad_categories = [k for k in categories if k not in SPEC_BY_KEY or k == "box"]
     categories = tuple(dict.fromkeys(k for k in categories if k not in bad_categories))
     # OFF stores (whether or not they are in ``only``): their kept prices are

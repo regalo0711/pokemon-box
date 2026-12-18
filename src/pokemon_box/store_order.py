@@ -1,8 +1,9 @@
 """Store display order (店舗表示順) shared by the three comparison sheets.
 
-The operator sets an integer per store in the 店舗表示順 column of 設定・ログ
-(column K, right of 備考; the product order setting 表示順 in L1:M1 is a
-different setting and is not touched).  ON/OFF and the display order are
+The operator sets an integer per store in the 店舗表示順 column of 設定・ログ,
+right of the store table (old layout: K, right of 備考; new layout: L, right
+of 取得状態 — ``settings_layout``; the product order setting 表示順 in row 1
+is a different setting and is not touched).  ON/OFF and the display order are
 independent: a store that is OFF keeps its columns.
 
 Applying an order moves only the visible store price columns of BOX価格比較,
@@ -25,13 +26,13 @@ from __future__ import annotations
 
 import re
 
-from .sheet_logging import LAST_ROW, read_layout
-from .sheet_schema import (LOG_PUBLIC_LAST_COLUMN, LOG_SHEET, SPECS, ComparisonSpec, column_letter, is_sheet_owned,
-                           shop_key)
+from .settings_layout import NEW, NEW_SEPARATOR_ROW
+from .sheet_logging import read_layout
+from .sheet_schema import LOG_SHEET, SPECS, ComparisonSpec, column_letter, is_sheet_owned, shop_key
 from .shops import SHOPS
 
 STORE_ORDER_HEADER = "店舗表示順"
-STORE_ORDER_COLUMN = 10  # K: first free column after 備考 (J)
+STORE_ORDER_COLUMN = 10  # old layout: K, the first free column after 備考 (J)
 # The order the sheets have today (SHOPS order).  Used as the initial values
 # so that adding the setting changes nothing on screen.
 CURRENT_ORDER = tuple(shop.shop_id for shop in SHOPS)
@@ -67,10 +68,13 @@ def read_store_order(client) -> dict:
 
     ``order`` is None when the setting is absent or invalid: the caller then
     leaves every sheet in its current order."""
-    # One read: the store rows (A:J), 店舗表示順 (K) and the log heading.
-    rows = client.get_values(f"'{LOG_SHEET}'!A1:{LOG_PUBLIC_LAST_COLUMN}{LAST_ROW}")
-    layout = read_layout(client, rows)
-    column = _setting_column(rows[0] if rows else [])
+    # One read: the store rows, 店舗表示順 and the log heading (only
+    # GitHub's blocks of 設定・ログ, located by heading).
+    layout = read_layout(client)
+    rows = layout["rows"]
+    if layout["located"].order_problem:
+        raise ValueError(layout["located"].order_problem)
+    column = layout["located"].order_column
     if column is None:
         return {"configured": False, "order": None, "warnings": [], "values": {}}
     warnings, values, numbers = [], {}, {}
@@ -103,18 +107,26 @@ def read_store_order(client) -> dict:
 
 
 def add_store_order_setting(client, order=CURRENT_ORDER) -> dict:
-    """Write the 店舗表示順 heading and one number per store into column K.
+    """Write the 店舗表示順 heading and one number per store into the column
+    right of the store table (old layout K, new layout L).
 
-    Only empty cells are written; an existing setting is left as it is."""
+    Only empty cells are written; an existing setting is left as it is.
+    Every cell of that column from row 1 down to the last store row (old
+    layout: the row above the run log; new layout: row 13, the separator
+    before the private rate table) must be empty, or nothing is written."""
     layout = read_layout(client)
-    last = layout["log_row"] - 1
-    rows = client.get_values(f"'{LOG_SHEET}'!A1:{LOG_PUBLIC_LAST_COLUMN}{last}")
-    existing = _setting_column(rows[0] if rows else [])
-    if existing is not None:
-        return {"added": False, "column": column_letter(existing)}
-    col = column_letter(STORE_ORDER_COLUMN)
-    for n, row in enumerate(rows[:last], start=1):
-        if STORE_ORDER_COLUMN < len(row) and row[STORE_ORDER_COLUMN] not in ("", None):
+    located = layout["located"]
+    if located.order_problem:
+        raise ValueError(f"{located.order_problem}; 店舗表示順 not added")
+    if located.order_column is not None:
+        return {"added": False, "column": column_letter(located.order_column)}
+    target = located.order_target
+    rows = layout["rows"]
+    col = column_letter(target)
+    last = (NEW_SEPARATOR_ROW - 1 if located.kind == NEW else layout["log_row"] - 1)
+    for n in range(1, last + 1):
+        row = rows[n - 1] if n - 1 < len(rows) else []
+        if target < len(row) and row[target] not in ("", None):
             raise ValueError(f"{LOG_SHEET}!{col}{n} is not empty; 店舗表示順 not added")
     missing = [s.label for s in SHOPS if s.label not in layout["stores"]]
     if missing:
@@ -129,7 +141,7 @@ def add_store_order_setting(client, order=CURRENT_ORDER) -> dict:
     check = read_store_order(client)
     if check["order"] != tuple(order):
         raise RuntimeError(f"店舗表示順 read-back differs: {check}")
-    return {"added": True, "column": col, "order": list(order)}
+    return {"added": True, "column": col, "column_index": target, "order": list(order)}
 
 
 def _grid(client, spec: ComparisonSpec, props: dict | None = None) -> tuple[dict, list[list]]:

@@ -10,7 +10,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-from .sheet_schema import (LOG_HEADERS, LOG_SHEET, SETTINGS_HEADERS, column_letter,
+from .settings_layout import SettingsLayoutError, locate_grid, read_settings
+from .sheet_schema import (LOG_HEADERS, LOG_PRIVATE_MARKER, LOG_SHEET, SETTINGS_HEADERS, column_letter,
                            display_time, status_label)
 
 # Run-log capacity (E14): 984 rows below the run-log heading, wherever the
@@ -29,14 +30,20 @@ COUNT_HEADINGS = {"シュリンクあり件数": "シュリンクあり", "シ�
 LABEL_COUNT_KIND = "状態別件数"
 
 
-def _column_map(header: list[str], required: list[str]) -> dict[str, int]:
-    if not set(required).issubset(header) or any(header.count(h) > 1 for h in required):
-        raise ValueError("settings/log headings changed")
-    return {name: header.index(name) for name in required}
-
-
 def _log_header_row(rows: list[list[object]]) -> int:
-    """1-based row of the run-log heading; it must come after the store rows."""
+    """1-based row of the run-log heading; it must come after the store rows.
+
+    Rows from ``settings_layout.read_settings`` carry their layout (new
+    layout: the heading is searched only from row 58, below the private
+    settings)."""
+    located = getattr(rows, "located", None)
+    if located is not None:
+        return located.log_row
+    try:
+        return locate_grid(rows).log_row
+    except SettingsLayoutError:
+        if rows and rows[0] and str(rows[0][0]).strip() == LOG_PRIVATE_MARKER:
+            raise  # new layout, ambiguous: never search the private rows
     matches = [n for n, row in enumerate(rows, start=1)
                if [str(v) for v in row[:len(LOG_HEADERS)]] == LOG_HEADERS]
     if len(matches) != 1 or matches[0] < 3:
@@ -44,36 +51,46 @@ def _log_header_row(rows: list[list[object]]) -> int:
     return matches[0]
 
 
+def read_settings_rows(client) -> list[list[object]]:
+    """設定・ログ as GitHub may read it (``settings_layout.read_settings``)."""
+    return read_settings(client, LAST_ROW)
+
+
 def read_layout(client, rows: list[list[object]] | None = None) -> dict:
     """Read store rows once; parsing of each store row is done separately.
 
-    ``rows``: 設定・ログ already read from A1 (at least A:J, up to LAST_ROW).
-    The rows are kept in the layout so the run log (A:F) read with them can
-    be used without another request."""
+    ``rows``: 設定・ログ already read from A1 (``read_settings_rows``, or the
+    whole old-layout grid A:J.. up to LAST_ROW).  The rows are kept in the
+    layout so the run log (A:F) read with them can be used without another
+    request.  The store table is found by its headings
+    (``settings_layout``): A..J in the old layout, F..K + AG..AJ in the new
+    one.  An ambiguous layout raises (nothing is written then)."""
     if rows is None:
-        width = column_letter(len(SETTINGS_HEADERS) - 1)
-        rows = client.get_values(f"'{LOG_SHEET}'!A1:{width}{LAST_ROW}")
+        rows = read_settings_rows(client)
     if not rows:
         raise ValueError("store settings are empty")
-    columns = _column_map(rows[0][:len(SETTINGS_HEADERS)], SETTINGS_HEADERS)
-    log_row = _log_header_row(rows)
+    located = locate_grid(rows)
+    columns = dict(located.columns)
+    log_row = located.log_row
+    width = max(columns.values()) + 1
     stores: dict[str, tuple[int, list[object]]] = {}
     # Rows with values but no store name (e.g. a note typed between the store
     # rows and the run log) are left alone and reported; they never stop the
     # run.  A store whose name was removed is then "missing" (that store only).
     ignored: list[int] = []
-    for n, row in enumerate(rows[1:log_row - 1], start=2):
-        row = (row + [""] * len(SETTINGS_HEADERS))[:len(SETTINGS_HEADERS)]
+    for n in located.store_rows():
+        row = list(rows[n - 1]) if n - 1 < len(rows) else []
+        row = (row + [""] * width)[:width]
         label = row[columns["店舗"]]
         if not label:
-            if any(value not in (None, "") for value in row):
+            if any(row[c] not in (None, "") for c in columns.values()):
                 ignored.append(n)
             continue
         if label in stores:
             raise ValueError(f"duplicate store settings row: {label}")
         stores[label] = (n, row)
     return {"columns": columns, "stores": stores, "log_row": log_row, "rows": rows,
-            "ignored_rows": ignored}
+            "ignored_rows": ignored, "located": located}
 
 
 def store_settings(layout: dict, label: str) -> dict[str, object]:
@@ -368,7 +385,7 @@ def append_run_logs(client, entries: list[tuple], *, now: datetime | None = None
     edited by hand are never overwritten."""
     if not entries:
         return
-    rows = client.get_values(f"'{LOG_SHEET}'!A1:F{LAST_ROW}")
+    rows = read_settings_rows(client)
     update = _log_update(rows, entries, now)
     _with_room(client, _log_end(rows),
                lambda: client.update_values(update["range"], update["values"]))
@@ -461,7 +478,7 @@ def write_run_records(client, statuses: list[tuple], entries: list[tuple], *,
     except Exception as exc:
         reason = f"{type(exc).__name__}: {exc}"
     note = (RECORD_FAILURE_KIND, "error", 0,
-            f"店舗の状態（{LOG_SHEET}のC〜I列）を書けませんでした（価格は反映済み）: {reason}",
+            f"店舗の状態（{LOG_SHEET}の店舗表）を書けませんでした（価格は反映済み）: {reason}",
             "全店舗")
     try:
         append_run_logs(client, [*entries, note], now=now)
@@ -499,7 +516,7 @@ def previous_label_counts(client, shop: str,
 
     ``rows``: 設定・ログ already read from A1 in this run (read-only use)."""
     if rows is None:
-        rows = client.get_values(f"'{LOG_SHEET}'!A1:F{LAST_ROW}")
+        rows = read_settings_rows(client)
     header_row = _log_header_row(rows)
     counts: dict[str, int] = {}
     for row in rows[header_row:]:
@@ -517,7 +534,7 @@ def latest_log_detail(client, kind: str, status: str, allowed,
 
     ``rows``: 設定・ログ already read from A1 in this run (no new request)."""
     if rows is None:
-        rows = client.get_values(f"'{LOG_SHEET}'!A1:F{LAST_ROW}")
+        rows = read_settings_rows(client)
     header_row = _log_header_row(rows)
     found = None
     for row in rows[header_row:]:

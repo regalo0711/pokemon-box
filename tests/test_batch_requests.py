@@ -183,6 +183,8 @@ class RunRecordTests(unittest.TestCase):
         sheet = workbook()
         settings = store_settings(read_layout(sheet), "マサイ")
         counting = Counting(sheet)
+        read_layout(counting)  # the run's first read locates the layout (cached)
+        counting.reads = 0
         entries = [("全件取得", "success", 3, "件数 {}", "マサイ"),
                    ("状態別件数", "info", 2, "未開封", "マサイ")]
         write_run_records(counting, [(settings, {"シュリンクあり": 3}, T, "success",
