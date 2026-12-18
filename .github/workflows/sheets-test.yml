@@ -17,10 +17,10 @@ on:
         type: boolean
         default: false
       store_mode:
-        description: 'Multi-store: dry-run / migrate-dry-run (read-only) / migrate (backup uploaded first) / publish-all / restore-dry-run (read-only) / restore / add-category-sheets, add-store-order (backup uploaded first) / apply-layout (column widths only; no prices) / history-import-dry-run (read-only) / history-import (price-history file only) / publish-all-official-check (publish-all + the official new-product check now; needs 新商品検知 ON) / add-official-settings (backup uploaded first) / backup-only (saves the sheets-backup artifact; writes nothing)'
+        description: 'Multi-store: dry-run / migrate-dry-run (read-only) / migrate (backup uploaded first) / publish-all / restore-dry-run (read-only) / restore / add-category-sheets, add-store-order (backup uploaded first) / apply-layout (column widths only; no prices) / history-import-dry-run (read-only) / history-import (price-history file only) / publish-all-official-check (publish-all + the official new-product check now; needs 新商品検知 ON) / add-official-settings (backup uploaded first) / backup-only (saves the sheets-backup artifact; writes nothing) / migrate-v3-dry-run (read-only) / migrate-v3 (backup uploaded first; adds the hidden 7日前価格 columns)'
         type: choice
         default: none
-        options: [none, dry-run, migrate-dry-run, migrate, publish-all, restore-dry-run, restore, add-category-sheets, add-store-order, apply-layout, history-import-dry-run, history-import, backup-only, publish-all-official-check, add-official-settings, migrate-v2-dry-run, migrate-v2]
+        options: [none, dry-run, migrate-dry-run, migrate, publish-all, restore-dry-run, restore, add-category-sheets, add-store-order, apply-layout, history-import-dry-run, history-import, backup-only, publish-all-official-check, add-official-settings, migrate-v2-dry-run, migrate-v2, migrate-v3-dry-run, migrate-v3]
       categories:
         description: 'dry-run / publish-all: added sheets to collect and publish (pokemon_sets,one_piece_box). Empty = BOX only'
         type: string
@@ -152,7 +152,7 @@ jobs:
         run: python3 -m pokemon_box.pipeline --mode publish --only homura
 
       - name: Back up the sheets before changing their layout
-        if: ${{ (env.STORE_MODE == 'migrate' || env.STORE_MODE == 'migrate-v2' || env.STORE_MODE == 'add-category-sheets' || env.STORE_MODE == 'add-store-order' || env.STORE_MODE == 'backup-only' || env.STORE_MODE == 'add-official-settings') && !inputs.publish_homura }}
+        if: ${{ (env.STORE_MODE == 'migrate' || env.STORE_MODE == 'migrate-v2' || env.STORE_MODE == 'migrate-v3' || env.STORE_MODE == 'add-category-sheets' || env.STORE_MODE == 'add-store-order' || env.STORE_MODE == 'backup-only' || env.STORE_MODE == 'add-official-settings') && !inputs.publish_homura }}
         env:
           ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
           SPREADSHEET_ID: ${{ inputs.test_spreadsheet_id || vars.SPREADSHEET_ID }}
@@ -163,13 +163,13 @@ jobs:
       # 入っていないことを確かめてから成果物にする（表示はシート名と行番号だけ）
       - name: Check the backup holds no 当店買取 cells
         id: private_check_backup
-        if: ${{ (env.STORE_MODE == 'migrate' || env.STORE_MODE == 'migrate-v2' || env.STORE_MODE == 'add-category-sheets' || env.STORE_MODE == 'add-store-order' || env.STORE_MODE == 'backup-only' || env.STORE_MODE == 'add-official-settings') && !inputs.publish_homura }}
+        if: ${{ (env.STORE_MODE == 'migrate' || env.STORE_MODE == 'migrate-v2' || env.STORE_MODE == 'migrate-v3' || env.STORE_MODE == 'add-category-sheets' || env.STORE_MODE == 'add-store-order' || env.STORE_MODE == 'backup-only' || env.STORE_MODE == 'add-official-settings') && !inputs.publish_homura }}
         env:
           PYTHONPATH: src:.
         run: python3 -m pokemon_box.private_area backups/pre-migration-*.json
 
       - name: Keep the pre-migration backup before changing the sheet
-        if: ${{ (env.STORE_MODE == 'migrate' || env.STORE_MODE == 'migrate-v2' || env.STORE_MODE == 'add-category-sheets' || env.STORE_MODE == 'add-store-order' || env.STORE_MODE == 'backup-only' || env.STORE_MODE == 'add-official-settings') && !inputs.publish_homura }}
+        if: ${{ (env.STORE_MODE == 'migrate' || env.STORE_MODE == 'migrate-v2' || env.STORE_MODE == 'migrate-v3' || env.STORE_MODE == 'add-category-sheets' || env.STORE_MODE == 'add-store-order' || env.STORE_MODE == 'backup-only' || env.STORE_MODE == 'add-official-settings') && !inputs.publish_homura }}
         uses: actions/upload-artifact@v6
         with:
           name: sheets-backup
@@ -214,6 +214,9 @@ jobs:
           SPREADSHEET_ID: ${{ inputs.test_spreadsheet_id || vars.SPREADSHEET_ID }}
           # 価格履歴の保存先（半期ごとの別ファイル）: {"2026下期": "<ID>", ...}
           HISTORY_SPREADSHEETS: ${{ inputs.test_spreadsheet_id == '' && vars.HISTORY_SPREADSHEETS || '' }}
+          # 7日前価格の参照用（読み取りのみ）。一時コピーでの検証でも正式の価格履歴を読むが、
+          # 追記先（HISTORY_SPREADSHEETS）は空のままなので履歴には書かない
+          HISTORY_READ_SPREADSHEETS: ${{ vars.HISTORY_SPREADSHEETS }}
           PYTHONPATH: src:.
           DISCARD: ${{ inputs.discard_changes }}
           IMPORT_RUN_IDS: ${{ inputs.import_run_ids }}
@@ -259,6 +262,10 @@ jobs:
                 --backup "$(ls backups/pre-migration-*.json | tail -n 1)" ;;
             migrate-v2)
               python3 -m pokemon_box.pipeline --mode migrate-v2 \
+                --backup "$(ls backups/pre-migration-*.json | tail -n 1)" ;;
+            migrate-v3)
+              # 比較シートの右端に非表示の「店舗・第k・7日前価格」列を追加（既存の列は動かない）
+              python3 -m pokemon_box.pipeline --mode migrate-v3 \
                 --backup "$(ls backups/pre-migration-*.json | tail -n 1)" ;;
             history-import-dry-run|history-import)
               # 価格履歴ファイルだけに書く（正式スプレッドシートは読み取りの接続確認のみ）。

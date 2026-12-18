@@ -34,7 +34,8 @@ class WorkflowScheduleTests(unittest.TestCase):
         self.assertIn("options: [none, dry-run, migrate-dry-run, migrate, publish-all, "
                       "restore-dry-run, restore, add-category-sheets, add-store-order, "
                       "apply-layout, history-import-dry-run, history-import, backup-only, "
-                      "publish-all-official-check, add-official-settings, migrate-v2-dry-run, migrate-v2]", WORKFLOW)
+                      "publish-all-official-check, add-official-settings, migrate-v2-dry-run, migrate-v2, "
+                      "migrate-v3-dry-run, migrate-v3]", WORKFLOW)
 
     def test_scheduled_runs_publish_every_category_in_one_job(self):
         # Scheduled: BOX + both category sheets in the same publish-all job.

@@ -52,7 +52,7 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
             raw_dir: Path | None = None, run_info: dict | None = None,
             categories: tuple[str, ...] = (), category_factory=None,
             official_check: str = "off", official_fetchers: dict | None = None,
-            timing: dict | None = None) -> dict:
+            timing: dict | None = None, seven_day_reader=None) -> dict:
     """``raw_dir``: save collected raw data there before matching/writing.
 
     ``categories``: keys of the added comparison sheets to collect and publish
@@ -68,7 +68,12 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
     ``timing``: scheduled runs only (``schedule_timing.timing_from_env``);
     the price-fetch window and the 定期実行 record are added to it, and the
     record's run-log row is written with the run's other rows (no extra
-    request)."""
+    request).
+
+    ``seven_day_reader``: ``seven_day.read_prices`` bound to the history
+    files (None: not configured).  Used only when a layout-v3 sheet is
+    published, once per run, at the publish time; a failure leaves the
+    7日前価格 cells blank and adds a 7日前価格 warning to the run log."""
     # A:Z so row 1 also brings the 新商品検知 / 商品マスタ自動登録 settings
     # (same single request as before).
     layout = read_layout(client, client.get_values(f"'{LOG_SHEET}'!A1:{LOG_PUBLIC_LAST_COLUMN}{LAST_ROW}"))
@@ -173,8 +178,11 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
     # start is the memory of the last valid one (no extra request).
     official = _official_check(client, official_check, layout["rows"], collected, now(),
                                official_fetchers, raw_dir)
+    from .seven_day import LOG_KIND as SEVEN_DAY_KIND, SevenDayLookup
+    seven_day = SevenDayLookup(seven_day_reader, now())
     publish_kwargs = {"disabled": disabled, "log_rows": layout["rows"],
-                      "ensure_products": tuple(official.registered)}
+                      "ensure_products": tuple(official.registered),
+                      "seven_day": seven_day}
     if runs:
         try:
             summary = publish_prices(client, runs, **publish_kwargs)
@@ -326,6 +334,12 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
             f"{LOG_SHEET} {row}行目: 店舗名のない行に値があるため無視しました"
             "（店舗の行と実行ログの間には書き込まないでください）", shop="全店舗")
     entries.extend(official.entries)
+    seven_warnings = list(dict.fromkeys(
+        r["seven_day"]["warning"] for r in [summary or {}, *category_summaries.values()]
+        if (r.get("seven_day") or {}).get("warning")))
+    for warning in seven_warnings:
+        print(f"::warning title=7日前価格::{warning}")
+        entries.append((SEVEN_DAY_KIND, "warning", 0, warning, "全店舗"))
     if sort is not None:
         entries.extend(_sort_entries(sort, layout["rows"]))
     product_order = (_sort_other_sheets(client, categories, layout["rows"], entries)
@@ -348,7 +362,7 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
         now=logged_at)
     return {"publish": summary, "record_error": record_error, "categories": category_summaries, "store_order": store_order,
             "sort": sort, "product_order": product_order, "category_errors": bad_categories,
-            "official": official.as_dict(),
+            "official": official.as_dict(), "seven_day": seven_day.as_dict(),
             "stores": {label: {"state": o.state, "detail": o.detail, "counts": o.counts,
                                "failures": o.failures,
                                "warnings": [w.detail for w in o.warnings],
@@ -897,7 +911,7 @@ def _shop_id(label: str) -> str:
 
 
 MODES = ("dry-run", "publish", "migrate-dry-run", "backup", "migrate", "migrate-v2-dry-run",
-         "migrate-v2", "restore-dry-run",
+         "migrate-v2", "migrate-v3-dry-run", "migrate-v3", "restore-dry-run",
          "restore", "add-category-sheets", "add-store-order", "apply-display-order",
          "apply-layout", "add-official-settings")
 
@@ -1091,6 +1105,30 @@ def migrate_v2_from_backup(client, path: Path) -> dict:
                        for s, step in steps["sheets"].items()}}
 
 
+
+def migrate_v3_from_backup(client, path: Path) -> dict:
+    """Layout v2 → v3 (the appended, hidden 7日前価格 columns) of the
+    comparison sheets, only if the saved backup (taken by the workflow just
+    before, already uploaded) still equals the sheets.  Nothing is changed
+    when every sheet is already v3."""
+    from .backup import BackupError, create_backup, load_backup
+    from .migration_v3 import migrate as migrate_v3
+    from .restore import compare
+
+    backup = load_backup(path)
+    current = create_backup(client)["backup"]
+    if backup.get("target") and current.get("target") and backup["target"] != current["target"]:
+        raise BackupError("the backup was taken from a different spreadsheet; take a new backup")
+    changed = compare(backup, current)
+    if changed:
+        raise BackupError(f"sheet changed after the backup ({changed[:3]}); take a new backup")
+    steps = migrate_v3(client)
+    return {"migrated": bool(steps["changes"]), "backup": str(path),
+            "source": backup.get("source", {}),
+            "sheets": {s: {k: v for k, v in step.items() if k != "new_headings"}
+                       for s, step in steps["sheets"].items()}}
+
+
 def _print_restore_plan(steps: dict) -> None:
     shown = {k: v for k, v in steps.items() if k != "_plans"}
     shown["changes_total"] = len(steps["changes"])
@@ -1237,6 +1275,21 @@ def main() -> int:
             return 2
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
+    if args.mode == "migrate-v3-dry-run":
+        # Read-only: the workbook is read once and migrated in memory.
+        from .migration_v3 import rehearse as rehearse_v3
+        print(json.dumps(rehearse_v3(live), ensure_ascii=False, indent=2, default=str))
+        return 0
+    if args.mode == "migrate-v3":
+        if not args.backup:
+            parser.error("--backup (from --mode backup, already uploaded) is required")
+        try:
+            result = migrate_v3_from_backup(live, args.backup)
+        except BackupError as exc:
+            print(f"migration v3 not started: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
     if args.mode == "publish":
         from .backup import run_source
         from . import schedule_timing
@@ -1259,9 +1312,14 @@ def main() -> int:
             return state
 
         try:
+            from .seven_day import reader_from_env
+            # Read-only: the history files are only read here (also on a
+            # temporary copy, where HISTORY_SPREADSHEETS — the append
+            # target — is empty and nothing is appended).
+            reader = reader_from_env(os.environ, official_id=live.spreadsheet_id, token=token)
             result = run_all(live, only=only, raw_dir=args.raw_dir, run_info=info,
                              categories=categories, official_check=args.official_check,
-                             timing=timing)
+                             timing=timing, seven_day_reader=reader)
         except Exception as exc:  # the sheet write stopped: the job fails
             report_to_actions(None, error=f"{type(exc).__name__}: {exc}")
             mark_failed_history(args.raw_dir)
