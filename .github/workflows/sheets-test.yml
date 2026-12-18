@@ -70,6 +70,18 @@ jobs:
       STORE_MODE: ${{ github.event_name == 'schedule' && 'publish-all' || inputs.store_mode }}
       SCHEDULED: ${{ github.event_name == 'schedule' }}
     steps:
+      # main 以外のブランチからの実行は、検証用の一時コピー（test_spreadsheet_id）を
+      # 指定したときだけ許可する（正式シート・価格履歴には書かない）。認証より前に止める
+      - name: Refuse a non-main branch without a temporary copy
+        env:
+          REF: ${{ github.ref }}
+          TEST_ID: ${{ inputs.test_spreadsheet_id }}
+        run: |
+          if [ "$REF" != "refs/heads/main" ] && [ -z "$(printf '%s' "$TEST_ID" | tr -d '[:space:]')" ]; then
+            echo "::error title=実行を停止::main 以外のブランチ（${REF}）からは test_spreadsheet_id（検証用の一時コピー）を指定したときだけ実行できます"
+            exit 1
+          fi
+
       # 定期実行の開始遅延の記録用（追加のAPI呼び出しなし）。ジョブ開始時刻を後の手順へ渡す
       - name: Record the job start time
         run: echo "JOB_STARTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"

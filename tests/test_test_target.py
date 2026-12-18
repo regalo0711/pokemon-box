@@ -35,5 +35,63 @@ class TestTargetTests(unittest.TestCase):
         self.assertIn("${{ inputs.test_spreadsheet_id || vars.SPREADSHEET_ID }}", text)
 
 
+class BranchGuardTests(unittest.TestCase):
+    """A run from any branch but main needs a temporary copy; then the price
+    history is never written (reading it for 7日前価格 is allowed)."""
+
+    def setUp(self):
+        self.text = Path(".github/workflows/sheets-test.yml").read_text(encoding="utf-8")
+
+    def guard_script(self):
+        start = self.text.index("- name: Refuse a non-main branch without a temporary copy")
+        block = self.text[start:self.text.index("- name:", start + 10)]
+        lines = block.split("run: |\n", 1)[1].splitlines()
+        script = []
+        for line in lines:
+            if not line.startswith(" " * 10):
+                break  # end of the run block
+            script.append(line[10:])
+        return "\n".join(script)
+
+    def run_guard(self, ref, test_id):
+        import os
+        import subprocess
+        env = {**os.environ, "REF": ref, "TEST_ID": test_id}
+        return subprocess.run(["bash", "-c", self.guard_script()], env=env,
+                              capture_output=True, text=True).returncode
+
+    def test_the_guard_is_the_first_step(self):
+        steps = self.text.index("    steps:")
+        self.assertEqual(self.text.index("      - name:", steps),
+                         self.text.index("      - name: Refuse a non-main branch"))
+        self.assertLess(self.text.index("Refuse a non-main branch"),
+                        self.text.index("Authenticate Google Cloud"))
+
+    def test_main_runs_with_or_without_a_copy(self):
+        self.assertEqual(self.run_guard("refs/heads/main", ""), 0)
+        self.assertEqual(self.run_guard("refs/heads/main", COPY), 0)
+
+    def test_another_branch_needs_a_copy(self):
+        for ref in ("refs/heads/dev7/layout", "refs/heads/main-test", "refs/tags/v1",
+                    "refs/pull/1/merge"):
+            for blank in ("", "  ", "\t"):
+                self.assertEqual(self.run_guard(ref, blank), 1, (ref, blank))
+            self.assertEqual(self.run_guard(ref, COPY), 0, ref)
+
+    def test_history_is_never_written_with_a_copy(self):
+        import re
+        # Every step that gets the history destination gets it empty while a
+        # copy is named; only the read-only 7日前 source keeps it.
+        for line in re.findall(r"^\s*HISTORY_SPREADSHEETS:.*$", self.text, re.M):
+            self.assertIn("inputs.test_spreadsheet_id == '' && vars.HISTORY_SPREADSHEETS || ''",
+                          line)
+        self.assertIn("HISTORY_READ_SPREADSHEETS: ${{ vars.HISTORY_SPREADSHEETS }}", self.text)
+
+    def test_no_spreadsheet_id_in_the_workflow(self):
+        import re
+        # IDs come only from repository variables and the run's input.
+        self.assertFalse(re.search(r"[A-Za-z0-9_-]{40,}", self.text))
+
+
 if __name__ == "__main__":
     unittest.main()
