@@ -126,9 +126,9 @@ class LocateTests(unittest.TestCase):
 
     def test_two_store_tables_are_refused(self):
         client = new_client(master_row("ブラックボルト", "ブラックボルト"))
-        set_cell(client, "R1", "店舗")
-        set_cell(client, "S1", "取得ON/OFF")
-        self.assert_refused(client, "appears again")
+        set_cell(client, "O1", "店舗")
+        set_cell(client, "AK1", "取得ON/OFF")
+        self.assert_refused(client, "more than once")
 
     def test_store_table_moved_without_the_marker_is_refused(self):
         client = new_client(master_row("ブラックボルト", "ブラックボルト"))
@@ -142,7 +142,7 @@ class LocateTests(unittest.TestCase):
 
     def test_a_duplicated_detail_heading_is_refused(self):
         client = new_client(master_row("ブラックボルト", "ブラックボルト"))
-        set_cell(client, "P1", "件数急減警告")
+        set_cell(client, "O1", "件数急減警告")
         self.assert_refused(client, "件数急減警告")
 
     def test_details_shifted_off_ag_aj_are_refused(self):
@@ -176,14 +176,147 @@ class LocateTests(unittest.TestCase):
             set_cell(client, f"{c}{LOG_ROW}", "")
         self.assert_refused(client, "実行日時")
 
-    def test_a_misplaced_store_order_only_disables_the_order(self):
+    def test_a_misplaced_store_order_is_refused(self):
         client = new_client(master_row("ブラックボルト", "ブラックボルト"))
         set_cell(client, "L1", "メモ")
-        located = locate(client)
-        self.assertTrue(located.order_problem)
-        self.assertFalse(located.is_managed(1, 11))  # L is not GitHub's then
+        self.assert_refused(client, "L1")
         with self.assertRaises(ValueError):
             read_store_order(client)
+
+
+class StrictDetectionTests(unittest.TestCase):
+    """Every heading of both layouts is checked: one missing, renamed or
+    repeated, or the two layouts mixed, stops everything (no write, no
+    backup), and no private value appears in what is reported."""
+
+    def refused(self, client, text="", *, backup=True):
+        """``backup=False``: an old-family sheet (店舗 / 取得ON/OFF in A1:B1,
+        no new-layout headings) may still be backed up, so that a legacy
+        or half-migrated sheet can be restored; its private columns are
+        found by the V1 marker and left out (private_area)."""
+        before = [list(r) for r in client.grids[G]]
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            with self.assertRaises(SettingsLayoutError) as caught:
+                read_settings(client)
+            with self.assertRaises(ValueError):
+                run(client, {"homura": result(rec("homura", "ブラックボルト", "シュリンクあり", 9000))})
+            if backup:
+                with self.assertRaises(BackupError):
+                    create_backup(client, now=T)
+        self.assertIn(text, str(caught.exception))
+        self.assertEqual(client.grids[G], before)  # nothing written
+        self.assertNotIn(SECRET, out.getvalue() + str(caught.exception))
+
+    def test_each_new_heading_missing_or_renamed(self):
+        cells = {"A1": "当店買取設定", "F1": "店舗", "G1": "取得ON/OFF", "H1": "シュリンクあり件数",
+                 "I1": "シュリンクなし件数", "J1": "最終更新日時", "K1": "取得状態",
+                 "L1": "店舗表示順", "M1": "表示順", "P1": "新商品検知",
+                 "R1": "商品マスタ自動登録", "T1": "自動登録の承認",
+                 "AG1": "件数急減閾値", "AH1": "件数急減警告", "AI1": "エラー詳細", "AJ1": "備考",
+                 f"A{LOG_ROW}": "実行日時", f"B{LOG_ROW}": "店舗", f"F{LOG_ROW}": "詳細"}
+        for a1, heading in cells.items():
+            for value in ("", heading + "（旧）"):
+                with self.subTest(cell=a1, value=value):
+                    client = new_client(master_row("ブラックボルト", "ブラックボルト"))
+                    self.assertEqual(cell(client, a1), heading)
+                    set_cell(client, a1, value)
+                    self.refused(client)
+
+    def test_each_new_heading_repeated(self):
+        for a1, heading in (("O1", "店舗"), ("O1", "表示順"), ("Q1", "店舗表示順"),
+                            ("S1", "新商品検知"), ("U1", "備考"), ("AK1", "取得状態")):
+            with self.subTest(cell=a1, heading=heading):
+                client = new_client(master_row("ブラックボルト", "ブラックボルト"))
+                set_cell(client, a1, heading)
+                if a1 == "AK1":
+                    # AK is private: never read, so a copy there is not seen
+                    # (and never written either).
+                    self.assertEqual(read_settings(client).located.kind, NEW)
+                    continue
+                self.refused(client, "more than once")
+
+    def test_a_second_log_heading_in_column_a(self):
+        client = new_client(master_row("ブラックボルト", "ブラックボルト"))
+        set_cell(client, "A200", "実行日時")
+        self.refused(client, "実行日時")
+
+    def test_each_old_heading_missing_or_renamed(self):
+        for n, heading in enumerate(SETTINGS_HEADERS):
+            a1 = f"{'ABCDEFGHIJ'[n]}1"
+            for value in ("", heading + "（旧）"):
+                with self.subTest(cell=a1, value=value):
+                    client = workbook(master_row("ブラックボルト", "ブラックボルト"))
+                    set_cell(client, a1, value)
+                    self.refused(client, backup=n < 2)
+
+    def test_old_k1_is_the_store_order_or_empty(self):
+        client = workbook(master_row("ブラックボルト", "ブラックボルト"))
+        self.assertEqual(read_settings(client).located.order_column, None)  # empty: not set up
+        add_store_order_setting(client)
+        self.assertEqual(read_settings(client).located.order_column, 10)    # K
+        for value in ("メモ", "店舗表示順 "[:-1] + "２"):
+            with self.subTest(value=value):
+                client = workbook(master_row("ブラックボルト", "ブラックボルト"))
+                set_cell(client, "K1", value)
+                self.refused(client, "K1", backup=False)
+
+    def test_old_store_order_elsewhere_or_repeated(self):
+        client = workbook(master_row("ブラックボルト", "ブラックボルト"))
+        set_cell(client, "N1", "店舗表示順")
+        self.refused(client, "K1", backup=False)
+        client = workbook(master_row("ブラックボルト", "ブラックボルト"))
+        add_store_order_setting(client)
+        set_cell(client, "N1", "店舗表示順")
+        self.refused(client, "more than once", backup=False)
+        client = workbook(master_row("ブラックボルト", "ブラックボルト"))
+        set_cell(client, "N1", "取得状態")
+        self.refused(client, "more than once", backup=False)
+
+    def test_old_log_heading_missing_or_repeated(self):
+        client = workbook(master_row("ブラックボルト", "ブラックボルト"))
+        rows = client.grids[G]
+        log = next(n for n, r in enumerate(rows) if r[:6] == LOG_HEADERS)
+        rows.append(list(LOG_HEADERS))
+        self.refused(client, "run log heading", backup=False)
+        client = workbook(master_row("ブラックボルト", "ブラックボルト"))
+        client.grids[G][log][0] = "日時"
+        self.refused(client, "run log heading", backup=False)
+
+    def test_old_sheet_wider_than_u_needs_the_marker_in_v1(self):
+        client = workbook(master_row("ブラックボルト", "ブラックボルト"))
+        client.column_counts[G] = 30
+        self.refused(client, "V1")
+        client = workbook(master_row("ブラックボルト", "ブラックボルト"))
+        client.column_counts[G] = 30
+        set_cell(client, "W1", "当店買取設定")  # further right: V..W unmarked
+        self.refused(client, "V1")
+        client = workbook(master_row("ブラックボルト", "ブラックボルト"))
+        client.column_counts[G] = 30
+        set_cell(client, "V1", "当店買取設定")
+        set_cell(client, "W1", f"{SECRET}-率")
+        spy = ReadSpy(client)
+        self.assertEqual(read_settings(client).located.kind, OLD)
+        self.assertTrue(all(c <= 21 for _, c in spy.cells()))  # V1 itself, nothing right of it
+        self.assertIn((0, 21), spy.cells())
+
+    def test_the_two_layouts_mixed(self):
+        # Old store table with the new marker in A1.
+        client = workbook(master_row("ブラックボルト", "ブラックボルト"))
+        set_cell(client, "A1", "当店買取設定")
+        self.refused(client, "F1:K1")
+        # New sheet with 「店舗」 typed into A1: refused from A1 and F1:K1
+        # alone (B1:E1, private, are never read).
+        client = new_client(master_row("ブラックボルト", "ブラックボルト"))
+        set_cell(client, "A1", "店舗")
+        spy = ReadSpy(client)
+        self.refused(client, "mixed")
+        self.assertFalse(spy.cells() & {(0, c) for c in range(1, 5)})
+        # New sheet that still carries the old store table in A1:J1.
+        client = new_client(master_row("ブラックボルト", "ブラックボルト"))
+        for n, h in enumerate(SETTINGS_HEADERS):
+            set_cell(client, f"{'ABCDEFGHIJ'[n]}1", h)
+        self.refused(client)
 
 
 class GuardTests(unittest.TestCase):
@@ -207,13 +340,20 @@ class GuardTests(unittest.TestCase):
             def batch_get_values(self, *a, **k):
                 self.calls += 1
                 return self.inner.batch_get_values(*a, **k)
+
+            def metadata(self):
+                self.calls += 1
+                return self.inner.metadata()
         new, old = Counting(new_client()), Counting(workbook())
         read_settings(new)
         read_settings(old)
-        self.assertEqual((new.calls, old.calls), (3, 3))   # first read of a run
+        # First read of a run: A1+F1:K1, then new: two batch reads; old: the
+        # grid width (for the V1 marker rule) and A1:U.
+        self.assertEqual((new.calls, old.calls), (3, 3))
         read_settings(new)
         read_settings(old)
-        self.assertEqual((new.calls, old.calls), (5, 5))   # then A1 (A1:J1) + one read
+        # Then new: A1 + one batch read; old: A1+F1:K1 + A1:U.
+        self.assertEqual((new.calls, old.calls), (5, 5))
 
 
 class NewLayoutRunTests(unittest.TestCase):
@@ -275,25 +415,28 @@ class NewLayoutRunTests(unittest.TestCase):
         self.assertEqual(rows[-1][5], "new")
         self.assertLessEqual(len(rows), LOG_CAPACITY)
 
-    def test_store_order_is_added_in_l_and_read_back(self):
-        result_ = add_store_order_setting(self.client, REQUESTED_ORDER)
-        self.assertEqual(result_["column"], "L")
-        self.assertEqual(cell(self.client, "L1"), "店舗表示順")
+    def test_store_order_is_read_from_l(self):
+        # The stage-6 sheet always has 店舗表示順 in L1 (required): adding it
+        # again changes nothing; the operator's numbers in L are used.
+        self.assertEqual(add_store_order_setting(self.client, REQUESTED_ORDER),
+                         {"added": False, "column": "L"})
+        stores = read_layout(self.client)["stores"]
+        from pokemon_box.shops import SHOP_BY_ID
+        for n, shop_id in enumerate(REQUESTED_ORDER, start=1):
+            set_cell(self.client, f"L{stores[SHOP_BY_ID[shop_id].label][0]}", n)
         self.assertEqual(read_store_order(self.client)["order"], REQUESTED_ORDER)
         self.assertEqual(private_snapshot(self.client), self.secrets)
         self.assertEqual(cell(self.client, "L13"), "")
 
-    def test_add_settings_writes_only_missing_row1_settings(self):
+    def test_add_settings_has_nothing_to_add_in_the_new_layout(self):
+        # P1 / R1 / T1 are required headings of the new layout: present, so
+        # add-official-settings writes nothing (and never into O..U blindly).
+        before = [list(r) for r in self.client.grids[G]]
         out = add_settings(self.client)
-        self.assertTrue(out["added"])
-        self.assertEqual(out["columns_added"], 0)
-        for a1 in out["cells"]:
-            self.assertRegex(a1, r"!(O|P|Q|R|S|T)1:(O|P|Q|R|S|T)1$")
-        self.assertEqual(cell(self.client, "O1"), "新商品検知")
-        self.assertEqual(private_snapshot(self.client), self.secrets)
-        again = add_settings(self.client)
-        self.assertFalse(again["added"])
-        self.assertEqual(again["cells"], [])
+        self.assertFalse(out["added"])
+        self.assertEqual(out["cells"], [])
+        self.assertEqual(self.client.grids[G], before)
+        self.assertEqual(cell(self.client, "P1"), "新商品検知")
 
     def test_apply_layout_leaves_the_new_layout_widths(self):
         _, summary = layout_requests(self.client)

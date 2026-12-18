@@ -8,35 +8,41 @@ Old layout (official sheet until the switch)::
 
     A1:J1 exactly 店舗, 取得ON/OFF, シュリンクあり件数, シュリンクなし件数,
     最終更新日時, 取得状態, 件数急減閾値, 件数急減警告, エラー詳細, 備考;
-    K 店舗表示順, row 1 up to U システム設定, run log (実行日時 …) in A:F
-    below the store rows.  V1 「当店買取設定」 and everything right of it:
-    private (never read).
+    K1 「店舗表示順」 (or empty until add-store-order), row 1 up to U
+    システム設定, run log (実行日時 …) in A:F below the store rows, exactly
+    once.  A sheet wider than U must have 「当店買取設定」 in V1 (the only
+    cell right of U ever read); V and everything right of it: private.
 
 New layout (stage 6, 2026-12-18)::
 
     A1 「当店買取設定」 (the marker: the only cell of A1:E57 ever read);
-    F1:K1 exactly 店舗 … 取得状態 with the store rows 2..12, L 店舗表示順
-    (or empty), M1:U1 システム設定, AG1:AJ1 exactly 件数急減閾値 … 備考 with
-    rows 2..12, and the run log from its 「実行日時」 heading (A58 or lower)
-    in A:F.  F13:L13 is read too (a read-only probe, part of the store
-    block): it must be empty, the private rate table starts below it.
-    Everything else (A1:K57 around the store table, V1:AF1, AK.., AH60:AM155,
-    AS:CB …) is private.
+    F1:K1 exactly 店舗 … 取得状態 with the store rows 2..12, L1 「店舗表示順」,
+    M1 「表示順」, P1 「新商品検知」, R1 「商品マスタ自動登録」, T1 「自動登録の
+    承認」 (values right of each), AG1:AJ1 exactly 件数急減閾値 … 備考 with
+    rows 2..12, and the run log from its single 「実行日時」 heading (A58 or
+    lower) in A:F.  F13:L13 is read too (part of the store block): it must
+    be empty, the private rate table starts below it.  Everything else
+    (A1:K57 around the store table, V1:AF1, AK.., AH60:AM155, AS:CB …) is
+    private.
 
-Positions are fixed by the specification and checked by heading: anything
-else (a heading missing, moved or repeated, a store row in row 13, the log
-heading not found exactly once in column A from row 58, A1 neither the
-marker nor the old store table) raises ``SettingsLayoutError`` and callers
-write nothing.
+Every heading above is checked.  One missing, renamed, moved or repeated,
+a store row in row 13, the log heading not found exactly once, the two
+layouts mixed (A1 「店舗」 with the new F1:K1, or the marker with the old
+ones), or A1 neither → ``SettingsLayoutError``: callers write nothing and
+no backup is taken of a new-layout sheet.  (A backup still accepts the
+old family by A1:B1 and the V1 marker so that legacy and half-migrated
+sheets stay restorable; their private columns are left out by marker.)
 
-Reads, in order: A1 alone decides the layout (old: then A1:J1, then A1:U;
-new: then F1:U1, AG1:AJ1 and column A from row 58 to find the log heading,
-then F2:L13, AG2:AJ12 and A{log}:F).  Later reads in the same process skip
-the search (the layout is remembered on the client) but still read A1 (old:
-A1:J1) first.  ``read_settings`` returns a grid from A1 with every cell
-outside the GitHub blocks blank, so the readers written for the old layout
-(store rows by name, run log below its heading, row-1 settings by heading)
-work unchanged on it.
+Reads, in order: A1 and F1:K1 in one request tell the layouts apart
+(both are GitHub's cells in either layout).  Old: the grid width (when
+wider than U, V1 is read with A1:U) and A1:U.  New: F1:U1, AG1:AJ1 and
+column A from row 58 to find the log heading, then F2:L13, AG2:AJ12 and
+A{log}:F.  Later reads in the same process skip the search (the layout is
+remembered on the client) but still read A1 (old: A1 and F1:K1) first.
+``read_settings`` returns a grid from A1 with every cell outside the
+GitHub blocks blank, so the readers written for the old layout (store
+rows by name, run log below its heading, row-1 settings by heading) work
+unchanged on it.
 """
 from __future__ import annotations
 
@@ -71,6 +77,16 @@ NEW_LAYOUT_PRIVATE = (
     (0, 21, None, 32),                              # V:AF
     (0, 36, None, None),                            # AK.. (AS:CB helpers, memo trigger)
 )
+
+# Row-1 system settings (システム設定) of the new layout, fixed positions
+# (0-based columns; the value sits right of each heading).  The texts are
+# those of export.SORT_HEADER and official_check.*_HEADER (not imported:
+# import cycle).
+SORT_HEADING = "表示順"
+NEW_SYSTEM_HEADINGS = ((12, SORT_HEADING), (15, "新商品検知"), (17, "商品マスタ自動登録"),
+                       (19, "自動登録の承認"))
+SYSTEM_HEADINGS = tuple(h for _, h in NEW_SYSTEM_HEADINGS)
+OLD_ORDER_COLUMN = len(SETTINGS_HEADERS)  # K
 
 _CACHE = "_pokemon_box_settings_layout"
 
@@ -206,14 +222,28 @@ def is_old_header(row1: list) -> bool:
     return [_text(v) for v in _row([row1], len(SETTINGS_HEADERS))] == list(SETTINGS_HEADERS)
 
 
+def _repeated(texts: list, headings) -> list[str]:
+    return [h for h in headings if texts.count(h) > 1]
+
+
 def _old_facts(row1: list) -> dict:
+    """Old layout: A1:J1 exactly the store table, K1 「店舗表示順」 or empty
+    (before add-store-order), no heading of the store table or 店舗表示順
+    repeated in A1:U1."""
     if not is_old_header(row1):
         raise SettingsLayoutError("settings/log headings changed")
-    order = [c for c in range(min(len(row1), ROW1_LAST)) if _text(row1[c]) == ORDER_HEADER]
-    problem = "店舗表示順 heading appears more than once" if len(order) > 1 else ""
+    texts = [_text(v) for v in _row([row1], ROW1_LAST)]
+    if texts[OLD_ORDER_COLUMN] not in (ORDER_HEADER, ""):
+        raise SettingsLayoutError(f"設定・ログ: K1 must be 「{ORDER_HEADER}」 or empty in the old layout")
+    # (A repeated システム設定 heading is handled where it is read, as before.)
+    repeated = _repeated(texts, (*SETTINGS_HEADERS, ORDER_HEADER))
+    if repeated:
+        raise SettingsLayoutError(f"設定・ログ: heading 「{repeated[0]}」 appears more than once in row 1")
+    if ORDER_HEADER in texts and texts.index(ORDER_HEADER) != OLD_ORDER_COLUMN:
+        raise SettingsLayoutError(f"設定・ログ: 「{ORDER_HEADER}」 must be in K1 in the old layout")
     return {"kind": OLD, "columns": {h: n for n, h in enumerate(SETTINGS_HEADERS)},
-            "order_column": order[0] if len(order) == 1 else None, "store_first": 0,
-            "order_problem": problem}
+            "order_column": OLD_ORDER_COLUMN if texts[OLD_ORDER_COLUMN] == ORDER_HEADER else None,
+            "store_first": 0, "order_problem": ""}
 
 
 # --- new layout -------------------------------------------------------------------
@@ -230,22 +260,20 @@ def _new_facts(a1, f_to_u: list, ag_to_aj: list) -> dict:
     if details != list(STORE_DETAILS):
         raise SettingsLayoutError("設定・ログ: AG1:AJ1 are not 件数急減閾値・件数急減警告・"
                                   "エラー詳細・備考")
-    rest = f_to_u[len(STORE_CORE):]
-    for h in (*STORE_CORE, *STORE_DETAILS):
-        if h in rest:
-            raise SettingsLayoutError(f"設定・ログ: heading 「{h}」 appears again in row 1")
+    order_col = NEW_STORE_FIRST + len(STORE_CORE)
+    expected = {order_col: ORDER_HEADER, **dict(NEW_SYSTEM_HEADINGS)}
+    for col, heading in expected.items():
+        if f_to_u[col - NEW_STORE_FIRST] != heading:
+            raise SettingsLayoutError(f"設定・ログ: {column_letter(col)}1 must be 「{heading}」 "
+                                      "in the new layout")
+    repeated = _repeated(f_to_u + details, (*STORE_CORE, *STORE_DETAILS, ORDER_HEADER,
+                                            *SYSTEM_HEADINGS))
+    if repeated:
+        raise SettingsLayoutError(f"設定・ログ: heading 「{repeated[0]}」 appears more than once in row 1")
     columns = {h: NEW_STORE_FIRST + n for n, h in enumerate(STORE_CORE)}
     columns.update({h: NEW_DETAIL_FIRST + n for n, h in enumerate(STORE_DETAILS)})
-    order_col = NEW_STORE_FIRST + len(STORE_CORE)
-    order_hits = [order_col + n for n, v in enumerate(rest) if v == ORDER_HEADER]
-    problem = ""
-    if order_hits and order_hits != [order_col]:
-        problem = f"店舗表示順 heading must be in {column_letter(order_col)}1 only (right of 取得状態)"
-    elif not order_hits and rest[0]:
-        problem = f"{column_letter(order_col)}1 holds another heading than 店舗表示順"
-    return {"kind": NEW, "columns": columns,
-            "order_column": order_col if order_hits == [order_col] else None,
-            "store_first": NEW_STORE_FIRST, "order_problem": problem}
+    return {"kind": NEW, "columns": columns, "order_column": order_col,
+            "store_first": NEW_STORE_FIRST, "order_problem": ""}
 
 
 def _new_located(facts: dict, log_row: int, separator: list) -> Located:
@@ -337,38 +365,75 @@ def _a1(client):
 
 
 _UNREAD = object()
+OLD_F_TO_J = tuple(SETTINGS_HEADERS[5:])  # F1:J1 of the old layout (取得状態 … 備考)
+
+
+def _probe(client) -> tuple:
+    """A1 and F1:K1 in one request.  Both are GitHub's cells in either layout
+    (new: the marker and the store headings; old: inside A:U), so the layout
+    is told apart before any other cell is read."""
+    a1, f_to_k = client.batch_get_values([f"'{LOG_SHEET}'!A1:A1",
+                                          _rng(NEW_STORE_FIRST, 1, NEW_STORE_FIRST + 5, 1)])
+    return _row(a1, 1)[0], [_text(v) for v in _row(f_to_k, 6)]
+
+
+def _kind(a1, f_to_k: list) -> str:
+    """OLD or NEW from A1 and F1:K1, or SettingsLayoutError (a mix of both,
+    or neither)."""
+    core = f_to_k == list(STORE_CORE)
+    if _text(a1) == LOG_PRIVATE_MARKER:
+        if not core:
+            raise SettingsLayoutError("設定・ログ: A1 is 「当店買取設定」 but F1:K1 are not the store "
+                                      "table headings (店舗 … 取得状態); layout unknown")
+        return NEW
+    if _text(a1) == STORE_HEADER:
+        if core:
+            raise SettingsLayoutError("設定・ログ: A1 is 「店舗」 (old layout) but F1:K1 are the new "
+                                      "layout's store headings; the two layouts are mixed")
+        if f_to_k[:5] != list(OLD_F_TO_J):
+            raise SettingsLayoutError("settings/log headings changed")
+        if f_to_k[5] not in (ORDER_HEADER, ""):
+            raise SettingsLayoutError(f"設定・ログ: K1 must be 「{ORDER_HEADER}」 or empty in the old layout")
+        return OLD
+    raise SettingsLayoutError(f"設定・ログ: A1 is neither 「{LOG_PRIVATE_MARKER}」 nor the old "
+                              "store table; layout unknown")
 
 
 def read_settings(client, last_row: int = DEFAULT_LAST_ROW, *, a1=_UNREAD) -> SettingsRows:
     """設定・ログ rows from A1 with only GitHub's blocks read (module doc).
     Raises ``SettingsLayoutError`` when the layout is ambiguous.  ``a1``: the
-    value of A1 when the caller has just read it (not read again)."""
+    value of A1 when the caller has just read it as the 当店買取設定 marker
+    (not read again)."""
     cached = getattr(client, _CACHE, None)
     if a1 is not _UNREAD and _text(a1) == LOG_PRIVATE_MARKER:
         return _read_new(client, last_row, cached if isinstance(cached, tuple) else None)
-    if cached == OLD:
-        head = _row(client.get_values(_rng(0, 1, len(SETTINGS_HEADERS) - 1, 1)), len(SETTINGS_HEADERS))
-        if is_old_header(head):
-            return _read_old(client, last_row)
+    if isinstance(cached, tuple):
+        # New layout seen before: A1 again, then the blocks (re-checked).
+        if _text(_a1(client)) == LOG_PRIVATE_MARKER:
+            return _read_new(client, last_row, cached)
         _forget(client)
-        if _text(head[0]) != LOG_PRIVATE_MARKER:
-            raise SettingsLayoutError("設定・ログ: the old store-table headings changed")
+    first, f_to_k = _probe(client)
+    if _kind(first, f_to_k) == NEW:
+        _forget(client)
         return _read_new(client, last_row, None)
-    a1 = _a1(client)
-    if _text(a1) == LOG_PRIVATE_MARKER:
-        return _read_new(client, last_row, cached if isinstance(cached, tuple) else None)
-    _forget(client)
-    if _text(a1) != STORE_HEADER:
-        raise SettingsLayoutError(f"設定・ログ: A1 is neither 「{LOG_PRIVATE_MARKER}」 nor the old "
-                                  "store table; layout unknown")
-    head = _row(client.get_values(_rng(0, 1, len(SETTINGS_HEADERS) - 1, 1)), len(SETTINGS_HEADERS))
-    if not is_old_header(head):
-        raise SettingsLayoutError("settings/log headings changed")
-    return _read_old(client, last_row)
+    return _read_old(client, last_row, check_marker=cached != OLD)
 
 
-def _read_old(client, last_row: int) -> SettingsRows:
-    rows = client.get_values(_rng(0, 1, ROW1_LAST - 1, last_row))
+def _read_old(client, last_row: int, *, check_marker: bool = True) -> SettingsRows:
+    """A1:U (the old layout's GitHub columns).  ``check_marker``: when the
+    sheet is wider than U, V1 must be the 当店買取設定 marker (else the
+    columns from V could be anything, and nothing is read or written)."""
+    ranges = [_rng(0, 1, ROW1_LAST - 1, last_row)]
+    if check_marker:
+        props = next(s["properties"] for s in client.metadata()["sheets"]
+                     if s["properties"]["title"] == LOG_SHEET)
+        if props["gridProperties"]["columnCount"] > ROW1_LAST:
+            ranges.append(_rng(ROW1_LAST, 1, ROW1_LAST, 1))  # V1 only
+    found = client.batch_get_values(ranges)
+    rows = found[0]
+    if len(ranges) > 1 and _text(_row(found[1], 1)[0]) != LOG_PRIVATE_MARKER:
+        raise SettingsLayoutError(f"設定・ログ has columns right of U but V1 is not the "
+                                  f"「{LOG_PRIVATE_MARKER}」 marker (private area); layout unknown")
     if not rows or not is_old_header(rows[0]):
         raise SettingsLayoutError("settings/log headings changed")
     out = SettingsRows(rows)
@@ -474,13 +539,15 @@ def backup_settings(client, row_count: int, column_count: int) -> SettingsRows |
     Old layout with more than 21 columns: the marker must be in row 1 no
     further right than V, or the backup is refused (otherwise private
     columns would be saved unredacted).  Raises when the layout is unclear."""
-    a1 = _a1(client)
-    if _text(a1) == LOG_PRIVATE_MARKER:
+    a1, f_to_k = _probe(client)
+    if _text(a1) == LOG_PRIVATE_MARKER or f_to_k == list(STORE_CORE):
+        _kind(a1, f_to_k)  # a mix of both layouts raises here
         return read_settings(client, row_count, a1=a1)
     if _text(a1) != STORE_HEADER:
         raise SettingsLayoutError(f"設定・ログ: A1 is neither 「{LOG_PRIVATE_MARKER}」 nor the old "
                                   "store table; not backed up")
-    head = _row(client.get_values(_rng(0, 1, ROW1_LAST, 1)), ROW1_LAST + 1)  # A1:V1
+    last = min(ROW1_LAST, column_count - 1)  # never past the grid
+    head = _row(client.get_values(_rng(0, 1, last, 1)), ROW1_LAST + 1)  # A1:V1
     # The old family (also legacy and half-migrated sheets, which restore
     # needs): 店舗 / 取得ON/OFF in A1:B1.
     if [_text(v) for v in head[:2]] != [STORE_HEADER, "取得ON/OFF"]:

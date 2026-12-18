@@ -165,6 +165,14 @@ class Counting:
         self.reads += 1
         return self.inner.get_values(*a, **k)
 
+    def batch_get_values(self, *a, **k):
+        self.reads += 1
+        return self.inner.batch_get_values(*a, **k)
+
+    def metadata(self):
+        self.reads += 1
+        return self.inner.metadata()
+
     def batch_update_values(self, *a, **k):
         self.writes += 1
         return self.inner.batch_update_values(*a, **k)
@@ -189,7 +197,7 @@ class RunRecordTests(unittest.TestCase):
                    ("状態別件数", "info", 2, "未開封", "マサイ")]
         write_run_records(counting, [(settings, {"シュリンクあり": 3}, T, "success",
                                       {"warning": "", "error": ""})], entries, now=T)
-        # One read of the rows (after the A1:J1 layout check) and one write.
+        # One read of the rows (after the A1 / F1:K1 layout check) and one write.
         self.assertEqual((counting.reads, counting.writes), (2, 1))
         self.assertEqual([r[1:5] for r in self.logs(sheet)],
                          [["マサイ", "全件取得", "success", 3], ["マサイ", "状態別件数", "info", 2]])

@@ -48,9 +48,10 @@ def set_numbers(client, numbers):
     """numbers: {shop_id: value} written into the 店舗表示順 column."""
     rows = client.grids[LOG_SHEET]
     col = rows[0].index(STORE_ORDER_HEADER)
-    for row in rows:
-        if row and row[0] in {LABEL[k] for k in numbers}:
-            sid = next(k for k, v in LABEL.items() if v == row[0])
+    label = rows[0].index("店舗")  # A (old layout) or F (new layout, rows 2..12)
+    for row in (rows if label == 0 else rows[:12]):
+        if len(row) > label and row[label] in {LABEL[k] for k in numbers}:
+            sid = next(k for k, v in LABEL.items() if v == row[label])
             row += [""] * (col + 1 - len(row))
             row[col] = numbers[sid]
 

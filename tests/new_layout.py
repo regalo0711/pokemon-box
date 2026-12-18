@@ -87,6 +87,10 @@ def convert(old_rows, *, log_row=LOG_ROW):
             grid[r][details[h]] = row[6 + c]
         if order is not None:
             grid[r][11] = row[order]
+        elif r == 0:
+            grid[0][11] = "店舗表示順"  # the stage-6 sheet always has it
+        elif row[0] not in ("", None):
+            grid[r][11] = r  # the stores' current order (nothing moves)
     # Row-1 system settings: everything right of the store table / order,
     # moved to start at M1.
     extra = [v for c, v in enumerate(old_rows[0]) if c >= len(SETTINGS_HEADERS) and c != order]
@@ -94,6 +98,14 @@ def convert(old_rows, *, log_row=LOG_ROW):
         extra = extra[1:]
     for n, value in enumerate(extra[:9]):
         grid[0][12 + n] = value
+    # The stage-6 sheet has every システム設定 (M1 表示順, P1 新商品検知,
+    # R1 商品マスタ自動登録, T1 自動登録の承認); missing ones get their defaults.
+    for col, heading, value in ((12, "表示順", "発売日が新しい順"), (15, "新商品検知", "OFF"),
+                                (17, "商品マスタ自動登録", "OFF"), (19, "自動登録の承認", "")):
+        if heading not in grid[0][12:21]:
+            if grid[0][col] not in ("", None) or grid[0][col + 1] not in ("", None):
+                raise ValueError(f"row 1 of the old sheet does not fit the stage-6 settings")
+            grid[0][col], grid[0][col + 1] = heading, value
     for n, row in enumerate(old_rows[old_log:]):
         for c in range(6):
             grid[log_row - 1 + n][c] = row[c] if c < len(row) else ""

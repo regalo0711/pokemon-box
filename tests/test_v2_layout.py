@@ -388,9 +388,12 @@ class PrivateSettingsAreaTests(unittest.TestCase):
         run_all(client, only=("masai",), factory=lambda shop: Collector(), now=lambda: T2)
         oc.add_settings(client)
         for r in reads:
+            if r == f"'{LOG_SHEET}'!V1:V1":
+                continue  # the 当店買取設定 marker cell itself (layout check)
             if r.startswith(f"'{LOG_SHEET}'"):
                 end = re.findall(r":([A-Z]+)", r)
                 self.assertTrue(end and end[0] <= "U" and len(end[0]) == 1, r)
+        self.assertIn(f"'{LOG_SHEET}'!V1:V1", reads)
 
     def test_legacy_migration_never_inserts_into_a_sheet_with_a_private_area(self):
         client = legacy_workbook()

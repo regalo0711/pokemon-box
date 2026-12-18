@@ -21,7 +21,21 @@ class FakeLogSheet:
             [r[:] for r in self.logs]
 
     def get_values(self, range_a1):
-        return self.grid()
+        from pokemon_box.memory_sheets import _parse_range
+        _, r1, c1, r2, c2 = _parse_range(range_a1)
+        rows = self.grid()
+        out = [list(r[c1:c2 + 1]) for r in rows[r1:(len(rows) if r2 is None else r2 + 1)]]
+        while out and not out[-1]:
+            out.pop()
+        return out
+
+    def batch_get_values(self, ranges):
+        return [self.get_values(r) for r in ranges]
+
+    def metadata(self):
+        return {"sheets": [{"properties": {"title": "設定・ログ", "sheetId": 1,
+                                           "gridProperties": {"rowCount": 1000,
+                                                              "columnCount": 10}}}]}
 
     def batch_update_values(self, data):
         self.batch = data

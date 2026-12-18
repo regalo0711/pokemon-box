@@ -174,7 +174,12 @@ def official_fetchers(clock):
 
 def turn_on_official_check(client):
     from pokemon_box.official_check import add_settings
-    client.column_counts["設定・ログ"] = max(client.column_counts["設定・ログ"], 26)
+    row1 = client.grids["設定・ログ"][0]
+    if row1[0] == "店舗" and client.column_counts["設定・ログ"] <= 21:
+        # The official old-layout sheet: 26 columns, its private area from V1.
+        client.column_counts["設定・ログ"] = 26
+        row1 += [""] * (22 - len(row1))
+        row1[21] = "当店買取設定"
     add_settings(client)
     row = client.grids["設定・ログ"][0]
     for heading in ("新商品検知", "商品マスタ自動登録"):
@@ -213,8 +218,12 @@ VARIANTS = {
 }
 
 
-def measure(variant: str = "normal") -> dict:
+def measure(variant: str = "normal", layout: str = "old") -> dict:
+    """``layout``: "old" (official sheet today) or "new" (stage-6 設定・ログ)."""
     client = scenario(formulas=True)
+    if layout == "new":
+        from new_layout import new_layout
+        new_layout(client)
     history_sheet = FakeHistorySheet()
     with tempfile.TemporaryDirectory() as tmp:
         # The first run creates the month sheets; the second is measured.
@@ -227,6 +236,9 @@ def measure(variant: str = "normal") -> dict:
             row[row.index("表示順") + 1] = "商品名順"
         elif variant == "order_change":
             set_numbers(client, {s: n for n, s in enumerate(reversed(REQUESTED_ORDER), start=1)})
+        # Each scheduled run is a new process: nothing remembered of 設定・ログ.
+        from pokemon_box.settings_layout import _forget
+        _forget(client)
         calls, clock = [], Clock()
         at = T2
         if variant == "official_done":
@@ -266,17 +278,36 @@ def table(result: dict) -> str:
     return "\n".join(lines)
 
 
+# Two different limits (docs/sheet_design.md, 「Sheets API の上限」):
+#
+# - Google's real quota (Sheets API, per Google Cloud project): 300 read
+#   requests per minute per project and 60 per minute per user per project;
+#   the same again for writes.  All runs use one service account, so the
+#   per-user 60 reads / 60 writes per minute is the one that applies (the
+#   history workbook counts too: same account).  Over it, Google answers
+#   429 and the client waits 15/30/60 s and sends again (SheetsClient).
+#   ``QUOTA`` above simulates it.
+# - The project's own cap (below): what this repository allows itself, far
+#   under Google's quota so that a manual run, a retry or the operator's own
+#   tools never push a scheduled run into 429.  A failing test here means
+#   the code got more expensive, not that Google would refuse it.
+#
 # Fixed budget for the scheduled run (4 stores ON, BOX + 2 categories,
-# history saved).  Raise it only with a reason.  Measured 2026-12-13 before
-# the batching: 68 reads in total, 60 in one minute (one simulated 429).
-# The daily official check adds 3 reads on its run only (商品マスタ before the
-# official fetch, again right before writing, and the read-back).
-# 2026-12-18 (+4 each): every read of 設定・ログ first checks A1 (and in the
-# old layout A1:J1) so that a sheet switched to the new layout is never read
-# past its private settings (settings_layout); 4 such reads per run.
-READ_BUDGET = {"normal": 24, "sort_moves": 29, "order_change": 34,
-               "official_check": 27, "official_done": 24}
-WINDOW_BUDGET = 30
+# history saved), the same in the old and the new 設定・ログ layout.  Raise
+# it only with a reason.  Measured 2026-12-13 before the batching: 68 reads
+# in total, 60 in one minute (one simulated 429).  The daily official check
+# adds 3 reads on its run only (商品マスタ before the official fetch, again
+# right before writing, and the read-back).
+# 2026-12-18 (layout check, then optimised): each read of 設定・ログ first
+# checks A1 (+F1:K1) so that neither layout is mistaken for the other; the
+# run's 店舗表示順 comes from its first settings read, sheet properties are
+# read once for the stamps and the store order, and moved sheets' format
+# rules in one request.  Measured as a new process (nothing remembered):
+# was 24/27/34/28/24 reads with up to 30 in one minute, now 22/25/29/26/22
+# with up to 25, in both layouts.
+READ_BUDGET = {"normal": 22, "sort_moves": 25, "order_change": 29,
+               "official_check": 26, "official_done": 22}
+WINDOW_BUDGET = 25
 
 
 class PublishAllBudgetTests(unittest.TestCase):
@@ -293,6 +324,16 @@ class PublishAllBudgetTests(unittest.TestCase):
         for variant, result in self.results.items():
             self.assertLessEqual(result["reads"], READ_BUDGET[variant], table(result))
             self.assertLessEqual(result["max_reads_60s"], WINDOW_BUDGET, table(result))
+
+    def test_the_new_settings_layout_stays_within_the_same_budget(self):
+        for variant in ("normal", "order_change"):
+            result = measure(variant, layout="new")
+            self.assertEqual((result["history"], result["rate_limited"]), ("saved", 0), variant)
+            self.assertLessEqual(result["reads"], READ_BUDGET[variant], table(result))
+            self.assertLessEqual(result["max_reads_60s"], WINDOW_BUDGET, table(result))
+
+    def test_the_project_cap_is_under_googles_per_user_quota(self):
+        self.assertLess(WINDOW_BUDGET, QUOTA)
 
     def test_the_official_check_costs_reads_only_on_its_run(self):
         check, done, normal = (self.results[v] for v in ("official_check", "official_done", "normal"))
