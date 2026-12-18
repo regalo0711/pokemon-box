@@ -695,10 +695,16 @@ def add_settings(client) -> dict:
     - Nothing to do → no write at all.
     The result lists every cell written or cleared, for the caller's check."""
     from .sheet_logging import read_layout
-    rows = client.get_values(f"'{LOG_SHEET}'!A1:{LOG_PUBLIC_LAST_COLUMN}{LAST_ROW}")
-    layout = read_layout(client, rows)
-    # The private 当店買取設定 area (its marker cell and everything right of
-    # it) is never read, checked or written here.
+    # Only GitHub's blocks of 設定・ログ are read (settings_layout): the
+    # private 当店買取設定 area (old layout: V and right; new layout: A1:K57
+    # around the store table, AH60.., AS:CB) is never read, checked or written.
+    layout = read_layout(client)
+    rows, located = layout["rows"], layout["located"]
+    for _, col, _ in SETTING_CELLS:
+        for c in (col, col + 1):
+            if not located.is_managed(0, c):
+                raise ValueError(f"{LOG_SHEET}!{column_letter(c)}1 is not a GitHub settings cell "
+                                 "in this layout; settings not added")
     row1 = [str(v).strip() for v in before_private(rows[0] if rows else [])]
     for header, _, _ in SETTING_CELLS:
         if row1.count(header) > 1:
@@ -728,9 +734,12 @@ def add_settings(client) -> dict:
     last = max(col + 1 for _, col, _ in SETTING_CELLS)
     stray = sorted(
         (r, c) for (r, c), rule in validation.items()
-        if (columns_added and c >= columns)
-        or (sort_col is not None and sort_col < c <= last
-            and validation.get((r, sort_col)) == rule))
+        if ((columns_added and c >= columns)
+            or (sort_col is not None and sort_col < c <= last
+                and validation.get((r, sort_col)) == rule))
+        # Never an input rule outside GitHub's blocks (the operator's own
+        # dropdowns, e.g. 買取モード, share columns with the settings).
+        and located.is_managed(r, c))
     if stray:
         client.batch_update([{"setDataValidation": {"range": {
             "sheetId": sid, "startRowIndex": r, "endRowIndex": r + 1,
@@ -742,7 +751,8 @@ def add_settings(client) -> dict:
         client.batch_update_values(data)
     changed = bool(data or stray or columns_added)
     if changed:
-        check = client.get_values(f"'{LOG_SHEET}'!A1:{LOG_PUBLIC_LAST_COLUMN}1")
+        from .settings_layout import read_settings
+        check = read_settings(client, LAST_ROW)
         row = [str(v).strip() for v in before_private(check[0] if check else [])]
         sw = switches(row)
         added = {h for h, _, _ in missing}

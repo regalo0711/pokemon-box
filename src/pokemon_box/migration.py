@@ -104,7 +104,12 @@ def plan(client) -> dict:
     """Describe what ``migrate`` would change; raises on an unknown layout."""
     tabs = _tabs(client)
     comparison = _grid(client, tabs, COMPARISON_SHEET)
-    settings = _grid(client, tabs, LOG_SHEET)
+    # 設定・ログ is located first (settings_layout): in the new layout only
+    # GitHub's blocks are read, and its rows/columns are never inserted.
+    from .settings_layout import read_settings
+    row1 = (client.get_values(f"'{LOG_SHEET}'!A1:{LOG_PUBLIC_LAST_COLUMN}1") or [[]])[0]
+    new_layout = not row1 or str(row1[0]).strip() != "店舗"  # old/legacy: the store table at A
+    settings = read_settings(client, LAST_ROW) if new_layout else _grid(client, tabs, LOG_SHEET)
     header = comparison[0] if comparison else []
     if BOX_SPEC.store_order_of(header) is not None:
         # Current layout; the store blocks may be in the operator's 店舗表示順.
@@ -121,6 +126,19 @@ def plan(client) -> dict:
     else:
         raise ValueError("BOX価格比較 headings match neither the old nor the new layout")
 
+    if new_layout:
+        from .sheet_logging import read_layout
+        existing = read_layout(client, settings)["stores"]
+        missing = [s.label for s in SHOPS if s.label not in existing]
+        if missing:
+            # New store rows would go into the operator's area (F2:L12 only,
+            # row 13 is the separator); never automatic in this layout.
+            raise ValueError(f"設定・ログ (new layout) lacks store rows {missing}: "
+                             "add them by hand in the store table; not changed")
+        return {"comparison": comparison_step, "settings_columns": None,
+                "log_row": settings.located.log_row, "insert_rows": 0,
+                "new_store_rows": [], "products": len(comparison) - 1,
+                "settings_layout": "new"}
     first = [str(v) for v in settings[0]] if settings else []
     if first[:len(SETTINGS_HEADERS)] == SETTINGS_HEADERS:
         settings_columns = None
@@ -148,7 +166,7 @@ def plan(client) -> dict:
     return {"comparison": comparison_step, "settings_columns": settings_columns,
             "log_row": log_row, "insert_rows": insert_rows,
             "new_store_rows": [s.label for s in missing],
-            "products": len(comparison) - 1}
+            "products": len(comparison) - 1, "settings_layout": "old"}
 
 
 def _conditional_rules(sheet_id: int, highlight: dict | None = None) -> list[dict]:
@@ -180,8 +198,14 @@ def migrate(client, *, enable_stores: tuple[str, ...] = ()) -> dict:
     steps = plan(client)
     tabs = _tabs(client)
     before_comparison = _by_heading(_grid(client, tabs, COMPARISON_SHEET))
-    before_settings = _grid(client, tabs, LOG_SHEET)
-    before_logs = before_settings[steps["log_row"] - 1:]
+    new_layout = steps.get("settings_layout") == "new"
+    if new_layout:
+        from .sheet_logging import read_layout
+        before_new = read_layout(client)
+        before_settings = before_logs = None
+    else:
+        before_settings = _grid(client, tabs, LOG_SHEET)
+        before_logs = before_settings[steps["log_row"] - 1:]
     cid, lid = tabs[COMPARISON_SHEET]["sheetId"], tabs[LOG_SHEET]["sheetId"]
 
     step = steps["comparison"]
@@ -262,6 +286,15 @@ def migrate(client, *, enable_stores: tuple[str, ...] = ()) -> dict:
         for heading, value in old.items():
             if new.get(heading, "") != value:
                 raise RuntimeError(f"value moved or changed under {heading}")
+    if new_layout:
+        # Nothing of 設定・ログ was changed: the store rows and the run log
+        # (GitHub's blocks only) must read back exactly as before.
+        after_new = read_layout(client)
+        if (after_new["stores"] != before_new["stores"]
+                or after_new["rows"][after_new["log_row"] - 1:]
+                != before_new["rows"][before_new["log_row"] - 1:]):
+            raise RuntimeError("設定・ログ changed during migration")
+        return steps
     after_settings = client.get_values(f"'{LOG_SHEET}'!A1:J{LAST_ROW}")
     if [str(v) for v in after_settings[0][:len(SETTINGS_HEADERS)]] != SETTINGS_HEADERS:
         raise RuntimeError("設定・ログ headings differ after migration")

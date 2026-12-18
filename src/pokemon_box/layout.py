@@ -231,7 +231,15 @@ def layout_requests(client) -> tuple[list[dict], dict]:
             requests.append(_wrap(sid, header.index(MASTER_COLUMNS["display_name"]), start_row=1))
         summary[MASTER_SHEET] = {header[c]: px for c, px in sorted(widths.items())}
     if LOG_SHEET in tabs:
-        header = row1(LOG_SHEET)
+        from .settings_layout import NEW, read_settings
+        # Only GitHub's blocks are read (never the private settings).  In the
+        # new layout the columns are shared with the operator's private
+        # settings, so their widths are the operator's: not changed here.
+        rows = read_settings(client)
+        if rows.located.kind == NEW:
+            summary[LOG_SHEET] = {"skipped": "新レイアウト：列幅は当店側の設定に合わせるため変更しません"}
+            return requests, summary
+        header = [str(v) for v in (rows[0] if rows else [])]
         if header[:len(SETTINGS_HEADERS)] != SETTINGS_HEADERS:
             raise ValueError(f"{LOG_SHEET}: headings are not the expected layout; not changed")
         sid = tabs[LOG_SHEET]["sheetId"]

@@ -22,7 +22,7 @@ def sort_setting_value(client) -> str:
     return sort["order"] if not sort["warning"] else f"{sort['order']}（M1不正のため代替）"
 from .sheet_logging import _log_header_row, read_layout
 from .sheet_schema import (BOX_SPEC, COMPARISON_COLUMNS, COMPARISON_SHEET, LOG_SHEET,
-                           MASTER_SHEET, column_letter, is_sheet_owned, shop_key)
+                           MASTER_SHEET, SETTINGS_HEADERS, column_letter, is_sheet_owned, shop_key)
 from .shops import GROUP_PREFIXES, SHOPS
 
 
@@ -125,11 +125,22 @@ def rehearse(live, *, enable=("masai", "lounge"), factory=None, raw_dir=None,
 
     before_ids = _by_id(memory)
     _, before_master = _rows(memory, MASTER_SHEET)
+    def new_layout():
+        first = memory.grids[LOG_SHEET][0] if memory.grids[LOG_SHEET] else []
+        return not first or str(first[0]).strip() != "店舗"
+
     def log_rows():
-        rows = memory.get_values(f"'{LOG_SHEET}'!A1:F{memory.row_counts[LOG_SHEET]}")
+        if new_layout():  # only GitHub's blocks (settings_layout)
+            rows = read_layout(memory)["rows"]
+        else:
+            rows = memory.get_values(f"'{LOG_SHEET}'!A1:F{memory.row_counts[LOG_SHEET]}")
         return [r[:6] for r in rows[_log_header_row(rows):] if r]
 
     def store_rows():
+        if new_layout():
+            layout = read_layout(memory)
+            return [[row[layout["columns"][h]] for h in SETTINGS_HEADERS]
+                    for _, row in layout["stores"].values()]
         rows = memory.get_values(f"'{LOG_SHEET}'!A1:J{memory.row_counts[LOG_SHEET]}")
         return [r for r in rows[1:_log_header_row(rows) - 1] if r and r[0]]
 
