@@ -60,12 +60,15 @@ class BranchGuardTests(unittest.TestCase):
         return subprocess.run(["bash", "-c", self.guard_script()], env=env,
                               capture_output=True, text=True).returncode
 
-    def test_the_guard_is_the_first_step(self):
+    def test_the_guard_comes_right_after_the_start_time(self):
+        # Second step (the first only records the job start time): before
+        # checkout, authentication and any Sheets access.
         steps = self.text.index("    steps:")
-        self.assertEqual(self.text.index("      - name:", steps),
-                         self.text.index("      - name: Refuse a non-main branch"))
-        self.assertLess(self.text.index("Refuse a non-main branch"),
-                        self.text.index("Authenticate Google Cloud"))
+        first = self.text.index("      - name:", steps)
+        second = self.text.index("      - name:", first + 10)
+        self.assertEqual(second, self.text.index("      - name: Refuse a non-main branch"))
+        self.assertLess(second, self.text.index("Check out repository"))
+        self.assertLess(second, self.text.index("Authenticate Google Cloud"))
 
     def test_main_runs_with_or_without_a_copy(self):
         self.assertEqual(self.run_guard("refs/heads/main", ""), 0)
