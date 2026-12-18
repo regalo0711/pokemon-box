@@ -23,7 +23,7 @@ from .sheet_schema import (LOG_PUBLIC_LAST_COLUMN, BOX_SPEC, COMPARISON_COLUMNS,
                            MASTER_COLUMNS, MASTER_SHEET, SORT_OPTIONS,
                            SORT_SETTING_HEADER, column_letter, display_time,
                            header_index, product_label, published_display_name,
-                           ComparisonSpec, is_sheet_owned, shop_key)
+                           ComparisonSpec, is_sheet_owned, seven_day_key, shop_key)
 from .sheets import get_many
 from .shops import GROUP_PREFIXES, SHOP_BY_ID, SHOPS
 
@@ -66,6 +66,9 @@ class PublishReport:
     # その他除外 of this sheet (see ``count_breakdown``).
     counts: dict[str, dict[str, int]] = field(default_factory=dict)
     sort: dict = field(default_factory=dict)       # 表示順 used and any warning
+    # Layout v3 only: 7日前価格 cells written with a value / left blank
+    # (counts only, never a price) and any warning.
+    seven_day: dict = field(default_factory=dict)
     stopped: int = 0                               # OFF-store prices set aside
     # One entry per collected record: how it was matched and whether its
     # price is compared.  Saved as 照合後データ; not printed in the run log.
@@ -78,11 +81,13 @@ class PublishReport:
 def writable_columns(header: list, spec: ComparisonSpec) -> list[bool]:
     """Per column of row 1: may GitHub write rows >= 2 of it?
 
-    Only the headings GitHub owns (``spec.columns``, plus the v1 中央値
-    columns that still move with their rows until migrate-v2): a 当店買取
-    (sheet-owned formula) column, or any heading GitHub does not know, is
-    never written, cleared, compared or moved."""
-    known = set(spec.columns.values()) | spec.legacy_headings
+    Only the headings GitHub owns (``spec.columns``, the layout-v3
+    7日前価格 columns, plus the v1 中央値 columns that still move with their
+    rows until migrate-v2): a 当店買取 (sheet-owned formula) column, or any
+    heading GitHub does not know, is never written, cleared, compared or
+    moved."""
+    known = (set(spec.columns.values()) | spec.legacy_headings
+             | set(spec.seven_day_columns.values()))
     return [str(h) in known and not is_sheet_owned(str(h)) for h in header]
 
 
@@ -550,8 +555,32 @@ def count_breakdown(entries: list[dict]) -> dict[str, dict[str, int]]:
 COUNT_KINDS = ("取得", "照合", "有効価格", "状態不明", "未照合", "安全上限除外", "その他除外")
 
 
+def _seven_day_columns(header: list, spec: ComparisonSpec, seven_day,
+                       report: PublishReport) -> tuple[dict[str, int], dict | None]:
+    """({key: column} of the 7日前価格 columns, the run's 7-day prices).
+
+    Empty when the sheet is not layout v3 (no history read at all).  A sheet
+    with only some of the columns gets none written, with a warning."""
+    header = [str(h) for h in header]
+    found = {key: header.index(h) for key, h in spec.seven_day_columns.items() if h in header}
+    if not found:
+        return {}, None
+    if len(found) != len(spec.seven_day_columns):
+        report.seven_day = {"warning": f"{spec.sheet}: 7日前価格の列が一部しかないため書き込みません"
+                                       "（migrate-v3-dry-run で確認してください）"}
+        return {}, None
+    prices = seven_day.prices() if seven_day is not None else None
+    report.seven_day = {"filled": 0, "blank": 0}
+    if prices is None:
+        report.seven_day["warning"] = (seven_day.warning if seven_day is not None and
+                                       seven_day.warning else
+                                       "7日前価格の参照なし（全商品「データなし」で反映）")
+    return found, prices
+
+
 def publish_prices(client, runs: list[ShopRun], spec: ComparisonSpec = BOX_SPEC, *,
-                   disabled=(), log_rows: list | None = None, ensure_products=()) -> dict:
+                   disabled=(), log_rows: list | None = None, ensure_products=(),
+                   seven_day=None) -> dict:
     """Publish valid store states while retaining unsuccessful previous prices.
 
     Raises before any write on identity, structure or provenance corruption.
@@ -563,6 +592,10 @@ def publish_prices(client, runs: list[ShopRun], spec: ComparisonSpec = BOX_SPEC,
     ``ensure_products``: 商品マスタ IDs (e.g. registered from the official site
     in this run) that get a row even when no store lists them yet; their
     prices stay blank (never 0) until a store lists them.
+    ``seven_day``: the run's ``seven_day.SevenDayLookup``.  On a layout-v3
+    sheet every 7日前価格 cell is written in the same value write (a price,
+    or blank = データなし; all blank when the history could not be read or
+    no lookup is given).  A v2 sheet has no such column: nothing changes.
     """
     if not runs:
         raise ValueError("no store runs to publish")
@@ -604,6 +637,8 @@ def publish_prices(client, runs: list[ShopRun], spec: ComparisonSpec = BOX_SPEC,
     _, rows, master_rows = _read_publish_inputs(client, tabs, spec, resolve=False)
     indexes = header_index(rows[0], spec.columns)
     writable = writable_columns(rows[0], spec)
+    seven_columns, seven_prices = _seven_day_columns(rows[0], spec, seven_day, report)
+    indexes.update(seven_columns)
     master_indexes = header_index(master_rows[0], MASTER_COLUMNS)
     master_by_id, master_names, master_keys = _master_lookup(master_rows, master_indexes)
     for pid, master in master_by_id.items():
@@ -841,6 +876,13 @@ def publish_prices(client, runs: list[ShopRun], spec: ComparisonSpec = BOX_SPEC,
                                         current[indexes["product_type"]], spec)
         for key, value in summary.items():
             current[indexes[key]] = value
+        if seven_columns:
+            for shop in SHOPS:
+                for prefix in spec.prefixes:
+                    value = (seven_day.value(seven_prices, spec.key, pid, shop.shop_id, prefix)
+                             if seven_day is not None else "")
+                    current[seven_columns[seven_day_key(shop.shop_id, prefix)]] = value
+                    report.seven_day["filled" if value != "" else "blank"] += 1
 
         if pid in existing:
             changes = {key: current[index] for key, index in indexes.items()

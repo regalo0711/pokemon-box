@@ -35,10 +35,17 @@ from .memory_sheets import SHEETS
 from .migration import DEFAULT_THRESHOLD
 from .private_area import blank_heading_columns
 from .sheet_schema import (COMPARISON_HEADERS, LOG_HEADERS, LOG_SHEET, SORT_SETTING_HEADER,
-                           column_letter)
+                           SPECS, column_letter)
 from .shops import SHOPS
 
 STORE_ORDER_HEADING = "店舗表示順"
+# Headings migrate-v3 appends (7日前価格).  A layout-v2 backup restored onto a
+# v3 sheet: these columns are not in the backup, so they are deleted (the
+# sheet goes back to v2; run migrate-v3 again afterwards).  Their headings
+# count as migration output, their values (written by later publishes) as
+# changes, so the restore refuses until discard_changes is given, as after
+# any publish made since the backup.
+SEVEN_DAY_HEADINGS = {h for spec in SPECS for h in spec.seven_day_columns.values()}
 MIGRATION_SETTINGS_HEADINGS = ("件数急減警告", "エラー詳細", STORE_ORDER_HEADING)
 
 
@@ -193,7 +200,8 @@ def _diff(name: str, current: dict, backup: dict) -> SheetPlan:
                 continue
             # Cell in an inserted row or column: only migration output is expected.
             expected = (r in is_store_row) or (r == 0 and (
-                value in COMPARISON_HEADERS or value in MIGRATION_SETTINGS_HEADINGS))
+                value in COMPARISON_HEADERS or value in MIGRATION_SETTINGS_HEADINGS
+                or value in SEVEN_DAY_HEADINGS))
             record(plan.migration if expected else plan.changes, r, c, "", value,
                    _cell(rows, 0, c))
     for i, r in enumerate(kept_rows):

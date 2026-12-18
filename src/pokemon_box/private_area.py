@@ -45,6 +45,7 @@ def private_columns(name: str, header: list, column_count: int = 0,
         if spec.sheet == name:
             from .migration import LEGACY_COMPARISON_HEADERS  # (no import cycle at load)
             known = (set(spec.columns.values()) | spec.legacy_headings
+                     | set(spec.seven_day_columns.values())  # layout v3 (GitHub-written)
                      | set(spec.headers_v1) | set(LEGACY_COMPARISON_HEADERS))
             known = {h for h in known if not h.startswith(OWN_PREFIX)}
             cols.update(c for c in range(1, width)

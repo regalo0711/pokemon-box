@@ -87,6 +87,25 @@ def _build_comparison_columns(groups=GROUP_PREFIXES, layout: str = "v2") -> dict
 
 COMPARISON_COLUMNS = _build_comparison_columns()
 
+# Layout v3 (2026-12-18) = v2 + one hidden 「7日前価格」 column per store and
+# price group, APPENDED after the last internal column (no existing column
+# moves).  GitHub writes them on every publish from the price history (the
+# market price of the same product, store and price group about 7 days
+# earlier; blank when there is none, never 0).  The sheet's own formulas read
+# them; GitHub never reads them back for anything but its write check.
+SEVEN_DAY_LABEL = "7日前価格"
+
+
+def seven_day_key(shop_id: str, prefix: str) -> str:
+    return f"{shop_id}_{prefix}_price_7d"
+
+
+def _build_seven_day_columns(groups=GROUP_PREFIXES) -> dict[str, str]:
+    """「ホムラ・第1・7日前価格」 …: store by store (registry order), each store's
+    price groups numbered like its 「・第k取得状態」 columns."""
+    return {seven_day_key(shop.shop_id, prefix): f"{shop.label}・{ordinal}・{SEVEN_DAY_LABEL}"
+            for shop in SHOPS for prefix, ordinal, _ in groups}
+
 
 @dataclass(frozen=True)
 class ComparisonSpec:
@@ -114,6 +133,11 @@ class ComparisonSpec:
         return _V1_COLUMNS_BY_GROUPS[self.groups]
 
     @property
+    def seven_day_columns(self) -> dict[str, str]:
+        """Layout v3 only: the appended 7日前価格 fields (key -> heading)."""
+        return _SEVEN_DAY_BY_GROUPS[self.groups]
+
+    @property
     def own_headings(self) -> list[str]:
         return [f"{OWN_PRICE_PREFIX}・{label}" for label in self.own_labels]
 
@@ -121,7 +145,17 @@ class ComparisonSpec:
         if layout == "v1":
             return list(self.columns_v1.values())
         fields = list(self.columns.values())
-        return fields[:1] + self.own_headings + fields[1:]
+        headers = fields[:1] + self.own_headings + fields[1:]
+        if layout == "v3":
+            headers += list(self.seven_day_columns.values())
+        elif layout != "v2":
+            raise ValueError(f"unknown layout: {layout}")
+        return headers
+
+    @property
+    def headers_v3(self) -> list[str]:
+        """Full row 1 of layout v3 (v2 + the appended 7日前価格 columns)."""
+        return self.headers_of("v3")
 
     @property
     def headers(self) -> list[str]:
@@ -175,8 +209,9 @@ class ComparisonSpec:
         return headers[:first] + blocks + headers[first + width * len(SHOPS):]
 
     def layout_of(self, header) -> tuple[str, tuple[str, ...]] | None:
-        """(layout, store order) of a sheet header — "v2" or the frozen
-        "v1" — or None if it is neither with the store blocks in some order."""
+        """(layout, store order) of a sheet header — "v3", "v2" or the frozen
+        "v1" — or None if it is none of them with the store blocks in some
+        order."""
         header = [str(h) for h in header]
         by_heading = {tuple(self.store_headings(shop)): shop.shop_id for shop in SHOPS}
         # The 当店買取 headings come from the sheet's own formula (B1/C1): a
@@ -190,7 +225,7 @@ class ComparisonSpec:
             v2_header = header[:1] + self.own_headings + header[own.stop:]
         else:
             v2_header = None
-        for layout in ("v2", "v1"):
+        for layout in ("v3", "v2", "v1"):
             first, width = self.store_block_of(layout)
             order = []
             for n in range(len(SHOPS)):
@@ -200,7 +235,7 @@ class ComparisonSpec:
                 order.append(by_heading[block])
             else:
                 order = tuple(order)
-                candidate = v2_header if layout == "v2" else header
+                candidate = header if layout == "v1" else v2_header
                 if len(set(order)) == len(SHOPS) and candidate == self.headers_for(order, layout):
                     return layout, order
         return None
@@ -224,6 +259,8 @@ _COLUMNS_BY_GROUPS = {groups: _build_comparison_columns(groups)
                       for groups in (GROUP_PREFIXES, SET_GROUPS, ONE_PIECE_GROUPS)}
 _V1_COLUMNS_BY_GROUPS = {groups: _build_comparison_columns(groups, "v1")
                          for groups in (GROUP_PREFIXES, SET_GROUPS, ONE_PIECE_GROUPS)}
+_SEVEN_DAY_BY_GROUPS = {groups: _build_seven_day_columns(groups)
+                        for groups in (GROUP_PREFIXES, SET_GROUPS, ONE_PIECE_GROUPS)}
 BOX_SPEC = ComparisonSpec("box", COMPARISON_SHEET, "pokemon", "box", GROUP_PREFIXES,
                           own_labels=("シュリンクあり", "シュリンクなし"))
 SET_SPEC = ComparisonSpec("pokemon_sets", "ポケカセット価格比較", "pokemon", "special_set",
