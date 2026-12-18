@@ -23,7 +23,8 @@ from pathlib import Path
 
 from .memory_sheets import SHEETS
 from .private_area import redact_sheet
-from .sheet_schema import column_letter
+from .settings_layout import assemble, backup_ranges
+from .sheet_schema import LOG_SHEET, column_letter
 
 FORMAT_VERSION = 2
 READABLE_FORMATS = (1, 2)  # 1: before the private area (redacted on load)
@@ -47,7 +48,7 @@ def _protected(item: dict) -> dict:
     return item
 
 
-def _normalize_sheet(sheet: dict, values: list, formulas: list) -> dict:
+def _normalize_sheet(sheet: dict, values: list, formulas: list, managed=None) -> dict:
     props = sheet["properties"]
     data = (sheet.get("data") or [{}])[0]
     columns = data.get("columnMetadata", [])
@@ -61,7 +62,8 @@ def _normalize_sheet(sheet: dict, values: list, formulas: list) -> dict:
                      for c, value in enumerate(row)
                      if isinstance(value, str) and value.startswith("=")}
     grid = props["gridProperties"]
-    return redact_sheet(props["title"], {
+    extra = {"managed_ranges": [list(r) for r in managed]} if managed is not None else {}
+    return redact_sheet(props["title"], {**extra,
         "sheet_id": props["sheetId"],
         "row_count": grid["rowCount"], "column_count": grid["columnCount"],
         "frozen_rows": grid.get("frozenRowCount", 0),
@@ -124,6 +126,19 @@ def create_backup(client, *, now: datetime | None = None, source: dict | None = 
             body["target"] = target_fingerprint(client)
         for name in names:
             grid = sheets[name]["properties"]["gridProperties"]
+            located = (backup_ranges(client, grid["rowCount"]) if name == LOG_SHEET else None)
+            if located is not None:
+                # New 設定・ログ layout: only GitHub's blocks are read and kept
+                # (store table, 店舗表示順, details, row-1 settings, run log).
+                ranges = located.ranges(grid["rowCount"])
+                values = assemble(located, client.batch_get_values(ranges), grid["rowCount"])
+                formulas = assemble(located, client.batch_get_values(ranges, render="FORMULA"),
+                                    grid["rowCount"])
+                if not any(v not in ("", None) for v in values[0]):
+                    raise BackupError(f"{name} has no heading row")
+                body["sheets"][name] = _normalize_sheet(sheets[name], values, formulas,
+                                                        located.managed())
+                continue
             a1 = f"'{name}'!A1:{column_letter(grid['columnCount'] - 1)}{grid['rowCount']}"
             values = client.get_values(a1)
             formulas = client.get_values(a1, render="FORMULA")

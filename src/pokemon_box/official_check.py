@@ -748,6 +748,8 @@ def add_settings(client) -> dict:
     data = [{"range": f"'{LOG_SHEET}'!{column_letter(col)}1:{column_letter(col + 1)}1",
              "values": [[header, value]]} for header, col, value in missing]
     if data:
+        from .settings_layout import check_writes
+        check_writes(located, data)
         client.batch_update_values(data)
     changed = bool(data or stray or columns_added)
     if changed:

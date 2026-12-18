@@ -71,6 +71,37 @@ def _intersects(grid_range: dict, columns: set[int]) -> bool:
     return any(c >= start and (end is None or c < end) for c in columns)
 
 
+def _redact_managed(sheet: dict) -> dict:
+    """New 設定・ログ layout: keep only what lies inside the GitHub-managed
+    blocks (``managed_ranges``, settings_layout).  Values, formulas and input
+    rules elsewhere are dropped; conditional formats, merges and protected
+    ranges are kept only when wholly inside the blocks (the others stay on
+    the sheet, untouched by restore)."""
+    from .settings_layout import cell_in, grid_range_rect, rect_inside
+    rects = [tuple(r) for r in sheet["managed_ranges"]]
+
+    def inside(grid_range):
+        rect = grid_range_rect(grid_range)
+        return any(rect_inside(rect, m) for m in rects)
+    out = dict(sheet)
+    out["private_columns"] = []
+    out["values"] = [[v if cell_in(rects, r, c) else "" for c, v in enumerate(row)]
+                     for r, row in enumerate(sheet.get("values") or [])]
+    out["formulas"] = {k: f for k, f in sheet.get("formulas", {}).items()
+                       if cell_in(rects, *map(int, k.split(",")))}
+    out["data_validation"] = {k: v for k, v in sheet.get("data_validation", {}).items()
+                              if cell_in(rects, *map(int, k.split(",")))}
+    rules = list(sheet.get("conditional_formats", []))
+    private_rules = [i for i, rule in enumerate(rules)
+                     if not rule.get("ranges") or not all(inside(g) for g in rule["ranges"])]
+    out["conditional_formats"] = [r for i, r in enumerate(rules) if i not in private_rules]
+    out["private_conditional_format_indices"] = private_rules
+    out["merges"] = [m for m in sheet.get("merges", []) if inside(m)]
+    out["protected_ranges"] = [p for p in sheet.get("protected_ranges", [])
+                               if p.get("range") and inside(p["range"])]
+    return out
+
+
 def redact_sheet(name: str, sheet: dict) -> dict:
     """A normalised backup sheet without anything of its private columns.
 
@@ -78,6 +109,8 @@ def redact_sheet(name: str, sheet: dict) -> dict:
     unchanged (its digest covers the redacted content)."""
     if "private_columns" in sheet:
         return sheet
+    if name == LOG_SHEET and sheet.get("managed_ranges") is not None:
+        return _redact_managed(sheet)
     values = sheet.get("values") or []
     header = list(values[0]) if values else []
     row1_formulas = {int(k.split(",")[1]): f for k, f in sheet.get("formulas", {}).items()
@@ -129,6 +162,9 @@ def check_backup_file(path) -> list[str]:
         if "private_columns" not in sheet:
             problems.append(f"{name}: not redacted")
             continue
+        if sheet.get("managed_ranges") is not None:
+            problems += _managed_problems(name, sheet)
+            continue
         values = sheet.get("values") or []
         header = list(values[0]) if values else []
         # Union with what was stored: a heading redacted at save time (e.g.
@@ -148,6 +184,33 @@ def check_backup_file(path) -> list[str]:
             problems.append(f"{name}: private formula saved")
         if any(int(k.split(",")[1]) in cols for k in sheet.get("data_validation", {})):
             problems.append(f"{name}: private input rule saved")
+    return problems
+
+
+def _managed_problems(name: str, sheet: dict) -> list[str]:
+    """New 設定・ログ layout: every saved value, formula, input rule and
+    conditional format lies inside the managed blocks, and no block touches
+    the layout's private cells (A1:E57, A13:L57, AG13:AR, AK..)."""
+    from .settings_layout import (NEW_LAYOUT_PRIVATE, cell_in, grid_range_rect,
+                                  rect_inside, rects_overlap)
+    problems = []
+    if name != LOG_SHEET:
+        return [f"{name}: managed ranges on a sheet other than {LOG_SHEET}"]
+    rects = [tuple(r) for r in sheet["managed_ranges"]]
+    if any(rects_overlap(m, p) for m in rects for p in NEW_LAYOUT_PRIVATE):
+        problems.append(f"{name}: a managed block overlaps the private settings")
+    for r, row in enumerate(sheet.get("values") or []):
+        if any(_text(v) and not cell_in(rects, r, c) for c, v in enumerate(row)):
+            problems.append(f"{name}: row {r + 1} holds a private value")
+            break
+    for key, label in (("formulas", "formula"), ("data_validation", "input rule")):
+        if any(not cell_in(rects, *map(int, k.split(","))) for k in sheet.get(key, {})):
+            problems.append(f"{name}: private {label} saved")
+    for rule in sheet.get("conditional_formats", []):
+        if not all(any(rect_inside(grid_range_rect(g), m) for m in rects)
+                   for g in rule.get("ranges", [{}])):
+            problems.append(f"{name}: private conditional format saved")
+            break
     return problems
 
 

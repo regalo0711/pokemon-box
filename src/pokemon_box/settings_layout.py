@@ -393,3 +393,95 @@ def _forget(client) -> None:
 
 def locate(client, last_row: int = DEFAULT_LAST_ROW) -> Located:
     return read_settings(client, last_row).located
+
+
+# --- backups: only the managed blocks ---------------------------------------------
+# Cells of the new layout that are never GitHub's, whatever the headings say
+# (0-based, half-open; None = to the end).  A backup whose managed blocks
+# touch any of them is refused (``private_area.check_backup_file``).
+NEW_LAYOUT_PRIVATE = (
+    (0, 0, NEW_LOG_FIRST_ROW - 1, 5),               # A1:E57 当店買取設定・基準ショップ・率表・詳細設定
+    (NEW_SEPARATOR_ROW - 1, 0, NEW_LOG_FIRST_ROW - 1, 12),  # A13:L57 (rate table under the store table)
+    (NEW_SEPARATOR_ROW - 1, 32, None, 44),          # AG13:AR (option lists AH60:AM155 …)
+    (0, 36, None, None),                            # AK.. (AS:CB helpers, memo trigger)
+)
+
+
+def rect_inside(rect, outer) -> bool:
+    r0, c0, r1, c1 = rect
+    o0, oc0, o1, oc1 = outer
+    return (r0 >= o0 and c0 >= oc0 and (oc1 is None or (c1 is not None and c1 <= oc1))
+            and (o1 is None or (r1 is not None and r1 <= o1)))
+
+
+def rects_overlap(a, b) -> bool:
+    ar0, ac0, ar1, ac1 = a
+    br0, bc0, br1, bc1 = b
+    rows = (ar1 is None or br0 < ar1) and (br1 is None or ar0 < br1)
+    cols = (ac1 is None or bc0 < ac1) and (bc1 is None or ac0 < bc1)
+    return rows and cols
+
+
+def cell_in(rects, r0: int, c: int) -> bool:
+    return any(a <= r0 and (b is None or r0 < b) and cc0 <= c and (cc1 is None or c < cc1)
+               for a, cc0, b, cc1 in rects)
+
+
+def grid_range_rect(grid_range: dict) -> tuple:
+    """(row0, col0, row1|None, col1|None) of an API GridRange."""
+    return (grid_range.get("startRowIndex", 0), grid_range.get("startColumnIndex", 0),
+            grid_range.get("endRowIndex"), grid_range.get("endColumnIndex"))
+
+
+def backup_ranges(client, row_count: int) -> Located | None:
+    """The new layout's located blocks for a backup of ``row_count`` rows,
+    or None for the old layout (its private area is the columns from V,
+    handled by ``private_area``).  Raises when the layout is ambiguous."""
+    row1 = (client.get_values(f"'{LOG_SHEET}'!A1:{column_letter(ROW1_LAST - 1)}1") or [[]])[0]
+    if [_text(v) for v in row1[:1]] == [STORE_HEADER]:
+        return None
+    return read_settings(client, row_count).located
+
+
+def assemble(located: Located, results: list, row_count: int) -> list[list]:
+    """A grid from A1 holding the values read with ``located.ranges(row_count)``
+    (same order); every other cell is blank."""
+    grid: list[list] = []
+    for (r0, c0, r1, c1), values in zip(located.managed(), results):
+        end = row_count if r1 is None else r1
+        _place(grid, r0 + 1, c0, values, rows=end - r0, width=c1 - c0)
+    while grid and all(_blank(v) for v in grid[-1]):
+        grid.pop()
+    return grid or [[]]
+
+
+def _a1_rect(range_a1: str) -> tuple:
+    import re
+    address = range_a1.rsplit("!", 1)[1]
+    start, _, end = address.partition(":")
+    end = end or start
+
+    def parse(ref):
+        m = re.fullmatch(r"([A-Z]+)(\d+)", ref)
+        if not m:
+            raise SettingsLayoutError(f"unexpected write range {range_a1}")
+        n = 0
+        for ch in m.group(1):
+            n = n * 26 + ord(ch) - 64
+        return int(m.group(2)) - 1, n - 1
+    (r0, c0), (r1, c1) = parse(start), parse(end)
+    return (r0, c0, r1 + 1, c1 + 1)
+
+
+def check_writes(located: Located, data: list[dict]) -> None:
+    """Fail closed: every 設定・ログ write range must lie inside one GitHub
+    block of ``located`` (raises before anything is sent)."""
+    rects = located.managed()
+    for item in data:
+        rng = str(item.get("range", ""))
+        if not rng.startswith(f"'{LOG_SHEET}'!"):
+            continue
+        rect = _a1_rect(rng)
+        if not any(rect_inside(rect, m) for m in rects):
+            raise SettingsLayoutError(f"write outside GitHub's blocks of {LOG_SHEET} refused: "
+                                      f"{rng.rsplit('!', 1)[1]}")

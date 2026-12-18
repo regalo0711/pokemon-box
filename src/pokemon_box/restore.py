@@ -141,7 +141,43 @@ def _setting_values_masked(row: list) -> list:
     return out
 
 
+def _managed(sheet: dict):
+    ranges = sheet.get("managed_ranges")
+    return None if ranges is None else [list(r) for r in ranges]
+
+
+def _diff_managed(name: str, current: dict, backup: dict) -> SheetPlan:
+    """New 設定・ログ layout: only the GitHub blocks are compared.  Rows and
+    columns are never inserted or deleted there (the private settings and
+    their formulas share the rows and columns), so the blocks must be where
+    they were at backup time; otherwise the restore is refused."""
+    if _managed(current) != _managed(backup):
+        raise RestoreError(f"{name}: the GitHub blocks (store table, details, run log) moved "
+                           "or the layout changed since the backup; restore refused")
+    if current["column_count"] != backup["column_count"]:
+        raise RestoreError(f"{name}: column count changed since the backup; restore refused")
+    original, rows = backup["values"], current["values"]
+    kept_rows = list(range(max(len(rows), len(original))))
+    plan = SheetPlan(name, list(range(current["column_count"])), kept_rows, [], [])
+    header = [_cell(original, 0, c) for c in range(backup["column_count"])]
+    for r in kept_rows:
+        for c in range(max(len(_row(rows, r)), len(_row(original, r)))):
+            before, after = _cell(original, r, c), _cell(rows, r, c)
+            if _blank(before) and _blank(after) or before == after:
+                continue
+            plan.changes.append({"sheet": name, "cell": f"{column_letter(c)}{r + 1}",
+                                 "heading": str(header[c] if c < len(header) else ""),
+                                 "backup": before, "current": after})
+    return plan
+
+
+def _row(rows, r):
+    return rows[r] if r < len(rows) else []
+
+
 def _diff(name: str, current: dict, backup: dict) -> SheetPlan:
+    if _managed(current) is not None or _managed(backup) is not None:
+        return _diff_managed(name, current, backup)
     original, rows = backup["values"], current["values"]
     header = [_cell(original, 0, c) for c in range(backup["column_count"])]
     current_header = [_cell(rows, 0, c) for c in range(current["column_count"])]
@@ -377,7 +413,15 @@ def restore(client, document: dict, *, discard_changes: bool = False,
             r, c = map(int, key.split(","))
             rows[r][c] = ""
         skip = private[name]
-        if not skip:
+        if _managed(sheet) is not None:
+            # Only the GitHub blocks are written; nothing else of the sheet.
+            for r0, c0, r1, c1 in _managed(sheet):
+                end = sheet["row_count"] if r1 is None else r1
+                data.append({"range": f"'{name}'!{column_letter(c0)}{r0 + 1}:"
+                                      f"{column_letter(c1 - 1)}{end}",
+                             "values": [row[c0:c1] for row in rows[r0:end]]})
+            skip = None
+        elif not skip:
             data.append({"range": f"'{name}'!A1:{last}{sheet['row_count']}", "values": rows})
         for start, end in (_runs([c for c in range(sheet["column_count"]) if c not in skip])
                            if skip else []):
@@ -386,7 +430,7 @@ def restore(client, document: dict, *, discard_changes: bool = False,
                          "values": [row[start:end] for row in rows]})
         for key, formula in sheet["formulas"].items():
             r, c = map(int, key.split(","))
-            if c in skip:
+            if skip and c in skip:
                 continue
             formulas.append({"range": f"'{name}'!{column_letter(c)}{r + 1}", "values": [[formula]]})
     client.batch_update_values(data)
@@ -409,8 +453,10 @@ def restore(client, document: dict, *, discard_changes: bool = False,
                 requests.append({"deleteConditionalFormatRule": {"sheetId": sid, "index": index}})
         for index, rule in enumerate(sheet["conditional_formats"]):
             requests.append({"addConditionalFormatRule": {"index": index, "rule": rule}})
-        for dimension, key, count in (("COLUMNS", "hidden_columns", sheet["column_count"]),
-                                      ("ROWS", "hidden_rows", sheet["row_count"])):
+        for dimension, key, count in (() if _managed(sheet) is not None else (
+                ("COLUMNS", "hidden_columns", sheet["column_count"]),
+                ("ROWS", "hidden_rows", sheet["row_count"]))):
+            # (new 設定・ログ layout: hidden rows/columns are the operator's)
             skip = private[name] if dimension == "COLUMNS" else set()
             if (sorted(c for c in now[key] if c not in skip)
                     == sorted(c for c in sheet[key] if c not in skip)):
@@ -501,12 +547,17 @@ def compare(expected: dict, actual: dict) -> list[str]:
             problems.append(f"{name}: values")
         if e["column_count"] != a["column_count"] - extra:
             problems.append(f"{name}: column_count")
-        if ([c for c in e["hidden_columns"] if c not in private]
-                != [c for c in a["hidden_columns"] if c not in private]):
+        managed = _managed(e) is not None or _managed(a) is not None
+        if _managed(e) != _managed(a):
+            problems.append(f"{name}: managed_ranges")
+        if not managed and ([c for c in e["hidden_columns"] if c not in private]
+                            != [c for c in a["hidden_columns"] if c not in private]):
             problems.append(f"{name}: hidden_columns")
         for key in ("formulas", "row_count", "frozen_rows", "frozen_columns",
                     "hidden_rows", "conditional_formats", "data_validation",
                     "merges", "protected_ranges"):
+            if managed and key == "hidden_rows":
+                continue
             if e[key] != a[key]:
                 problems.append(f"{name}: {key}")
     return problems

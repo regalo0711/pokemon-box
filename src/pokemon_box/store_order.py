@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import re
 
-from .settings_layout import NEW, NEW_SEPARATOR_ROW
+from .settings_layout import NEW, NEW_SEPARATOR_ROW, check_writes
 from .sheet_logging import read_layout
 from .sheet_schema import LOG_SHEET, SPECS, ComparisonSpec, column_letter, is_sheet_owned, shop_key
 from .shops import SHOPS
@@ -137,6 +137,7 @@ def add_store_order_setting(client, order=CURRENT_ORDER) -> dict:
         row_number, _ = layout["stores"][shop.label]
         data.append({"range": f"'{LOG_SHEET}'!{col}{row_number}",
                      "values": [[rank[shop.shop_id]]]})
+    check_writes(located, data)
     client.batch_update_values(data)
     check = read_store_order(client)
     if check["order"] != tuple(order):

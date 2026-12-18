@@ -966,7 +966,7 @@ def add_category_sheets_from_backup(client, path: Path) -> dict:
 
 
 def add_store_order_from_backup(client, path: Path) -> dict:
-    """Add the 店舗表示順 column (K of 設定・ログ) with the current order, only
+    """Add the 店舗表示順 column (設定・ログ K, or L in the new layout) with the current order, only
     if the saved backup still equals the sheets.  Nothing else changes."""
     from .backup import BackupError, create_backup, load_backup
     from .restore import compare
@@ -989,9 +989,11 @@ def add_store_order_from_backup(client, path: Path) -> dict:
                                f"{after['sheets'][LOG_SHEET]['column_count']}, expected {expected}")
     other = [p for p in compare(backup, after) if p not in allowed]
     from .store_order import STORE_ORDER_COLUMN
+    # The 店舗表示順 column: K in the old layout, L (right of 取得状態) in the new one.
+    order_column = result.get("column_index", STORE_ORDER_COLUMN)
 
     def without_k(rows):
-        return [[v for c, v in enumerate(row) if c != STORE_ORDER_COLUMN] for row in rows]
+        return [[v for c, v in enumerate(row) if c != order_column] for row in rows]
     if compare({"sheets": {LOG_SHEET: {**backup["sheets"][LOG_SHEET],
                                        "values": without_k(backup["sheets"][LOG_SHEET]["values"])}}},
                {"sheets": {LOG_SHEET: {**after["sheets"][LOG_SHEET],

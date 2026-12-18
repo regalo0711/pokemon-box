@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-from .settings_layout import SettingsLayoutError, locate_grid, read_settings
+from .settings_layout import SettingsLayoutError, check_writes, locate_grid, read_settings
 from .sheet_schema import (LOG_HEADERS, LOG_PRIVATE_MARKER, LOG_SHEET, SETTINGS_HEADERS, column_letter,
                            display_time, status_label)
 
@@ -387,6 +387,7 @@ def append_run_logs(client, entries: list[tuple], *, now: datetime | None = None
         return
     rows = read_settings_rows(client)
     update = _log_update(rows, entries, now)
+    check_writes(rows.located, [update])
     _with_room(client, _log_end(rows),
                lambda: client.update_values(update["range"], update["values"]))
 
@@ -505,6 +506,7 @@ def _write_run_records(client, statuses: list[tuple], entries: list[tuple],
     data = collect.data
     if entries:
         data.append(_log_update(layout["rows"], entries, now))
+    check_writes(layout["located"], data)  # fail closed: GitHub's blocks only
     if data:
         needed = _log_end(layout["rows"]) if entries else 0
         _with_room(client, needed, lambda: client.batch_update_values(data))
