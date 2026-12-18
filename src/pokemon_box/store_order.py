@@ -63,14 +63,17 @@ def _as_order_number(value) -> int | None:
     return None
 
 
-def read_store_order(client) -> dict:
+def read_store_order(client, layout: dict | None = None) -> dict:
     """{"configured", "order" (shop IDs or None), "warnings", "values"}.
 
     ``order`` is None when the setting is absent or invalid: the caller then
-    leaves every sheet in its current order."""
+    leaves every sheet in its current order.  ``layout``: ``read_layout``
+    already read by the caller (a run uses the settings it started with,
+    like 表示順 and 取得ON/OFF); None: read now."""
     # One read: the store rows, 店舗表示順 and the log heading (only
     # GitHub's blocks of 設定・ログ, located by heading).
-    layout = read_layout(client)
+    if layout is None:
+        layout = read_layout(client)
     rows = layout["rows"]
     if layout["located"].order_problem:
         raise ValueError(layout["located"].order_problem)
@@ -171,10 +174,13 @@ def _columns_by_heading(rows: list[list]) -> dict[str, list]:
     return out
 
 
-def _check_formats(client, spec: ComparisonSpec, header: list[str]) -> list[str]:
+def _check_formats(client, spec: ComparisonSpec, header: list[str],
+                   sheet: dict | None = None) -> list[str]:
     """Each stale/error rule on a store price cell must read that store's own
-    状態 column for the same price group."""
-    sheet = client.get_structure([spec.sheet])["sheets"][0]
+    状態 column for the same price group.  ``sheet``: its structure, read
+    after the move (None: read now)."""
+    if sheet is None:
+        sheet = client.get_structure([spec.sheet])["sheets"][0]
     owner = {}
     for shop in SHOPS:
         for prefix in spec.prefixes:
@@ -196,10 +202,13 @@ def _check_formats(client, spec: ComparisonSpec, header: list[str]) -> list[str]
 
 
 def apply_store_order(client, spec: ComparisonSpec, order: tuple[str, ...],
-                      props: dict | None = None) -> dict:
+                      props: dict | None = None, *, formats_later: list | None = None) -> dict:
     """Move the visible store blocks of one sheet into ``order``.
 
-    ``props``: {title: sheet properties} from this step's metadata read."""
+    ``props``: {title: sheet properties} from this step's metadata read.
+    ``formats_later``: a list; the conditional-format check of a moved
+    sheet is appended to it instead of run here (``_check_moved_formats``
+    then reads the rules of every moved sheet in one request)."""
     props, rows = _grid(client, spec, props)
     if not rows:
         raise StoreOrderError(f"{spec.sheet} is empty")
@@ -230,14 +239,42 @@ def apply_store_order(client, spec: ComparisonSpec, order: tuple[str, ...],
         problems.append("headings")
     if _columns_by_heading(after_rows) != before:
         problems.append("values moved apart from their headings")
-    problems += _check_formats(client, spec, after_header)
+    if formats_later is None:
+        problems += _check_formats(client, spec, after_header)
     if problems:
         raise StoreOrderError(f"{spec.sheet}: 列は移動済みですが確認に失敗しました: {problems[:5]}")
-    return {"sheet": spec.sheet, "changed": True, "moves": len(requests),
-            "from": list(current), "to": list(order)}
+    result = {"sheet": spec.sheet, "changed": True, "moves": len(requests),
+              "from": list(current), "to": list(order)}
+    if formats_later is not None:
+        formats_later.append((spec, after_header))
+    return result
 
 
-def apply_configured_order(client, specs=SPECS, known_orders: dict | None = None) -> dict:
+def _check_moved_formats(client, moved: list, result: dict) -> None:
+    """The format check of every moved sheet, with one structure read."""
+    if not moved:
+        return
+    try:
+        sheets = {s["properties"]["title"]: s
+                  for s in client.get_structure([spec.sheet for spec, _ in moved])["sheets"]}
+    except Exception as exc:
+        for spec, _ in moved:
+            result["sheets"].pop(spec.sheet, None)
+            result["errors"][spec.sheet] = f"{type(exc).__name__}: {exc}"
+        return
+    for spec, header in moved:
+        try:
+            problems = _check_formats(client, spec, header, sheets[spec.sheet])
+        except Exception as exc:
+            problems = [f"{type(exc).__name__}: {exc}"]
+        if problems:
+            result["sheets"].pop(spec.sheet, None)
+            result["errors"][spec.sheet] = (
+                f"StoreOrderError: {spec.sheet}: 列は移動済みですが確認に失敗しました: {problems[:5]}")
+
+
+def apply_configured_order(client, specs=SPECS, known_orders: dict | None = None, *,
+                           layout: dict | None = None, props: dict | None = None) -> dict:
     """Read 店舗表示順 and apply it to every comparison sheet that exists.
 
     Never raises for a bad setting: it returns the warnings and moves nothing.
@@ -246,9 +283,13 @@ def apply_configured_order(client, specs=SPECS, known_orders: dict | None = None
     ``known_orders``: {sheet: store order} read back by this run right after
     its own write.  A sheet already in the configured order is left without
     another read (nothing is moved, so nothing can be overwritten); any other
-    sheet is read and checked in full before and after the move."""
+    sheet is read and checked in full before and after the move.
+
+    ``layout``: the run's ``read_layout`` (店舗表示順 as the run started);
+    ``props``: {title: sheet properties} read after this run's writes (or a
+    function returning them, called only when a sheet must be moved)."""
     try:
-        setting = read_store_order(client)
+        setting = read_store_order(client, layout)
     except Exception as exc:  # e.g. the heading written twice
         setting = {"configured": True, "order": None, "values": {},
                    "warnings": [f"店舗表示順を読めません: {exc}"]}
@@ -261,15 +302,21 @@ def apply_configured_order(client, specs=SPECS, known_orders: dict | None = None
     for spec in specs:
         if spec not in pending:
             result["sheets"][spec.sheet] = {"sheet": spec.sheet, "changed": False, "moves": 0}
-    props = ({s["properties"]["title"]: s["properties"] for s in client.metadata()["sheets"]}
-             if pending else {})
+    if callable(props):  # read only when a sheet must be moved
+        props = props() if pending else {}
+    if props is None:
+        props = ({s["properties"]["title"]: s["properties"] for s in client.metadata()["sheets"]}
+                 if pending else {})
+    moved: list = []
     for spec in pending:
         if spec.sheet not in props:
             continue
         try:
-            result["sheets"][spec.sheet] = apply_store_order(client, spec, setting["order"], props)
+            result["sheets"][spec.sheet] = apply_store_order(client, spec, setting["order"], props,
+                                                             formats_later=moved)
         except Exception as exc:
             result["errors"][spec.sheet] = f"{type(exc).__name__}: {exc}"
+    _check_moved_formats(client, moved, result)
     return result
 
 

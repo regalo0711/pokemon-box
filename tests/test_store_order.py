@@ -310,6 +310,30 @@ class ReviewFixTests(unittest.TestCase):
         self.assertTrue(result["stores"]["warnings"])
         self.assertEqual(set(result["products"]), {s.sheet for s in SPECS})
 
+    def test_a_wrong_rule_after_the_move_fails_only_that_sheet(self):
+        # The rules of all moved sheets are read in one request after the
+        # moves; a rule that no longer reads its own 状態 column still fails
+        # that sheet (reported), and the other sheets are still checked.
+        client = five_sheets()
+        add_store_order_setting(client)
+        client.meta["BOX価格比較"]["rules"].append({
+            "ranges": [{"sheetId": client.ids["BOX価格比較"], "startColumnIndex": 0,
+                        "endColumnIndex": len(client.grids["BOX価格比較"][0])}],
+            "booleanRule": {"condition": {"type": "CUSTOM_FORMULA",
+                                          "values": [{"userEnteredValue": "=TRUE"}]},
+                            "format": {}}})
+        set_numbers(client, {s: n for n, s in enumerate(REQUESTED_ORDER, start=1)})
+        structure_reads = []
+        original = client.get_structure
+        client.get_structure = lambda titles: structure_reads.append(list(titles)) or original(titles)
+        result = apply_configured_order(client)
+        self.assertIn("確認に失敗", result["errors"]["BOX価格比較"])
+        self.assertNotIn("BOX価格比較", result["sheets"])
+        others = [s.sheet for s in SPECS if s.sheet != "BOX価格比較"]
+        self.assertTrue(all(result["sheets"][name]["changed"] for name in others))
+        self.assertEqual(len(structure_reads), 1)
+        self.assertEqual(set(structure_reads[0]), {s.sheet for s in SPECS})
+
     def test_a_rule_starting_at_column_a_is_read_like_the_real_api_sends_it(self):
         client = five_sheets()
         add_store_order_setting(client)

@@ -214,8 +214,11 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
 
     if not category_summaries:
         category_summaries = _publish_categories(client, specs, category_runs, **publish_kwargs)
+    # Sheet properties read once after the prices are written, for the 最終更新
+    # stamps and 店舗表示順 (neither changes a grid size or a sheet ID).
+    tabs: dict = {}
     _show_updated(client, run_info, now(), (runs, summary), outcomes, category_runs,
-                  category_summaries, written_at)
+                  category_summaries, written_at, tabs)
     sort = next((r["sort"] for r in [summary or {}, *category_summaries.values()]
                  if r.get("sort")), None)
     resolution = (summary or {}).get("resolution", [])
@@ -349,7 +352,7 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
              for spec, r in ((SPEC_BY_KEY["box"], summary or {}),
                              *((SPEC_BY_KEY[k], v) for k, v in category_summaries.items()))
              if r.get("store_order")}
-    store_order = (_apply_store_order(client, entries, known)
+    store_order = (_apply_store_order(client, entries, known, layout=layout, tabs=tabs)
                    if (summary is not None or category_summaries) else None)
     # Stamped with the run's clock: the 「公式確認」 day marker and the repeat check use it.
     logged_at = now()
@@ -422,8 +425,16 @@ def _official_check(client, mode, log_rows, collected, at, fetchers, raw_dir):
         return CheckResult(state="error", reason=str(exc))
 
 
+def _sheet_props(client, tabs: dict) -> dict:
+    """{title: sheet properties}, read once per ``tabs`` cache."""
+    if "props" not in tabs:
+        tabs["props"] = {s["properties"]["title"]: s["properties"]
+                         for s in client.metadata()["sheets"]}
+    return tabs["props"]
+
+
 def _show_updated(client, run_info, categories_at, box, outcomes, category_runs,
-                  category_summaries, written_at) -> None:
+                  category_summaries, written_at, tabs: dict | None = None) -> None:
     """最終更新 under 商品名 of every sheet whose prices were written in this
     run (never in a dry run; a failed or skipped sheet keeps its old time)."""
     from .layout import stamp_updated, store_outcome
@@ -443,7 +454,13 @@ def _show_updated(client, run_info, categories_at, box, outcomes, category_runs,
         updated, missing = store_outcome(category_runs.get(key) or [], result)
         if updated:
             stamps[SPEC_BY_KEY[key].sheet] = (categories_at, missing)
-    for warning in stamp_updated(client, stamps):
+    props = None
+    if stamps and tabs is not None:
+        try:
+            props = _sheet_props(client, tabs)
+        except Exception:  # stamp_updated reads again and reports the failure
+            props = None
+    for warning in stamp_updated(client, stamps, props):
         print(f"::warning title=最終更新の表示::{warning}")
 
 
@@ -505,16 +522,21 @@ def _sort_other_sheets(client, published: tuple[str, ...], log_rows: list | None
     return results
 
 
-def _apply_store_order(client, log: list | None = None, known: dict | None = None) -> dict:
+def _apply_store_order(client, log: list | None = None, known: dict | None = None, *,
+                       layout: dict | None = None, tabs: dict | None = None) -> dict:
     """Apply 店舗表示順 after publishing.  Never stops the run: a bad setting
     or a sheet that cannot be reordered is logged and the order is kept.
 
     ``log``: the run's log rows, written later in one request (default:
     written here).  ``known``: {sheet: store order} read back by this run's
-    publish, so a sheet already in order is not read again."""
+    publish, so a sheet already in order is not read again.  ``layout``:
+    the run's settings read at its start (店舗表示順 as the run started,
+    like 表示順); ``tabs``: the run's sheet-properties cache."""
     from .store_order import apply_configured_order
     try:
-        result = apply_configured_order(client, known_orders=known)
+        result = apply_configured_order(
+            client, known_orders=known, layout=layout,
+            props=(lambda: _sheet_props(client, tabs)) if tabs is not None else None)
     except Exception as exc:
         result = {"configured": None, "warnings": [], "sheets": {},
                   "errors": {LOG_SHEET: f"{type(exc).__name__}: {exc}"}}

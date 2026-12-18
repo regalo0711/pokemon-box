@@ -101,7 +101,8 @@ def updated_request(sheet_id: int, at: datetime, missing: list[str], *,
         "fields": "userEnteredFormat.numberFormat,userEnteredFormat.wrapStrategy,note"}}
 
 
-def stamp_updated(client, stamps: dict[str, tuple[datetime, list[str]]]) -> list[str]:
+def stamp_updated(client, stamps: dict[str, tuple[datetime, list[str]]],
+                  props: dict | None = None) -> list[str]:
     """Show the update time on each written sheet ({sheet: (time, missing)}).
 
     One batchUpdate for all sheets.  Never raises: the prices are already
@@ -109,8 +110,9 @@ def stamp_updated(client, stamps: dict[str, tuple[datetime, list[str]]]) -> list
     if not stamps:
         return []
     try:
-        ids = {s["properties"]["title"]: s["properties"]["sheetId"]
-               for s in client.metadata()["sheets"]}
+        if props is None:
+            props = {s["properties"]["title"]: s["properties"] for s in client.metadata()["sheets"]}
+        ids = {title: p["sheetId"] for title, p in props.items()}
         stamps = {sheet: v for sheet, v in stamps.items() if sheet in ids}
         if not stamps:
             return []

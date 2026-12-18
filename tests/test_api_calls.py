@@ -337,8 +337,10 @@ class PublishAllBudgetTests(unittest.TestCase):
         self.assertEqual(len(moves), len(SPECS))
         for n in moves:
             self.assertEqual(calls[n - 1]["method"], "get_values")          # before
-            self.assertEqual([c["method"] for c in calls[n + 1:n + 3]],
-                             ["get_values", "get_structure"])               # after
+            self.assertEqual(calls[n + 1]["method"], "get_values")          # after
+        # The format rules of every moved sheet: one read after the last move.
+        self.assertEqual([c["method"] for c in calls[moves[-1] + 1:]],
+                         ["get_values", "get_structure"])
 
 
 if __name__ == "__main__":
