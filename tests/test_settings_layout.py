@@ -345,6 +345,26 @@ class NewLayoutBackupTests(unittest.TestCase):
             plan_restore(self.client, document)
 
 
+class NewLayoutRehearsalTests(unittest.TestCase):
+    def test_dry_run_on_the_new_layout_never_writes_or_reports_private_cells(self):
+        from collectors.common import CollectionResult
+        from pokemon_box.dry_run import rehearse
+        from test_multi_shop import T1
+        live = new_client(master_row("ブラックボルト", "ブラックボルト"))
+        before = live.snapshot()
+
+        class Replay:
+            def collect_with_report(self):
+                return CollectionResult([rec("homura", "ブラックボルト", "シュリンクあり", 19500)],
+                                        {"シュリンクあり": 1, "シュリンクなし": 0}, T1, {})
+        report = rehearse(live, enable=(), factory=lambda shop: Replay())
+        self.assertEqual(live.snapshot(), before)
+        self.assertNotIn(SECRET, json.dumps(report, ensure_ascii=False, default=str))
+        self.assertTrue(report["after_migration"]["run_log_kept"])
+        self.assertEqual(report["restore"]["differences_after_restore"], [])
+        self.assertEqual(report["restore"]["delete_rows"][G], [])
+
+
 class OldLayoutBackupTests(unittest.TestCase):
     def test_old_layout_backup_is_unchanged_in_shape(self):
         client = workbook(master_row("ブラックボルト", "ブラックボルト"))

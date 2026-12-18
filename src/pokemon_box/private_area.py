@@ -71,6 +71,10 @@ def _intersects(grid_range: dict, columns: set[int]) -> bool:
     return any(c >= start and (end is None or c < end) for c in columns)
 
 
+def _is_marker(r: int, c: int, value) -> bool:
+    return (r, c) == (0, 0) and _text(value) == PRIVATE_MARKER
+
+
 def _redact_managed(sheet: dict) -> dict:
     """New 設定・ログ layout: keep only what lies inside the GitHub-managed
     blocks (``managed_ranges``, settings_layout).  Values, formulas and input
@@ -85,7 +89,10 @@ def _redact_managed(sheet: dict) -> dict:
         return any(rect_inside(rect, m) for m in rects)
     out = dict(sheet)
     out["private_columns"] = []
-    out["values"] = [[v if cell_in(rects, r, c) else "" for c, v in enumerate(row)]
+    # The A1 marker 「当店買取設定」 itself is kept (like the old layout's
+    # marker cell) so a copy of the backup is recognised as the new layout.
+    out["values"] = [[v if cell_in(rects, r, c) or _is_marker(r, c, v) else ""
+                      for c, v in enumerate(row)]
                      for r, row in enumerate(sheet.get("values") or [])]
     out["formulas"] = {k: f for k, f in sheet.get("formulas", {}).items()
                        if cell_in(rects, *map(int, k.split(",")))}
@@ -200,7 +207,8 @@ def _managed_problems(name: str, sheet: dict) -> list[str]:
     if any(rects_overlap(m, p) for m in rects for p in NEW_LAYOUT_PRIVATE):
         problems.append(f"{name}: a managed block overlaps the private settings")
     for r, row in enumerate(sheet.get("values") or []):
-        if any(_text(v) and not cell_in(rects, r, c) for c, v in enumerate(row)):
+        if any(_text(v) and not cell_in(rects, r, c) and not _is_marker(r, c, v)
+               for c, v in enumerate(row)):
             problems.append(f"{name}: row {r + 1} holds a private value")
             break
     for key, label in (("formulas", "formula"), ("data_validation", "input rule")):

@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .memory_sheets import SHEETS
-from .private_area import redact_sheet
+from .private_area import PRIVATE_MARKER, redact_sheet
 from .settings_layout import assemble, backup_ranges
 from .sheet_schema import LOG_SHEET, column_letter
 
@@ -132,6 +132,8 @@ def create_backup(client, *, now: datetime | None = None, source: dict | None = 
                 # (store table, 店舗表示順, details, row-1 settings, run log).
                 ranges = located.ranges(grid["rowCount"])
                 values = assemble(located, client.batch_get_values(ranges), grid["rowCount"])
+                values[0] = (list(values[0]) or [""])
+                values[0][0] = PRIVATE_MARKER  # A1 (checked by the locator): the marker only
                 formulas = assemble(located, client.batch_get_values(ranges, render="FORMULA"),
                                     grid["rowCount"])
                 if not any(v not in ("", None) for v in values[0]):
