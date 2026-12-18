@@ -23,6 +23,7 @@ from .sheet_schema import (LOG_PUBLIC_LAST_COLUMN, BOX_SPEC, COMPARISON_COLUMNS_
                            LEGACY_SETTINGS_HEADERS, LOG_HEADERS, LOG_SHEET, MIN_COLUMN_WIDTHS,
                            SETTINGS_HEADERS, VISIBLE_COMPARISON_COUNT_V1 as VISIBLE_COMPARISON_COUNT,
                            column_letter, shop_key)
+from .sheet_logging import LAST_ROW
 from .shops import GROUP_PREFIXES, SHOPS
 
 # The ホムラ-only layout as it is on the official sheet (2026-12-11).  Any order
@@ -233,7 +234,7 @@ def migrate(client, *, enable_stores: tuple[str, ...] = ()) -> dict:
             "sheetId": lid, "dimension": "ROWS", "startIndex": start,
             "endIndex": start + steps["insert_rows"]}, "inheritFromBefore": True}}])
     if steps["new_store_rows"]:
-        settings = client.get_values(f"'{LOG_SHEET}'!A1:J1000")
+        settings = client.get_values(f"'{LOG_SHEET}'!A1:J{LAST_ROW}")
         log_row = _log_row(settings)
         free = [n for n in range(2, log_row - 1)
                 if n > len(settings) or not _filled(settings[n - 1])]
@@ -261,7 +262,7 @@ def migrate(client, *, enable_stores: tuple[str, ...] = ()) -> dict:
         for heading, value in old.items():
             if new.get(heading, "") != value:
                 raise RuntimeError(f"value moved or changed under {heading}")
-    after_settings = client.get_values(f"'{LOG_SHEET}'!A1:J1000")
+    after_settings = client.get_values(f"'{LOG_SHEET}'!A1:J{LAST_ROW}")
     if [str(v) for v in after_settings[0][:len(SETTINGS_HEADERS)]] != SETTINGS_HEADERS:
         raise RuntimeError("設定・ログ headings differ after migration")
     old_stores = _by_heading(before_settings[:steps["log_row"] - 1])

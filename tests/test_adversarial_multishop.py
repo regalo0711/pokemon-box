@@ -16,7 +16,8 @@ from pokemon_box.migration import LEGACY_COMPARISON_HEADERS, migrate
 from pokemon_box.models import FetchStatus, make_record
 from pokemon_box.normalize import match_key
 from pokemon_box.pipeline import run_all
-from pokemon_box.sheet_logging import LAST_ROW, TRIM_ROOM, append_run_log, read_layout
+from pokemon_box.sheet_logging import (LAST_ROW, TRIM_ROOM, append_run_log, log_capacity,
+                                       read_layout)
 from pokemon_box.sheet_schema import (COMPARISON_COLUMNS, COMPARISON_HEADERS,
                                       LEGACY_SETTINGS_HEADERS, LOG_HEADERS,
                                       MASTER_HEADERS, SETTINGS_HEADERS, header_index)
@@ -329,7 +330,7 @@ class PipelineAdversarialTests(unittest.TestCase):
         client = workbook(BB)
         log_row = read_layout(client)["log_row"]
         grid = client.grids["設定・ログ"]
-        for i in range(LAST_ROW - log_row):
+        for i in range(log_capacity(log_row)):
             grid.append([f"t{i}", "ホムラ", "全件取得", "success", i, f"d{i}"])
         settings_before = [r[:] for r in grid[:log_row]]
         append_run_log(client, "全件取得", "success", 1, "newest", shop="マサイ", now=T2)
@@ -337,7 +338,7 @@ class PipelineAdversarialTests(unittest.TestCase):
         logs = [r for r in client.get_values(f"'設定・ログ'!A{log_row + 1}:F{LAST_ROW}")
                 if any(r)]
         # Trimmed once to leave TRIM_ROOM free rows (E14), oldest first.
-        self.assertEqual(len(logs), LAST_ROW - log_row - TRIM_ROOM)
+        self.assertEqual(len(logs), log_capacity(log_row) - TRIM_ROOM)
         self.assertEqual(logs[-1][5], "newest")
         self.assertEqual(logs[0][5], f"d{TRIM_ROOM + 1}")
 

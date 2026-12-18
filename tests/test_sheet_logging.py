@@ -70,13 +70,14 @@ class SheetLoggingTests(unittest.TestCase):
         self.assertIn("'設定・ログ'!C2", ranges)
         self.assertNotIn("'設定・ログ'!D2", ranges)
         client.logs.extend([["old", "ホムラ", "run", "success", 1, ""]]
-                           * 995)
+                           * 984)
         append_run_log(client, "取得異常", "error", 0, "0件",
                        now=datetime(2026, 12, 10, tzinfo=timezone.utc))
-        self.assertEqual(client.last[0], "'設定・ログ'!A6:F1000")
-        self.assertEqual(len(client.last[1]), 995)  # freed rows are blanked
+        # 984 rows below the heading (row 5), wherever the heading is.
+        self.assertEqual(client.last[0], "'設定・ログ'!A6:F989")
+        self.assertEqual(len(client.last[1]), 984)  # freed rows are blanked
         written = [r for r in client.last[1] if any(r)]
-        self.assertEqual(len(written), 995 - TRIM_ROOM)  # room for the next runs
+        self.assertEqual(len(written), 984 - TRIM_ROOM)  # room for the next runs
         self.assertEqual(written[-1][2], "取得異常")
 
 

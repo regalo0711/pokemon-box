@@ -71,6 +71,10 @@ class MemorySheets:
         # {sheet: {heading: compute(header, row) -> value}} (see add_array_formula)
         self.array_formulas: dict[str, dict[str, object]] = {}
         self.spill_collisions: list[str] = []
+        # True: like Google Sheets, a value write past the grid's last row
+        # fails ("exceeds grid limits"); off by default (older tests grow
+        # the grid freely).
+        self.strict_rows = False
 
     @classmethod
     def from_backup(cls, body: dict) -> "MemorySheets":
@@ -231,6 +235,8 @@ class MemorySheets:
     def _write(self, range_a1: str, values: list[list[object]]) -> None:
         sheet, r1, c1, _, _ = _parse_range(range_a1)
         grid = self.grids[sheet]
+        if self.strict_rows and r1 + len(values) > self.row_counts[sheet]:
+            raise RuntimeError(f"Sheets API HTTP 400: Range ({range_a1}) exceeds grid limits")
         if self._collides(sheet, r1, c1, values):
             # Like Sheets: a value in the spill range breaks the array formula.
             self.spill_collisions.append(range_a1)
@@ -249,6 +255,12 @@ class MemorySheets:
         if not data:
             raise ValueError("non-empty update data is required")
         self._tick()
+        if self.strict_rows:  # all or nothing, like values:batchUpdate
+            for item in data:
+                sheet, r1, _, _, _ = _parse_range(item["range"])
+                if r1 + len(item["values"]) > self.row_counts[sheet]:
+                    raise RuntimeError(f"Sheets API HTTP 400: Range ({item['range']}) "
+                                       "exceeds grid limits")
         for item in data:
             self._write(item["range"], item["values"])
         return {}

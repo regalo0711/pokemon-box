@@ -13,7 +13,16 @@ from zoneinfo import ZoneInfo
 from .sheet_schema import (LOG_HEADERS, LOG_SHEET, SETTINGS_HEADERS, column_letter,
                            display_time, status_label)
 
-LAST_ROW = 1000
+# Run-log capacity (E14): 984 rows below the run-log heading, wherever the
+# heading is (it was at row 16 with the old 1,000-row limit).  The operator
+# may move the heading down (cells inserted in A:U only) to make room for
+# settings; the capacity stays the same.  設定・ログ is read from A1 down to
+# LAST_ROW, deep enough for a heading as low as MAX_LOG_HEADER_ROW.  With the
+# heading lower than that, the capacity shrinks so that no row is ever
+# written that was not read first.
+LOG_CAPACITY = 984
+MAX_LOG_HEADER_ROW = 120
+LAST_ROW = MAX_LOG_HEADER_ROW + LOG_CAPACITY  # 1104: read depth of 設定・ログ
 COUNT_HEADINGS = {"シュリンクあり件数": "シュリンクあり", "シュリンクなし件数": "シュリンクなし"}
 # Run-log kind holding counts of conditions without a settings column (e.g. a
 # store's raw 「未開封」 listings that are kept out of the comparison).
@@ -282,8 +291,8 @@ def append_run_log(client, kind: str, status: str, count: int,
     append_run_logs(client, [(kind, status, count, detail, shop)], now=now)
 
 
-# Run-log retention (E14).  The log holds rows up to LAST_ROW.  When it is
-# full, rows are removed down to TRIM_ROOM free rows, in this order:
+# Run-log retention (E14).  The log holds ``log_capacity`` rows below its
+# heading (LOG_CAPACITY = 984).  When it is full, rows are removed down to TRIM_ROOM free rows, in this order:
 #   1. the oldest ordinary rows (success / info / skipped ...),
 #   2. then the oldest error / warning rows (failures are kept longest),
 #   never the newest 状態別件数 row of each store/condition, the newest
@@ -321,25 +330,32 @@ def _retained_log(logs: list[list[object]], budget: int) -> list[list[object]]:
     return [row for n, row in enumerate(rows) if n not in drop]
 
 
+def log_capacity(header_row: int) -> int:
+    """Rows of run log below the heading at ``header_row`` (1-based):
+    LOG_CAPACITY, or less only for a heading below MAX_LOG_HEADER_ROW (never
+    past LAST_ROW, the depth every reader of 設定・ログ uses)."""
+    return max(0, min(LOG_CAPACITY, LAST_ROW - header_row))
+
+
 def _log_update(rows: list[list[object]], entries: list[tuple], now: datetime | None) -> dict:
     """The one value range that appends ``entries`` (kind, status, count,
     detail, shop) below the existing log, read as ``rows`` from A1."""
     header_row = _log_header_row(rows)
-    logs = rows[header_row:]
+    capacity = log_capacity(header_row)
+    logs = rows[header_row:header_row + capacity]
     while logs and all(v in ("", None) for v in logs[-1]):
         logs = logs[:-1]  # rows blanked by an earlier trim are free again
     timestamp = display_time(now or datetime.now(timezone.utc))
     new = [[timestamp, shop, kind, status, count, str(detail)[:500]]
            for kind, status, count, detail, shop in entries]
-    capacity = LAST_ROW - header_row
-    new = new[-capacity:]
+    new = new[-capacity:] if capacity else []
     if len(logs) + len(new) > capacity:
         # Full: trim once to TRIM_ROOM rows below the end (not on every run)
         # and blank the freed rows; nothing above the log heading is touched.
         budget = max(0, capacity - TRIM_ROOM - len(new))
         retained = _retained_log(logs, budget)
         blank = [[""] * 6] * (capacity - len(retained) - len(new))
-        return {"range": f"'{LOG_SHEET}'!A{header_row + 1}:F{LAST_ROW}",
+        return {"range": f"'{LOG_SHEET}'!A{header_row + 1}:F{header_row + capacity}",
                 "values": retained + new + blank}
     first = header_row + 1 + len(logs)
     return {"range": f"'{LOG_SHEET}'!A{first}:F{first + len(new) - 1}", "values": new}
@@ -354,7 +370,58 @@ def append_run_logs(client, entries: list[tuple], *, now: datetime | None = None
         return
     rows = client.get_values(f"'{LOG_SHEET}'!A1:F{LAST_ROW}")
     update = _log_update(rows, entries, now)
-    client.update_values(update["range"], update["values"])
+    _with_room(client, _log_end(rows),
+               lambda: client.update_values(update["range"], update["values"]))
+
+
+def _log_end(rows: list[list[object]]) -> int:
+    """Last grid row the run log may use (heading row + its capacity)."""
+    header_row = _log_header_row(rows)
+    return header_row + log_capacity(header_row)
+
+
+def _with_room(client, needed: int, write):
+    """Run ``write``; if it fails and 設定・ログ has fewer grid rows than
+    ``needed`` (the run log's last row: e.g. the heading was moved down and
+    the log reaches past the old row 1000), append the missing rows at the
+    bottom of the sheet (empty rows: no cell moves) and write once more.
+    The grid then holds the whole capacity, so this happens at most once.
+
+    No extra request while the grid is big enough: the row count is only
+    read after a failed write.  Any other failure is raised unchanged."""
+    try:
+        return write()
+    except Exception:
+        try:
+            props = {s["properties"]["title"]: s["properties"]
+                     for s in client.metadata()["sheets"]}[LOG_SHEET]
+        except Exception:
+            props = None
+        if props is None or props["gridProperties"]["rowCount"] >= needed:
+            raise
+        client.batch_update([{"appendDimension": {
+            "sheetId": props["sheetId"], "dimension": "ROWS",
+            "length": needed - props["gridProperties"]["rowCount"]}}])
+        print(f"::notice title=実行ログ::{LOG_SHEET}の行数を{needed}行に増やしました"
+              "（実行ログの保存件数を保つため。既存のセルは動きません）")
+        return write()
+    except Exception:
+        needed = max((int(m.group(1)) for item in data
+                      if str(item.get("range", "")).startswith(f"'{LOG_SHEET}'!")
+                      for m in [_LAST_ROW_OF_RANGE.search(item["range"])] if m), default=0)
+        try:
+            props = {s["properties"]["title"]: s["properties"]
+                     for s in client.metadata()["sheets"]}[LOG_SHEET]
+        except Exception:
+            props = None
+        if props is None or props["gridProperties"]["rowCount"] >= needed:
+            raise
+        client.batch_update([{"appendDimension": {
+            "sheetId": props["sheetId"], "dimension": "ROWS",
+            "length": needed - props["gridProperties"]["rowCount"]}}])
+        print(f"::notice title=実行ログ::{LOG_SHEET}の行数を{needed}行に増やしました"
+              "（実行ログの保存件数を保つため。既存のセルは動きません）")
+        return write()
 
 
 class _CollectWrites:
@@ -422,7 +489,8 @@ def _write_run_records(client, statuses: list[tuple], entries: list[tuple],
     if entries:
         data.append(_log_update(layout["rows"], entries, now))
     if data:
-        client.batch_update_values(data)
+        needed = _log_end(layout["rows"]) if entries else 0
+        _with_room(client, needed, lambda: client.batch_update_values(data))
 
 
 def previous_label_counts(client, shop: str,

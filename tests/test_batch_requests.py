@@ -8,7 +8,7 @@ import urllib.parse
 from datetime import datetime, timezone
 from unittest import mock
 
-from pokemon_box.sheet_logging import (LAST_ROW, TRIM_ROOM, _log_header_row, append_run_logs,
+from pokemon_box.sheet_logging import (TRIM_ROOM, log_capacity, _log_header_row, append_run_logs,
                                        read_layout, store_settings, write_run_records)
 from pokemon_box.sheet_logging import latest_log_detail, previous_label_counts
 from pokemon_box.sheet_schema import LOG_SHEET, SORT_OPTIONS
@@ -218,7 +218,7 @@ class RunRecordTests(unittest.TestCase):
     def test_a_full_log_keeps_the_newest_rows(self):
         sheet = workbook()
         header = _log_header_row(sheet.grids[LOG_SHEET])
-        capacity = LAST_ROW - header
+        capacity = log_capacity(header)
         for n in range(capacity):
             sheet.grids[LOG_SHEET].append(["t", "店", "k", "info", n, f"old{n}"])
         append_run_logs(sheet, [("k", "info", 0, f"new{n}", "店") for n in range(3)], now=T)
@@ -235,7 +235,7 @@ class LogRetentionTests(unittest.TestCase):
     def fill(self, rows):
         sheet = workbook()
         header = _log_header_row(sheet.grids[LOG_SHEET])
-        capacity = LAST_ROW - header
+        capacity = log_capacity(header)
         sheet.grids[LOG_SHEET] += [list(r) for r in rows(capacity)]
         return sheet, header, capacity
 
