@@ -39,6 +39,13 @@ MAX_HIGHLIGHT_FORMAT = {"backgroundColor": {"red": 0.8509804, "green": 0.9176470
 _STATUS_RULE = re.compile(r'^=\$[A-Z]+2="(stale|error)"$')
 _MAX_RULE = re.compile(r'^=AND\(ISNUMBER\([A-Z]+2\), [A-Z]+2=\$[A-Z]+2, '
                        r'\$[A-Z]+2="success", \$[A-Z]+2=""\)$')
+# The operator's 最高値 highlight (2026-12-18, temporary copy first): the
+# highest price comes from a named block and the store must be ON.  Column
+# letters change when columns move, so only the shape is fixed.
+_OWN_MAX_RULE = re.compile(
+    r'^=AND\(ISNUMBER\((?P<price>[A-Z]+)2\), (?P=price)2=INDEX\(INDIRECT\("当店_内訳_(?:BOX1|BOX2|OP1|OP2|SET)"\),'
+    r'ROW\(\)-1,2\), \$[A-Z]+2="success", \$[A-Z]+2="", COUNTIFS\(INDIRECT\("当店_店舗名"\),'
+    r'"[^"]+",INDIRECT\("当店_店舗ONOFF"\),"ON"\)>0\)$')
 
 
 def max_rule_formula(price: str, highest: str, status: str, issue: str) -> str:
@@ -81,7 +88,8 @@ def _known_rules(structure: dict, sheet: str) -> list[dict]:
         condition = rule.get("booleanRule", {}).get("condition", {})
         values = [v.get("userEnteredValue", "") for v in condition.get("values", [])]
         if condition.get("type") == "CUSTOM_FORMULA" and len(values) == 1 \
-                and (_STATUS_RULE.match(values[0]) or _MAX_RULE.match(values[0])):
+                and (_STATUS_RULE.match(values[0]) or _MAX_RULE.match(values[0])
+                     or _OWN_MAX_RULE.match(values[0])):
             continue
         if condition.get("type") == "NUMBER_GREATER" and values == ["0"]:
             continue  # the v1 最高値 column highlight

@@ -426,6 +426,52 @@ class MigrationV3Tests(unittest.TestCase):
         self.assertEqual(migrate_v3(client)["changes"], [])
         self.assertEqual((len(client.writes), len(client.requests)), writes)
 
+    def test_operator_highlight_rules_are_known_and_kept(self):
+        """The 最高値 highlight the operator put on the temporary copy (named
+        block + store ON) is a known rule: never a reason to stop."""
+        from pokemon_box.migration_v2 import MAX_HIGHLIGHT_FORMAT, _known_rules
+        from pokemon_box.sheet_schema import column_letter, shop_key
+        from pokemon_box.store_order import _check_formats
+        client = five_sheets()
+        blocks = {BOX_SPEC.sheet: ("BOX1", "BOX2"), SET_SPEC.sheet: ("SET",),
+                  ONE_PIECE_SPEC.sheet: ("OP1", "OP2")}
+        for spec in SPECS:
+            header = [str(h) for h in client.grids[spec.sheet][0]]
+            rules = client.meta[spec.sheet]["rules"]
+            rules[:] = [r for r in rules if "ISNUMBER" not in
+                        r["booleanRule"]["condition"]["values"][0]["userEnteredValue"]]
+            for shop in SHOPS:
+                for prefix, block in zip(spec.prefixes, blocks[spec.sheet]):
+                    col = lambda f: header.index(spec.columns[shop_key(shop.shop_id, prefix, f)])
+                    p, st, iss = col("price"), column_letter(col("status")), column_letter(col("issue"))
+                    price = column_letter(p)
+                    formula = (f'=AND(ISNUMBER({price}2), {price}2=INDEX(INDIRECT("当店_内訳_{block}"),'
+                               f'ROW()-1,2), ${st}2="success", ${iss}2="", COUNTIFS(INDIRECT('
+                               f'"当店_店舗名"),"{shop.label}",INDIRECT("当店_店舗ONOFF"),"ON")>0)')
+                    rules.append({"ranges": [{"sheetId": client.ids[spec.sheet], "startRowIndex": 1,
+                                              "endRowIndex": 1000, "startColumnIndex": p,
+                                              "endColumnIndex": p + 1}],
+                                  "booleanRule": {"condition": {"type": "CUSTOM_FORMULA", "values": [
+                                      {"userEnteredValue": formula}]}, "format": MAX_HIGHLIGHT_FORMAT}})
+        self.assertEqual(sum(1 for s in SPECS for r in client.meta[s.sheet]["rules"]
+                             if "当店_内訳_" in str(r)), 35)  # as on the temporary copy
+        before = {s.sheet: [dict(r) for r in client.meta[s.sheet]["rules"]] for s in SPECS}
+        for spec in SPECS:
+            structure = client.get_structure([spec.sheet])["sheets"][0]
+            self.assertEqual(len(_known_rules(structure, spec.sheet)), len(before[spec.sheet]))
+        bad = dict(before[BOX_SPEC.sheet][-1])
+        bad["booleanRule"] = {"condition": {"type": "CUSTOM_FORMULA", "values": [{
+            "userEnteredValue": before[BOX_SPEC.sheet][-1]["booleanRule"]["condition"]["values"][0]
+            ["userEnteredValue"].replace("当店_内訳_BOX", "当店_内訳_XX")}]}}
+        with self.assertRaises(ValueError):
+            _known_rules({"conditionalFormats": [bad]}, BOX_SPEC.sheet)
+        migrate_v3(client)
+        for spec in SPECS:
+            self.assertEqual(client.meta[spec.sheet]["rules"], before[spec.sheet])
+            header = [str(h) for h in client.grids[spec.sheet][0]]
+            self.assertEqual(_check_formats(client, spec, header), [])
+        self.assertEqual(plan_v3(client)["changes"], [])
+
     def test_v1_and_unknown_layouts_are_refused(self):
         from test_multi_shop import legacy_workbook
         from pokemon_box.migration import migrate
