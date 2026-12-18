@@ -171,6 +171,21 @@ def _diff_managed(name: str, current: dict, backup: dict) -> SheetPlan:
     return plan
 
 
+def _check_managed_backup(name: str, sheet: dict) -> None:
+    """New 設定・ログ layout: refuse a backup holding anything outside the
+    GitHub blocks (values, formulas, input rules, conditional formats), so a
+    restore can never write into the operator's private settings."""
+    from .private_area import _managed_problems
+    from .settings_layout import NEW_LAYOUT_PRIVATE, rects_overlap
+    managed = [tuple(r) for r in _managed(sheet)]
+    problems = _managed_problems(name, sheet)
+    if any(rects_overlap(m, p) for m in managed for p in NEW_LAYOUT_PRIVATE):
+        problems.append("managed block over the private settings")
+    if problems:
+        raise RestoreError(f"{name}: the backup holds cells outside GitHub's blocks; "
+                           f"restore refused ({problems[:3]})")
+
+
 def _row(rows, r):
     return rows[r] if r < len(rows) else []
 
@@ -325,6 +340,9 @@ def restore(client, document: dict, *, discard_changes: bool = False,
             pre_restore_dir: Path | None = None) -> dict:
     steps = plan_restore(client, document)
     backup = verify_backup(document)
+    for name, sheet in backup["sheets"].items():
+        if _managed(sheet) is not None:
+            _check_managed_backup(name, sheet)
     if steps["changes"] and not discard_changes:
         raise RestoreError(f"{len(steps['changes'])} cells changed after the backup; "
                            "review them (restore-dry-run) and pass discard_changes")
@@ -444,15 +462,27 @@ def restore(client, document: dict, *, discard_changes: bool = False,
         sheet, now = backup["sheets"][name], current["sheets"][name]
         sid = sheet["sheet_id"]
         kept_rules = now.get("private_conditional_format_indices", [])
-        if not kept_rules:
+        managed_sheet = _managed(sheet) is not None
+        if managed_sheet:
+            # New 設定・ログ layout: the operator's rules keep their order and
+            # place; only GitHub's own rules are replaced, after them.
+            if now["conditional_formats"] != sheet["conditional_formats"]:
+                total = len(now["conditional_formats"]) + len(kept_rules)
+                for index in sorted(set(range(total)) - set(kept_rules), reverse=True):
+                    requests.append({"deleteConditionalFormatRule": {"sheetId": sid, "index": index}})
+                for index, rule in enumerate(sheet["conditional_formats"]):
+                    requests.append({"addConditionalFormatRule": {
+                        "index": len(kept_rules) + index, "rule": rule}})
+        elif not kept_rules:
             for _ in now["conditional_formats"]:
                 requests.append({"deleteConditionalFormatRule": {"sheetId": sid, "index": 0}})
         else:  # leave the rules on sheet-owned columns where they are
             total = len(now["conditional_formats"]) + len(kept_rules)
             for index in sorted(set(range(total)) - set(kept_rules), reverse=True):
                 requests.append({"deleteConditionalFormatRule": {"sheetId": sid, "index": index}})
-        for index, rule in enumerate(sheet["conditional_formats"]):
-            requests.append({"addConditionalFormatRule": {"index": index, "rule": rule}})
+        if not managed_sheet:
+            for index, rule in enumerate(sheet["conditional_formats"]):
+                requests.append({"addConditionalFormatRule": {"index": index, "rule": rule}})
         for dimension, key, count in (() if _managed(sheet) is not None else (
                 ("COLUMNS", "hidden_columns", sheet["column_count"]),
                 ("ROWS", "hidden_rows", sheet["row_count"]))):
@@ -470,8 +500,9 @@ def restore(client, document: dict, *, discard_changes: bool = False,
                 requests.append({"updateDimensionProperties": {
                     "range": {"sheetId": sid, "dimension": dimension, "startIndex": start, "endIndex": end},
                     "properties": {"hiddenByUser": True}, "fields": "hiddenByUser"}})
-        requests.append({"updateSheetProperties": {
-            "properties": {"sheetId": sid, "gridProperties": {
+        if not managed_sheet:  # (new 設定・ログ layout: frozen panes are the operator's)
+            requests.append({"updateSheetProperties": {
+                "properties": {"sheetId": sid, "gridProperties": {
                 "frozenRowCount": sheet["frozen_rows"], "frozenColumnCount": sheet["frozen_columns"]}},
             "fields": "gridProperties.frozenRowCount,gridProperties.frozenColumnCount"}})
         if now["data_validation"] != sheet["data_validation"]:
@@ -556,7 +587,7 @@ def compare(expected: dict, actual: dict) -> list[str]:
         for key in ("formulas", "row_count", "frozen_rows", "frozen_columns",
                     "hidden_rows", "conditional_formats", "data_validation",
                     "merges", "protected_ranges"):
-            if managed and key == "hidden_rows":
+            if managed and key in ("hidden_rows", "frozen_rows", "frozen_columns"):
                 continue
             if e[key] != a[key]:
                 problems.append(f"{name}: {key}")

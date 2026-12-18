@@ -28,6 +28,14 @@ def private_cells():
     def put(a1, value):
         letters = "".join(ch for ch in a1 if ch.isalpha())
         out[(int(a1[len(letters):]) - 1, _col(letters))] = value
+    for c in "BCDE":
+        put(f"{c}1", f"{SECRET}-見出し{c}1")  # row 1 of the private settings
+    for c in ("V", "W", "X", "Y", "Z", "AA", "AB", "AC", "AD", "AE", "AF",
+              "AK", "AL", "AM", "AN", "AO", "AP", "AQ", "AR"):
+        put(f"{c}1", f"{SECRET}-1行目{c}")
+    for r in range(58, 61):
+        for c in "ABCDEF":
+            put(f"{c}{r}", f"{SECRET}-ログ上{c}{r}")
     put("B2", f"{SECRET}-買取モード-標準")
     for r in range(3, 6):
         put(f"B{r}", f"{SECRET}-基準ショップ{r}")

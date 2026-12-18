@@ -189,7 +189,8 @@ class RunRecordTests(unittest.TestCase):
                    ("状態別件数", "info", 2, "未開封", "マサイ")]
         write_run_records(counting, [(settings, {"シュリンクあり": 3}, T, "success",
                                       {"warning": "", "error": ""})], entries, now=T)
-        self.assertEqual((counting.reads, counting.writes), (1, 1))
+        # One read of the rows (after the A1:J1 layout check) and one write.
+        self.assertEqual((counting.reads, counting.writes), (2, 1))
         self.assertEqual([r[1:5] for r in self.logs(sheet)],
                          [["マサイ", "全件取得", "success", 3], ["マサイ", "状態別件数", "info", 2]])
         row = sheet.grids[LOG_SHEET][settings["row_number"] - 1]

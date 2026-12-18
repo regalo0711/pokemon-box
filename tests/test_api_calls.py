@@ -271,8 +271,11 @@ def table(result: dict) -> str:
 # the batching: 68 reads in total, 60 in one minute (one simulated 429).
 # The daily official check adds 3 reads on its run only (商品マスタ before the
 # official fetch, again right before writing, and the read-back).
-READ_BUDGET = {"normal": 20, "sort_moves": 25, "order_change": 30,
-               "official_check": 23, "official_done": 20}
+# 2026-12-18 (+4 each): every read of 設定・ログ first checks A1 (and in the
+# old layout A1:J1) so that a sheet switched to the new layout is never read
+# past its private settings (settings_layout); 4 such reads per run.
+READ_BUDGET = {"normal": 24, "sort_moves": 29, "order_change": 34,
+               "official_check": 27, "official_done": 24}
 WINDOW_BUDGET = 30
 
 

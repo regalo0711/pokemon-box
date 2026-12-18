@@ -106,9 +106,11 @@ def plan(client) -> dict:
     comparison = _grid(client, tabs, COMPARISON_SHEET)
     # 設定・ログ is located first (settings_layout): in the new layout only
     # GitHub's blocks are read, and its rows/columns are never inserted.
-    from .settings_layout import read_settings
-    row1 = (client.get_values(f"'{LOG_SHEET}'!A1:{LOG_PUBLIC_LAST_COLUMN}1") or [[]])[0]
-    new_layout = not row1 or str(row1[0]).strip() != "店舗"  # old/legacy: the store table at A
+    from .settings_layout import backup_ranges, read_settings
+    # A1 decides (and for the old family A1:B1 plus the 当店買取設定 marker
+    # when wider than U): the old grid is read only when it is really old.
+    grid = tabs[LOG_SHEET]["gridProperties"]
+    new_layout = backup_ranges(client, grid["rowCount"], grid["columnCount"]) is not None
     settings = read_settings(client, LAST_ROW) if new_layout else _grid(client, tabs, LOG_SHEET)
     header = comparison[0] if comparison else []
     if BOX_SPEC.store_order_of(header) is not None:

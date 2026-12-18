@@ -312,7 +312,10 @@ def _entry(record: PriceRecord, label: str, *, product_id: str = "", match: str,
             "compared": compared, "reason": reason}
 
 
-SORT_SETTING_RANGE = f"'{LOG_SHEET}'!A1:{LOG_PUBLIC_LAST_COLUMN}1"
+# Row 1 from F to U: GitHub's cells in both 設定・ログ layouts (old: A:U is
+# GitHub's; new: F1:L1 store headings and M1:U1 システム設定), so the 表示順
+# pair is found without ever reading the new layout's private A1:E1 or V1..
+SORT_SETTING_RANGE = f"'{LOG_SHEET}'!F1:{LOG_PUBLIC_LAST_COLUMN}1"
 DEFAULT_SORT = "発売日が新しい順"
 # Run-log kind of the 表示順 (M1) memory: an "info" row whose 詳細 is the
 # option is written when a valid setting is first used or changed, so a later

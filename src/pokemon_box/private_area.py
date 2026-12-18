@@ -172,6 +172,12 @@ def check_backup_file(path) -> list[str]:
         if sheet.get("managed_ranges") is not None:
             problems += _managed_problems(name, sheet)
             continue
+        if name == LOG_SHEET and sheet.get("column_count", 0) > 21 and (
+                not sheet["private_columns"] or min(sheet["private_columns"]) > 21):
+            # Old layout wider than U: the 当店買取設定 marker must start the
+            # private area at V or left of it, or private columns were saved.
+            problems.append(f"{name}: columns right of U without the {PRIVATE_MARKER} marker")
+            continue
         values = sheet.get("values") or []
         header = list(values[0]) if values else []
         # Union with what was stored: a heading redacted at save time (e.g.

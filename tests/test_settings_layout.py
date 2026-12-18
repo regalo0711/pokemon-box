@@ -2,13 +2,15 @@
 by heading, reads and writes only them, and refuses an ambiguous layout.
 
 All private values are dummies containing SECRET (no real rate or price)."""
+import contextlib
+import io
 import json
 import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 
-from pokemon_box.backup import create_backup, save_backup
+from pokemon_box.backup import BackupError, create_backup, save_backup
 from pokemon_box.layout import layout_requests
 from pokemon_box.migration import plan
 from pokemon_box.official_check import add_settings
@@ -95,18 +97,23 @@ class LocateTests(unittest.TestCase):
         client = new_client()
         spy = ReadSpy(client)
         rows = read_settings(client)
-        read = spy.cells()
-        self.assertFalse(read & set(private_cells()))
-        # Nothing of A2:E57, of rows 14..57, or right of AR is ever read.
-        self.assertFalse({(r, c) for r, c in read if 1 <= r < 57 and c < 5})
-        self.assertFalse({(r, c) for r, c in read if 13 <= r < 57})
-        self.assertFalse({(r, c) for r, c in read if c >= 44})
+        located = rows.located
+        # Column A from row 58 is read only to find 「実行日時」 (values
+        # discarded); every other read cell is A1, a GitHub block or F13:L13.
+        search = {(r, 0) for r in range(57, LOG_ROW - 1)}
+        probe = {(12, c) for c in range(5, 12)}
+        for r, c in spy.cells():
+            self.assertTrue(located.is_managed(r, c) or (r, c) == (0, 0) or (r, c) in probe
+                            or c == 0 and r >= 57, (r, c))
+        self.assertEqual(spy.cells() & set(private_cells()), search)
         self.assertNotIn(SECRET, json.dumps(rows, ensure_ascii=False))
-        # A cached second read is one values:batchGet.
+        # Remembered: then A1 and one values:batchGet without the search.
         before = len(spy.ranges)
-        read_settings(client)
-        self.assertEqual(len(set(spy.ranges[before:])), 5)  # five ranges in one request
-        self.assertFalse(spy.cells() & set(private_cells()))
+        again = read_settings(client)
+        new_ranges = set(spy.ranges[before:])
+        self.assertIn(f"'{G}'!A1:A1", new_ranges)
+        self.assertFalse(any(r.startswith(f"'{G}'!A58:") for r in new_ranges))
+        self.assertEqual(again, rows)
 
     def assert_refused(self, client, text=""):
         before = [list(r) for r in client.grids[G]]
@@ -119,9 +126,9 @@ class LocateTests(unittest.TestCase):
 
     def test_two_store_tables_are_refused(self):
         client = new_client(master_row("ブラックボルト", "ブラックボルト"))
-        set_cell(client, "B1", "店舗")
-        set_cell(client, "C1", "取得ON/OFF")
-        self.assert_refused(client, "more than one store table")
+        set_cell(client, "R1", "店舗")
+        set_cell(client, "S1", "取得ON/OFF")
+        self.assert_refused(client, "appears again")
 
     def test_store_table_moved_without_the_marker_is_refused(self):
         client = new_client(master_row("ブラックボルト", "ブラックボルト"))
@@ -135,14 +142,33 @@ class LocateTests(unittest.TestCase):
 
     def test_a_duplicated_detail_heading_is_refused(self):
         client = new_client(master_row("ブラックボルト", "ブラックボルト"))
-        set_cell(client, "AO1", "件数急減警告")
+        set_cell(client, "P1", "件数急減警告")
         self.assert_refused(client, "件数急減警告")
 
-    def test_a_detail_heading_left_of_v_is_refused(self):
+    def test_details_shifted_off_ag_aj_are_refused(self):
         client = new_client(master_row("ブラックボルト", "ブラックボルト"))
-        set_cell(client, "AH1", "")
-        set_cell(client, "E1", "件数急減警告")
-        self.assert_refused(client)
+        for c, h in zip(("AG", "AH", "AI", "AJ", "AK"), ["", *SETTINGS_HEADERS[6:]]):
+            set_cell(client, f"{c}1", h)  # AH1:AK1: publish would write into AK
+        self.assert_refused(client, "AG1:AJ1")
+
+    def test_a1_store_on_a_new_layout_sheet_fails_closed_everywhere(self):
+        for text in ("店舗", " 店舗 "):
+            client = new_client(master_row("ブラックボルト", "ブラックボルト"))
+            add_private_formats(client)
+            set_cell(client, "A1", text)
+            before = [list(r) for r in client.grids[G]]
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                with self.assertRaises(Exception) as publish_error:
+                    run(client, {"homura": result(rec("homura", "ブラックボルト", "シュリンクあり", 9000))})
+                with self.assertRaises(BackupError) as backup_error:
+                    create_backup(client, now=T)
+                with self.assertRaises(ValueError) as plan_error:
+                    plan(client)
+            self.assertEqual(client.grids[G], before)
+            for text_out in (out.getvalue(), str(publish_error.exception),
+                             str(backup_error.exception), str(plan_error.exception)):
+                self.assertNotIn(SECRET, text_out)
 
     def test_a_log_heading_above_row_58_is_refused(self):
         client = new_client(master_row("ブラックボルト", "ブラックボルト"))
@@ -184,10 +210,10 @@ class GuardTests(unittest.TestCase):
         new, old = Counting(new_client()), Counting(workbook())
         read_settings(new)
         read_settings(old)
-        self.assertEqual((new.calls, old.calls), (3, 2))   # first read of a run
+        self.assertEqual((new.calls, old.calls), (3, 3))   # first read of a run
         read_settings(new)
         read_settings(old)
-        self.assertEqual((new.calls, old.calls), (4, 3))   # then one request each
+        self.assertEqual((new.calls, old.calls), (5, 5))   # then A1 (A1:J1) + one read
 
 
 class NewLayoutRunTests(unittest.TestCase):
@@ -201,7 +227,9 @@ class NewLayoutRunTests(unittest.TestCase):
         self.assertEqual(out["stores"]["ホムラ"]["state"], "success")
         self.assertIsNone(out["record_error"])
         self.assertEqual(private_snapshot(self.client), self.secrets)
-        self.assertFalse(spy.cells() & set(private_cells()))
+        # Only the column-A search for 「実行日時」 (A58:A60) passes private cells.
+        self.assertLessEqual(spy.cells() & set(private_cells()), {(57, 0), (58, 0), (59, 0)})
+        self.assertNotIn(SECRET, json.dumps(out, ensure_ascii=False, default=str))
         self.assertEqual(cell(self.client, "F2"), "ホムラ")
         self.assertEqual(cell(self.client, "H2"), 1)                 # シュリンクあり件数
         self.assertEqual(cell(self.client, "K2"), "成功（success）")  # 取得状態
@@ -343,6 +371,71 @@ class NewLayoutBackupTests(unittest.TestCase):
         grid.insert(LOG_ROW - 1, [])  # the log heading moves to row 62
         with self.assertRaises(RestoreError):
             plan_restore(self.client, document)
+
+
+class ReviewFindingTests(unittest.TestCase):
+    """Independent review (担当F) of dev7/layout."""
+
+    def test_old_backup_wider_than_u_without_marker_is_flagged(self):
+        client = workbook(master_row("ブラックボルト", "ブラックボルト"))
+        document = create_backup(client, now=T)
+        sheet = document["backup"]["sheets"][G]
+        sheet["column_count"] = 30  # as if V.. existed without 当店買取設定
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "b.json"
+            path.write_text(json.dumps(document, ensure_ascii=False), encoding="utf-8")
+            self.assertTrue(any("marker" in p for p in check_backup_file(path)))
+        client.column_counts[G] = 30
+        with self.assertRaises(BackupError):
+            create_backup(client, now=T)
+
+    def test_restore_refuses_a_backup_with_a_cell_outside_the_blocks(self):
+        client = new_client(master_row("ブラックボルト", "ブラックボルト"))
+        document = create_backup(client, now=T)
+        body = document["backup"]
+        body["sheets"][G]["formulas"]["19,2"] = "=1"  # C20: the rate table
+        import hashlib
+        text = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        document["sha256"] = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        secrets = private_snapshot(client)
+        with self.assertRaises(RestoreError):
+            restore(client, document, discard_changes=True)
+        self.assertEqual(private_snapshot(client), secrets)
+
+    def test_restore_keeps_the_operator_frozen_panes_and_rule_order(self):
+        client = new_client(master_row("ブラックボルト", "ブラックボルト"))
+        add_private_formats(client)
+        sid = client.ids[G]
+        github_rule = {"ranges": [{"sheetId": sid, "startRowIndex": 1, "endRowIndex": 12,
+                                   "startColumnIndex": 10, "endColumnIndex": 11}],
+                       "booleanRule": {"condition": {"type": "TEXT_CONTAINS", "values": [
+                           {"userEnteredValue": "エラー"}]}, "format": {"backgroundColor": {"red": 1}}}}
+        client.meta[G]["rules"].append(github_rule)
+        document = create_backup(client, now=T)
+        self.assertEqual(document["backup"]["sheets"][G]["conditional_formats"], [github_rule])
+        client.meta[G]["rules"].remove(github_rule)
+        client.meta[G]["frozen"] = (3, 2)
+        operator_rules = [dict(r) for r in client.meta[G]["rules"]]
+        restore(client, document, discard_changes=True)
+        self.assertEqual(client.meta[G]["frozen"], (3, 2))
+        self.assertEqual(client.meta[G]["rules"], operator_rules + [github_rule])
+
+    def test_old_layout_switched_mid_process_is_located_again(self):
+        client = workbook(master_row("ブラックボルト", "ブラックボルト"))
+        self.assertEqual(read_settings(client).located.kind, OLD)
+        new_layout(client)
+        spy = ReadSpy(client)
+        self.assertEqual(read_settings(client).located.kind, NEW)
+        # Only A1:J1 is checked before the switch is noticed: never A2:U.
+        self.assertFalse([r for r in spy.ranges if r.endswith(":U1104")])
+        self.assertFalse({(r, c) for r, c in spy.cells() if 1 <= r < 57 and c < 5})
+
+    def test_sort_setting_is_read_from_f1_u1(self):
+        from pokemon_box.export import SORT_SETTING_RANGE
+        self.assertEqual(SORT_SETTING_RANGE, f"'{G}'!F1:U1")
+        client = new_client(master_row("ブラックボルト", "ブラックボルト"))
+        located = locate(client)
+        self.assertTrue(all(located.is_managed(0, c) for c in range(5, 21)))
 
 
 class NewLayoutRehearsalTests(unittest.TestCase):

@@ -70,9 +70,18 @@ def fetchers(op=None, poke=None, calls=None):
             "pokemon": wrap("pokemon", poke if poke is not None else pokemon_result())}
 
 
+def mark_private_area(client, log="設定・ログ"):
+    """The official sheet's 当店買取設定 marker at V1 (columns right of U are private)."""
+    row = client.grids[log][0]
+    row += [""] * (22 - len(row))
+    row[21] = "当店買取設定"
+    return client
+
+
 def setup(detect="ON", register="ON", approval=""):
     client = scenario()
     client.column_counts[LOG] = 26
+    mark_private_area(client, LOG)
     oc.add_settings(client)
     row = client.grids[LOG][0]
     row[row.index(oc.DETECT_HEADER) + 1] = detect
@@ -420,6 +429,7 @@ class BackupRestoreTest(unittest.TestCase):
     def test_backup_before_the_settings_still_restores(self):
         client = scenario()
         client.column_counts[LOG] = 26
+        mark_private_area(client, LOG)
         backup = create_backup(client)
         oc.add_settings(client)
         steps = plan_restore(client, backup)

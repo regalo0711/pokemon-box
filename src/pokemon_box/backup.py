@@ -126,7 +126,7 @@ def create_backup(client, *, now: datetime | None = None, source: dict | None = 
             body["target"] = target_fingerprint(client)
         for name in names:
             grid = sheets[name]["properties"]["gridProperties"]
-            located = (backup_ranges(client, grid["rowCount"]) if name == LOG_SHEET else None)
+            located = (backup_ranges(client, grid["rowCount"], grid["columnCount"]) if name == LOG_SHEET else None)
             if located is not None:
                 # New 設定・ログ layout: only GitHub's blocks are read and kept
                 # (store table, 店舗表示順, details, row-1 settings, run log).
