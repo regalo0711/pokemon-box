@@ -34,4 +34,5 @@ eq(launchText('resale', at('2026-12-20T11:00:00'), at('2026-12-20T11:00:05'), ['
 eq(mainSlotDone(['予定 2026-12-20 13:00｜起動 GAS｜13:30目標 達成'], at('2026-12-20T13:40:00')), true, 'deadline met');
 eq(mainSlotDone(['予定 2026-12-20 13:00｜13:30目標 未達（反映 13:42:00）'], at('2026-12-20T13:45:00')), false, 'deadline missed');
 eq(mainSlotDone([], at('2026-12-20T13:45:00')), false, 'never ran');
+eq([204, 0, 401, 403, 500, -1].map(dispatchAccepted), [true, true, false, false, false, false], 'retry unless accepted');
 failures.length ? 'FAIL\n' + failures.join('\n') : 'OK';

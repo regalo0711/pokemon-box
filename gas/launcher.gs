@@ -107,6 +107,9 @@ function resaleDecision(now, cfg, state) {
   return {action: 'dispatch', reason: '再販更新（' + interval + '分間隔）'};
 }
 
+/** 204＝受付、0＝試運転（起動しない設定）。それ以外（401・403・5xx・通信失敗）は再試行する。 */
+function dispatchAccepted(code) { return code === 204 || code === 0; }
+
 function launchText(kind, slot, requested, targets) {
   var text = kind + ';' + isoJst(slot) + ';' + isoJst(requested);
   return targets && targets.length ? text + ';' + targets.join(',') : text;
@@ -134,10 +137,15 @@ function tick() {
     var done = JSON.parse(props.getProperty('DONE_SLOTS') || '{}');
     var slot = dueSlot(now, done);
     if (slot) {
-      done[slotKey(slot)] = isoJst(now);
-      pruneDone(done, now);
-      props.setProperty('DONE_SLOTS', JSON.stringify(done));  // 先に記録（失敗しても二重起動しない）
-      dispatch_('normal', slot, now, []);
+      // 受付（204）または試運転（0）のときだけ起動済みにする。失敗した枠は次の tick
+      // （5分後）に再試行し、枠の時刻から SLOT_WINDOW_MIN 分を過ぎたら予備cronに任せる。
+      // 同時に2つの tick は動かない（LockService）ので、二重起動にはならない。
+      var code = dispatch_('normal', slot, now, []);
+      if (dispatchAccepted(code)) {
+        done[slotKey(slot)] = isoJst(now);
+        pruneDone(done, now);
+        props.setProperty('DONE_SLOTS', JSON.stringify(done));
+      }
     }
     var sheet = settingsSheet_();
     if (sheet) {
@@ -234,12 +242,18 @@ function dispatch_(kind, slot, requested, targets) {
   }
   var token = props.getProperty('GITHUB_TOKEN');
   if (!token) { console.log('GITHUB_TOKEN 未設定'); return 0; }
-  var response = UrlFetchApp.fetch(
+  var response;
+  try {
+    response = UrlFetchApp.fetch(
       'https://api.github.com/repos/' + REPO + '/actions/workflows/' + WORKFLOW + '/dispatches', {
         method: 'post', contentType: 'application/json', muteHttpExceptions: true,
         headers: {Authorization: 'Bearer ' + token, Accept: 'application/vnd.github+json',
                   'X-GitHub-Api-Version': '2022-11-28'},
         payload: JSON.stringify({ref: 'main', inputs: inputs})});
+  } catch (e) {
+    console.log('dispatch ' + kind + ' 通信失敗（次の tick で再試行）');
+    return -1;
+  }
   var code = response.getResponseCode();
   console.log('dispatch ' + kind + ' ' + inputs.launch + ' → ' + code);
   if (code === 401 || code === 403) console.log('トークンの更新が必要です（有効期限・権限を確認）');
