@@ -375,5 +375,43 @@ class IntegrationTests(unittest.TestCase):
         self.assertIn("店頭限定（シュリンクあり）", {r[5] for r in rows[1:]})
 
 
+class AutoOverrideTests(unittest.TestCase):
+    """自動採用の取消（第5段階）：load_approved → to_price_records の現在価格から外れ、同じ画像の再処理では
+    復活しない。新しい画像（別の sha）の自動採用は使う。"""
+
+    def test_cancelled_auto_price_leaves_current_until_new_image(self):
+        import dataclasses
+        import json
+        import shutil
+        from pokemon_box.sns_ocr import review
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+
+        def run(name, observations):
+            d = tmp / "runs" / name
+            d.mkdir(parents=True)
+            (d / "observations.json").write_text(json.dumps([dataclasses.asdict(o) for o in observations],
+                                                            ensure_ascii=False, default=str), encoding="utf-8")
+            return review.assign_ids(observations)
+
+        def current():
+            cur, _, _ = sx.to_price_records(sx.load_approved(tmp), now=NOW)
+            return [(r.product_name, r.price) for r in cur]
+
+        auto = obs("maison", "ブラックボルト", Condition.SEALED, 20500)
+        by_id = run("20261219-100000", [auto])
+        self.assertEqual(current(), [("ブラックボルト", 20500)])
+        rid = next(iter(by_id))
+        review.apply_decisions([review.Decision(rid, review.CANCEL, "鈴木")], by_id, dictionary=None,
+                               approved_path=tmp / "approved", now="2026-12-19T11:00:00")
+        self.assertEqual(current(), [])
+        run("20261219-110000", [auto])                                    # 同じ画像を読み直す
+        self.assertEqual(current(), [])
+        newer = dataclasses.replace(auto, image_id="fedcba9876543210", price=21000,
+                                    posted_at="2026-12-19T12:00:00+09:00")
+        run("20261219-120000", [auto, newer])                             # 新しい POP
+        self.assertEqual(current(), [("ブラックボルト", 21000)])
+
+
 if __name__ == "__main__":
     unittest.main()

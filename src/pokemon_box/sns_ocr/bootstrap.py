@@ -12,6 +12,24 @@
   ・店舗・レイアウトごとに POP テンプレートを1件
   ・--images tuning なら調整用の画像だけを使う（未知画像での評価を正しく行うため）
   ・再実行しても重複しない（店舗・種類・商品・出典が同じものは登録済みとして扱う）
+
+運用辞書への引き継ぎ（評価用に作った辞書 → 運用のデータフォルダ）：
+
+  python -m pokemon_box.sns_ocr.bootstrap seed --from <辞書フォルダ> --to <データフォルダ> \
+      --reviewer <引き継ぎ担当> [--master <商品マスタCSV>] [--pack <sns_state.tar.gz>] [--dry-run]
+
+  ・引き継ぐのは目視で確認した承認済みエントリだけ（確認者があり、根拠が「目視」または「確認画面で承認」）。
+    確認待ち（pending）は引き継がない。商品ID・表記・出典・根拠・確認者は元のまま（seeded_from に元の
+    エントリID・辞書版・引き継ぎ担当を記録）。--master を付けると商品マスタに無い商品IDは引き継がない
+  ・元の辞書で取り消し済みのエントリは取り消し済みとして引き継ぐ（表記の取り消しが同じ表記の承認にも効く
+    ように、登録・取り消しを元の版の順に再生する）。運用側で取り消したものは復活させない
+  ・再実行しても重複しない（同じ内容のエントリは登録済み）
+  ・--pack：引き継いだデータフォルダを Drive の保存データ（sns_state.tar.gz）の形で書き出す
+    （Drive にまだ保存データが無いときの初回投入用。既にあるときは上書きせず、復元したフォルダに seed する）
+
+管理者による辞書エントリの取り消し：
+
+  python -m pokemon_box.sns_ocr.bootstrap revoke --to <データフォルダ> --entry <エントリID> --reviewer <名前> --reason <理由>
 """
 import argparse
 import csv
@@ -232,7 +250,133 @@ def build(private: Path, dictionary: Dictionary | None, *, images: str, stores=S
     return report
 
 
+HUMAN_MARKS = ("目視", "確認画面で承認")
+SEED_KINDS = ("reference", "alias", "ocr_correction", "excluded", "template")
+
+
+def human_confirmed(e: dict) -> bool:
+    """目視の正解データ・確認画面での承認から作られたエントリか（確認者と根拠で判定）。"""
+    reviewer = (e.get("reviewer") or "").strip()
+    return bool(reviewer) and any(m in reviewer + " " + (e.get("evidence") or "") for m in HUMAN_MARKS)
+
+
+def seed(src_root: Path, dst: Dictionary, *, seeded_by: str, log=print) -> dict:
+    """評価用辞書（src_root）の目視確認済みエントリを運用辞書（dst）へ引き継ぐ。"""
+    if not (seeded_by or "").strip():
+        raise ValueError("引き継ぎ担当（--reviewer）が必要")
+    src_root = Path(src_root)
+    if not (src_root / Dictionary.FILE).is_file():
+        raise FileNotFoundError(f"辞書がない：{src_root / Dictionary.FILE}")
+    src = Dictionary(src_root, autosave=False, allow_inside_repo=False)
+    report = {"from_version": src.version, "added": Counter(), "existing": Counter(), "revoked": Counter(),
+              "skipped": []}
+    events = []
+    for e in src.entries():
+        if e["status"] == "pending":
+            report["skipped"].append((e["id"], "確認待ち（pending）"))
+            continue
+        if e["kind"] not in SEED_KINDS or e["status"] not in ("approved", "revoked"):
+            report["skipped"].append((e["id"], f"対象外の種類・状態（{e['kind']}/{e['status']}）"))
+            continue
+        if not human_confirmed(e):
+            report["skipped"].append((e["id"], "目視確認の記録が無い"))
+            continue
+        events.append((int(e.get("version_added") or 0), 0, e))
+        if e["status"] == "revoked":
+            events.append((int(e.get("version_revoked") or 10 ** 9), 1, e))
+    new_ids: dict = {}
+    for _, is_revoke, e in sorted(events, key=lambda x: (x[0], x[1])):
+        key = f"{e['shop_id']}/{e['kind']}"
+        if is_revoke:
+            if e["id"] in new_ids and not dst.is_revoked(new_ids[e["id"]]):
+                dst.revoke(new_ids[e["id"]], reviewer=e.get("revoked_by") or seeded_by,
+                           reason=f"{e.get('revoke_reason') or '取り消し'}（引き継ぎ元 {e['id']} で取り消し済み）")
+                report["revoked"][key] += 1
+            continue
+        crop = None
+        if e["kind"] == "reference" and e.get("crop_path"):
+            path = (src_root / e["crop_path"]).resolve()
+            if src_root.resolve() in path.parents and path.is_file():
+                crop = path.read_bytes()
+        try:
+            new_id, added = dst.import_entry(e, crop_png=crop, provenance={
+                "entry_id": e["id"], "dictionary_version": src.version, "seeded_by": seeded_by})
+        except ValueError as exc:
+            report["skipped"].append((e["id"], str(exc)))
+            continue
+        new_ids[e["id"]] = new_id
+        report["added" if added else "existing"][key] += 1
+    dst.save()
+    return report
+
+
+def seed_main(argv) -> int:
+    ap = argparse.ArgumentParser(prog="python -m pokemon_box.sns_ocr.bootstrap seed",
+                                 description="評価用の認識辞書（目視確認済みのエントリ）を運用のデータフォルダへ引き継ぐ")
+    ap.add_argument("--from", dest="src", required=True, type=Path, help="引き継ぎ元の辞書フォルダ（dictionary.json がある所）")
+    ap.add_argument("--to", required=True, type=Path, help="運用のデータフォルダ（<to>/dictionary に入れる）")
+    ap.add_argument("--reviewer", required=True)
+    ap.add_argument("--master", type=Path, default=None, help="商品マスタCSV（無い商品IDは引き継がない）")
+    ap.add_argument("--pack", type=Path, default=None, help="保存データ（sns_state.tar.gz）として書き出す先")
+    ap.add_argument("--dry-run", action="store_true")
+    a = ap.parse_args(argv)
+    import shutil  # noqa: PLC0415
+    import tempfile  # noqa: PLC0415
+    master_ids = {it.product_id for it in load_master(a.master)} if a.master else None
+    if master_ids is None:
+        print("注意：--master が無いため商品マスタとの照合をしない", file=sys.stderr)
+    root = a.to / "dictionary"
+    tmp = None
+    if a.dry_run:               # 試行：運用の辞書の写しに対して行い、元は変えない
+        tmp = tempfile.TemporaryDirectory()
+        if root.exists():
+            shutil.copytree(root, Path(tmp.name) / "dictionary")
+        root = Path(tmp.name) / "dictionary"
+    try:
+        dst = Dictionary(root, master_ids=master_ids, autosave=False)
+        before = dst.version
+        report = seed(a.src, dst, seeded_by=a.reviewer, log=lambda m: print(m, file=sys.stderr))
+        print(f"== 辞書の引き継ぎ（元の版 {report['from_version']} → 運用の版 {before}→{dst.version}"
+              f"{'・試行のみ' if a.dry_run else ''}）")
+        print("追加:", json.dumps(dict(sorted(report["added"].items())), ensure_ascii=False))
+        print("登録済み（重複せず）:", json.dumps(dict(sorted(report["existing"].items())), ensure_ascii=False))
+        print("取り消し済みとして引き継ぎ:", json.dumps(dict(sorted(report["revoked"].items())), ensure_ascii=False))
+        print(f"引き継がなかった {len(report['skipped'])}件")
+        for eid, why in report["skipped"]:
+            print(f"  {eid} … {why}")
+        for shop in STORES:
+            print(f"  {shop} digest={dst.digest(shop)}")
+        if a.pack and not a.dry_run:
+            from .state import pack  # noqa: PLC0415
+            a.pack.parent.mkdir(parents=True, exist_ok=True)
+            a.pack.write_bytes(pack(a.to))
+            print(f"保存データ {a.pack}（{a.pack.stat().st_size}バイト）")
+    finally:
+        if tmp is not None:
+            tmp.cleanup()
+    return 0
+
+
+def revoke_main(argv) -> int:
+    ap = argparse.ArgumentParser(prog="python -m pokemon_box.sns_ocr.bootstrap revoke",
+                                 description="認識辞書のエントリを取り消す（削除せず履歴に残す・管理者用）")
+    ap.add_argument("--to", required=True, type=Path, help="データフォルダ")
+    ap.add_argument("--entry", required=True)
+    ap.add_argument("--reviewer", required=True)
+    ap.add_argument("--reason", required=True)
+    a = ap.parse_args(argv)
+    d = Dictionary(a.to / "dictionary")
+    d.revoke(a.entry, reviewer=a.reviewer, reason=a.reason)
+    print(f"取り消し {a.entry}（辞書版 {d.version}）")
+    return 0
+
+
 def main(argv=None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "seed":
+        return seed_main(argv[1:])
+    if argv and argv[0] == "revoke":
+        return revoke_main(argv[1:])
     ap = argparse.ArgumentParser(description="正解データ（目視）から初期の認識辞書を作る")
     ap.add_argument("--private", required=True, type=Path)
     ap.add_argument("--data", required=True, type=Path)

@@ -78,6 +78,15 @@ class StateTests(unittest.TestCase):
         with self.assertRaises(StateError):
             mine.save(self.data)
 
+    def test_placeholder_made_by_the_user_is_overwritten_in_place(self):
+        fake = FakeDrive()
+        fake.files["u1"] = {"id": "u1", "name": STATE_NAME, "modifiedTime": "t0", "content": b"empty"}
+        state = DriveState(Drive("token", opener=fake), "folder")
+        self.assertFalse(state.load(self.tmp / "p"))                         # 保存データはまだ無い
+        state.save(self.data)
+        self.assertEqual(list(fake.files), ["u1"])                           # 新しいファイルを作らない
+        self.assertTrue(fake.files["u1"]["content"].startswith(b"\x1f\x8b"))
+
     def test_never_saves_without_a_successful_restore(self):
         fake = FakeDrive()
         first = DriveState(Drive("token", opener=fake), "folder")

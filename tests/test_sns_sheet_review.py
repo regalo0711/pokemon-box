@@ -1,6 +1,7 @@
 """シートでの確認・承認（sns_ocr.sheet_review）の試験。MemorySheets を使い、通信しない。"""
 import csv
 import dataclasses
+import json
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -231,6 +232,7 @@ class DecisionsTest(SheetBase):
 class StaffOperationsTest(SheetBase):
     """承認取消・要再確認・反映済みの行の表示（第4段階）。"""
     NOW = datetime(2026, 12, 19, 12, 0, tzinfo=timezone(timedelta(hours=9)))
+    INCLUDE_AUTO = False
 
     def setUp(self):
         super().setUp()
@@ -261,7 +263,7 @@ class StaffOperationsTest(SheetBase):
         applied = self.applied()
         res = sr.write_queue(self.client, observations, master=MASTER,
                              decided_ids=review.decided_ids(self.tmp / "approved.log"), applied=applied,
-                             now=now or self.NOW)
+                             now=now or self.NOW, include_auto=self.INCLUDE_AUTO)
         return decisions, summary, res
 
     def test_approved_rows_stay_visible_rerun_is_noop_and_cancel_withdraws(self):
@@ -352,6 +354,87 @@ class StaffOperationsTest(SheetBase):
         sr.write_queue(self.client, self.obs, master=MASTER, decided_ids=set())
         self.assertEqual(values(), list(review.ACTIONS))
         self.assertEqual(list(review.ACTIONS)[-2:], ["承認取消", "要再確認"])
+
+
+class AutoRowsTest(StaffOperationsTest):
+    """自動採用の行も「SNS確認」に出し、取消・対象外・要再確認できる（第5段階）。
+    StaffOperationsTest の試験も include_auto=True でそのまま通る（従来の動作は変わらない）。"""
+    INCLUDE_AUTO = True
+
+    def add_auto(self, slot="r8c8", product_id="P001", price=12000):
+        """期限内（3時間前の投稿）の自動採用を加え、処理結果（runs/）にも書く（load_approved が読む）。"""
+        self.obs = self.obs + [obs(image_id="a" * 16, slot=slot, product_id=product_id,
+                                   product_name=MASTER[product_id], review=Review.AUTO, review_reasons=[],
+                                   posted_at="2026-12-19T09:00:00+09:00", price=price)]
+        self.ids = review.assign_ids(self.obs)
+        run = self.tmp / "runs" / "20261219-100000"
+        run.mkdir(parents=True, exist_ok=True)
+        (run / "observations.json").write_text(json.dumps([dataclasses.asdict(o) for o in self.obs],
+                                                          ensure_ascii=False, default=str), encoding="utf-8")
+
+    def prices(self):
+        from pokemon_box.sns_ocr import export
+        return [(o.slot, o.price) for o in export.load_approved(self.tmp)]
+
+    def test_current_auto_rows_shown_after_pending_expired_hidden(self):
+        self.add_auto()
+        res = sr.write_queue(self.client, self.obs, master=MASTER, decided_ids=set(), applied={}, now=self.NOW,
+                             include_auto=True)
+        rows = self.table()
+        self.assertEqual(res["rows"], 5)
+        self.assertEqual([r["区分"] for _, r in rows], ["確認待ち"] * 4 + ["自動採用"])
+        self.assertEqual(rows[-1][1]["確認ID"], self.rid("bancho", "r8c8"))
+        self.assertNotIn(self.rid("bancho", "r9c9"), self.rows_by_id())      # 期限切れの自動採用は出さない
+        targets = sr.queue_targets(self.obs, include_auto=True, now=self.NOW)
+        self.assertEqual([rid for rid, _ in targets][-1], self.rid("bancho", "r8c8"))
+        self.assertEqual(len(sr.queue_targets(self.obs, now=self.NOW)), 4)   # 従来（確認待ちだけ）
+        # 25時間後には消える
+        sr.write_queue(self.client, self.obs, master=MASTER, decided_ids=set(), applied={},
+                       now=self.NOW + timedelta(hours=22), include_auto=True)
+        self.assertNotIn(self.rid("bancho", "r8c8"), self.rows_by_id())
+
+    def test_cancel_auto_from_sheet_stays_cancelled_and_reapprove_restores(self):
+        self.add_auto()
+        sr.write_queue(self.client, self.obs, master=MASTER, decided_ids=set(), applied={}, now=self.NOW,
+                       include_auto=True)
+        a = self.rid("bancho", "r8c8")
+        self.assertIn(("r8c8", 12000), self.prices())
+        self.set_cells(a, 判定="承認取消", 確認者="鈴木", メモ="価格の読み違い")
+        _, summary, _ = self.cycle()
+        self.assertEqual((summary["cancelled"], summary["errors"]), (1, []))
+        self.assertNotIn(("r8c8", 12000), self.prices())
+        row = self.rows_by_id()[a][1]
+        self.assertEqual((row["区分"], row["判定"]), ("自動採用（取消済み）", "承認取消"))
+        self.assertTrue(row["反映結果"].startswith("承認取消済み"))
+        self.assertEqual(self.dictionary.revoked, [])
+        self.assertEqual(self.cycle()[0], [])                             # 変化なし：読まない
+        self.assertNotIn(("r8c8", 12000), self.prices())                  # 同じ画像の再処理でも復活しない
+        # 判定欄を消しても取消は続く（区分で分かる）
+        self.set_cells(a, 判定="", 確認者="", メモ="")
+        self.cycle()
+        self.assertEqual(self.rows_by_id()[a][1]["区分"], "自動採用（取消済み）")
+        self.assertNotIn(("r8c8", 12000), self.prices())
+        # 改めて承認すると戻る
+        self.set_cells(a, 判定="承認", 確認者="鈴木")
+        _, summary, _ = self.cycle()
+        self.assertEqual(summary["approved"], 1)
+        self.assertIn(("r8c8", 12000), self.prices())
+        self.assertEqual(self.rows_by_id()[a][1]["区分"], "承認済み")
+
+    def test_recheck_and_exclude_on_auto_rows(self):
+        self.add_auto()
+        self.add_auto(slot="r8c7", product_id="P002", price=9000)
+        sr.write_queue(self.client, self.obs, master=MASTER, decided_ids=set(), applied={}, now=self.NOW,
+                       include_auto=True)
+        a, b = self.rid("bancho", "r8c8"), self.rid("bancho", "r8c7")
+        self.set_cells(a, 判定="要再確認", 確認者="山田")
+        self.set_cells(b, 判定="対象外", 確認者="山田", メモ="9種まとめ")
+        _, summary, _ = self.cycle()
+        self.assertEqual((summary["recheck"], summary["excluded"], summary["errors"]), (1, 1, []))
+        self.assertEqual([p for p in self.prices() if p[0] in ("r8c8", "r8c7")], [])
+        self.assertEqual(self.rows_by_id()[a][1]["区分"], "要再確認")
+        self.assertEqual(self.rows_by_id()[b][1]["区分"], "対象外")
+        self.assertEqual(self.cycle()[0], [])
 
 
 class PostsTest(SheetBase):

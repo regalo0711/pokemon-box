@@ -181,6 +181,33 @@ class Dictionary:
             self._changed()
         return entry_id
 
+    def import_entry(self, src: dict, *, crop_png: bytes | None, provenance: dict) -> tuple[str, bool]:
+        """別の辞書の承認済みエントリを引き継ぐ（評価用辞書 → 運用辞書）。(エントリID, 追加したか)。
+        商品ID・表記・出典・根拠・確認者は元のまま（商品IDを作らない）。同じ内容（取り消し済みを含む）が
+        既にあれば追加しない（再実行しても重複せず、取り消したものを復活させない）。"""
+        kind, shop = src.get("kind", ""), src.get("shop_id", "")
+        self._check(kind=kind, shop_id=shop, product_id=src.get("product_id", ""), reviewer=src.get("reviewer", ""),
+                    status="approved", need_product=kind in ("reference", "alias", "ocr_correction"))
+        if kind in ("alias", "ocr_correction", "excluded") and len(label_key(src.get("label", ""))) < 2:
+            raise ValueError("表記が短すぎる（2文字未満）")
+        if kind == "reference" and (not crop_png or not src.get("vector")):
+            raise ValueError("商品画像・特徴量のない参照画像は引き継がない")
+        existing = self.find(kind=kind, shop_id=shop, product_id=src.get("product_id", ""),
+                             label=src.get("label", ""), source=src.get("source", ""))
+        if existing is not None:
+            return existing["id"], False
+        fields = {k: src.get(k, "") for k in ("kind", "shop_id", "product_id", "official_name", "label", "source",
+                                              "evidence", "reviewer", "reason")}
+        fields.update(info=src.get("info"), status="approved", seeded_from=dict(provenance),
+                      vector=[float(v) for v in src["vector"]] if src.get("vector") else None)
+        entry_id = self._add(**fields)
+        if kind == "reference":
+            rel = f"crops/{entry_id}.png"
+            _atomic_write(self.root / rel, crop_png)
+            self._entries[-1]["crop_path"] = rel
+        self._changed()
+        return entry_id, True
+
     def revoke(self, entry_id, *, reviewer, reason) -> None:
         """誤って登録したデータの取り消し（削除せず履歴に残す）。"""
         if not (reviewer or "").strip():

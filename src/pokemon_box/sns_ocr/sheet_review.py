@@ -12,12 +12,14 @@ metadata / get_values / batch_update_values / batch_update。
 1行目は使い方の説明、2行目が見出し、3行目からがデータ（1〜2行目は固定表示）。
 """
 import unicodedata
+from datetime import datetime, timezone
 
 from ..models import Condition
 from . import posts as posts_mod
 from .review import (RowError, ACTIONS, APPROVING, CANCEL, CONDITION_LABEL, FINAL, HEADER, HOLD, OPERATOR_COLUMNS,
                      RECHECK, SHOP_LABELS, queue_items, queue_row, queue_sort_key, recent_applied,
                      snapshot_observation, validate_rows)
+from .models import Review
 from .source import shop_id_for
 
 REVIEW_SHEET = "SNS確認"
@@ -34,9 +36,11 @@ CELL_LIMIT = 50000        # スプレッドシートの1セルの文字数上限
 REVIEW_HOWTO = ("使い方：「判定」で 承認／商品修正／価格修正／状態修正／対象外／保留／承認取消／要再確認 を選び、"
                 "「確認者」に名前を入れる。商品修正は修正商品ID、価格修正は修正価格、状態修正は修正状態も入れる。"
                 "次回の処理で反映され、結果が「反映結果」に出る。反映済みの行（区分＝承認済み・対象外）は7日間残り、"
-                "判定を「承認取消」にすると価格が比較対象から外れる。反映結果が「要再確認：…」の行は内容を見直し、"
+                "判定を「承認取消」にすると価格が比較対象から外れる。区分＝自動採用の行（24時間以内の価格）も"
+                "承認取消／対象外／要再確認で価格を止められ、承認／修正で戻せる。反映結果が「要再確認：…」の行は内容を見直し、"
                 "反映結果欄を消すと反映される。")
 APPLIED_LABELS = {"approved": "承認済み", "excluded": "対象外"}
+AUTO_LABEL, AUTO_CANCELLED_LABEL = "自動採用", "自動採用（取消済み）"
 RESULT_WORDS = {"approved": "承認済み", "approved:product": "商品を修正して反映済み",
                 "approved:price": "価格を修正して反映済み", "approved:condition": "状態を修正して反映済み",
                 "excluded": "対象外として反映済み", "held": "保留中",
@@ -273,6 +277,26 @@ def _applied_row(rid: str, rec: dict, o, *, master: dict, labels: dict, crop: st
     return row
 
 
+def _auto_is_current(o, now) -> bool:
+    """自動採用の価格が現在価格の期限内（24時間以内）か。期限切れの自動採用は「SNS確認」に出さない。"""
+    from .export import FUTURE_TOLERANCE, SNS_TTL, fetched_at_of  # noqa: PLC0415
+    when = fetched_at_of(o)
+    now = now if now.tzinfo is not None else now.astimezone()
+    return when is not None and now - SNS_TTL <= when <= now + FUTURE_TOLERANCE
+
+
+def queue_targets(observations, *, decided_ids=(), applied: dict | None = None, include_auto: bool = False,
+                  now=None) -> list[tuple]:
+    """「SNS確認」に確認待ち・自動採用として並べる (確認ID, 観測)。write_queue と切り出し画像のリンク作成で共通。
+    反映済み（承認・修正・対象外）の確認IDは除く。自動採用は include_auto のときだけ、期限内のものだけ。"""
+    applied = dict(applied or {})
+    open_ids = {rid for rid, rec in applied.items() if rec.get("action") not in FINAL}
+    decided = (set(decided_ids or ()) | (set(applied) - open_ids)) - open_ids
+    now = now or datetime.now(timezone.utc)
+    return [(rid, o) for rid, o in queue_items(observations, include_auto=include_auto, skip_ids=decided)
+            if o.review != Review.AUTO or _auto_is_current(o, now)]
+
+
 def write_queue(client, observations, *, master: dict, decided_ids: set, crop_links: dict | None = None,
                 shop_labels: dict | None = None, include_auto: bool = False, applied: dict | None = None,
                 now=None) -> dict:
@@ -287,6 +311,8 @@ def write_queue(client, observations, *, master: dict, decided_ids: set, crop_li
       記入後に認識結果（商品ID・価格・状態・価格区分）が変わっていれば最新の内容に直し、
       反映結果を「要再確認：…」にして、見直すまで反映しない。
     - 切り出し画像の列は crop_links（確認ID → ドライブのURL）があればそのURL、無ければファイル名。
+    - include_auto なら、自動採用（24時間以内の価格）も確認待ちの後に「区分＝自動採用」で並べる
+      （承認取消・対象外・要再確認で価格を止め、承認／修正で戻せる）。取り消し中は「自動採用（取消済み）」。
     - 店舗→画像→位置の順。戻り値は件数。"""
     ensure_tabs(client)
     refresh_review_dropdowns(client)
@@ -295,7 +321,8 @@ def write_queue(client, observations, *, master: dict, decided_ids: set, crop_li
     applied = dict(applied or {})
     open_ids = {rid for rid, rec in applied.items() if rec.get("action") not in FINAL}
     decided = (set(decided_ids or ()) | (set(applied) - open_ids)) - open_ids
-    items = queue_items(observations, include_auto=include_auto, skip_ids=decided)
+    items = queue_targets(observations, decided_ids=decided_ids, applied=applied, include_auto=include_auto,
+                          now=now)
     by_id = dict(items)
     all_ids = {rid: o for rid, o in queue_items(observations, include_auto=True)}
 
@@ -306,8 +333,11 @@ def write_queue(client, observations, *, master: dict, decided_ids: set, crop_li
     for rid, o in items:
         fresh[rid] = queue_row(rid, o, master=master, labels=labels, crop=crop_of(rid, o))
         fresh[rid][RESULT_COLUMN] = ""
-        if applied.get(rid, {}).get("action") == RECHECK:
+        last = applied.get(rid, {}).get("action")
+        if last == RECHECK:
             fresh[rid]["区分"] = RECHECK
+        elif last == CANCEL and o.review == Review.AUTO:
+            fresh[rid]["区分"] = AUTO_CANCELLED_LABEL
     shown, snapshots = {}, {}
     for rid, rec in recent_applied(applied, now).items():
         o = snapshot_observation(rec) or all_ids.get(rid)

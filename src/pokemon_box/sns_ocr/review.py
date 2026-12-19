@@ -45,6 +45,9 @@ ACTIONS = (APPROVE, FIX_PRODUCT, FIX_PRICE, FIX_CONDITION, EXCLUDE, HOLD, CANCEL
 APPROVING = (APPROVE, FIX_PRODUCT, FIX_PRICE, FIX_CONDITION)
 FINAL = APPROVING + (EXCLUDE,)       # 反映済み（確認待ちに戻さない）判定。保留・承認取消・要再確認は確認待ちのまま
 APPLIED_RETENTION_DAYS = 7          # 反映済みの行を「SNS確認」に残す日数（この間は承認取消ができる）
+# 自動採用の行で価格を止める判定（承認済みファイルに確認IDごとの記録を残し、export.load_approved が
+# 同じ確認ID＝同じ画像（sha）・位置の自動採用を使わない。同じ画像を読み直しても復活しない）
+AUTO_OVERRIDES = (CANCEL, RECHECK, EXCLUDE)
 
 PRICE_MIN, PRICE_MAX = 100, 10_000_000
 
@@ -506,7 +509,12 @@ def apply_decisions(decisions, observations_by_id: dict, *, dictionary, approved
       登録（参照画像・略称・対象外）も取り消す。取り消した後に改めて承認できる。
     - 同じ判定の再取り込みは何もしない。判定が変わった行は、前回の辞書登録を取り消してから反映。
     - 反映済みの判定を変えるときは、判定したときの観測（処理ログに保存）に対して反映する
-      （画面に表示されている内容と同じ。最新の処理結果に観測が無くても取り消せる）。"""
+      （画面に表示されている内容と同じ。最新の処理結果に観測が無くても取り消せる）。
+    - 自動採用の行（review=AUTO）にも 承認取消・要再確認・対象外 を付けられる。承認済みファイルに
+      その確認IDの停止の記録（withdrawn・auto_override）を追記し、export.load_approved は同じ確認IDの
+      自動採用を使わない（同じ画像の再処理では復活しない。新しい画像は別の確認IDなので使われる）。
+      改めて 承認／修正 すると、その承認が有効になる。自動採用の行は辞書に登録していないので、
+      取消で辞書は変わらない（対象外は、その判定で入れた対象外の登録だけが辞書に入る）。"""
     approved_path = Path(approved_path)
     log_path = approved_path.with_suffix(".log")
     state = _read_log(log_path)
@@ -527,12 +535,13 @@ def apply_decisions(decisions, observations_by_id: dict, *, dictionary, approved
             summary["skipped"] += 1
             summary["results"][d.review_id] = _OUTCOME.get(prev["action"], "held")
             continue
-        if d.action in (HOLD, RECHECK) and not prev:
+        is_auto = o.review == Review.AUTO
+        if d.action in (HOLD, RECHECK) and not prev and not (is_auto and d.action == RECHECK):
             key = "recheck" if d.action == RECHECK else "held"
             summary[key] += 1
             summary["results"][d.review_id] = key
             continue
-        if d.action == CANCEL and not (prev and prev["action"] in FINAL):
+        if d.action == CANCEL and not (prev and prev["action"] in FINAL) and not is_auto:
             _fail(summary, d.review_id, "取り消す承認（または対象外）が無い")
             continue
         approved = None
@@ -556,6 +565,12 @@ def apply_decisions(decisions, observations_by_id: dict, *, dictionary, approved
                 _append_jsonl(_approved_file(approved_path, o.shop_id),
                               {"review_id": d.review_id, "withdrawn": True, "withdrawn_by": d.reviewer,
                                "withdrawn_at": now, "reason": reason})
+        if is_auto and d.action in AUTO_OVERRIDES and not (prev and prev["action"] in APPROVING):
+            # 自動採用の価格を止める（前回の承認の撤回を書いた場合は、それで止まっている）
+            _append_jsonl(_approved_file(approved_path, o.shop_id),
+                          {"review_id": d.review_id, "withdrawn": True, "auto_override": d.action,
+                           "withdrawn_by": d.reviewer, "withdrawn_at": now,
+                           "reason": f"自動採用の{d.action}" + (f"：{d.memo}" if d.memo else "")})
         entry_ids = []
         if approved is not None:
             entry_ids += _feed_dictionary(o, approved, d, dictionary, data_dir, summary, master)

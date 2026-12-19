@@ -423,17 +423,24 @@ def load_approved(data_dir: Path, *, run: str = "latest") -> list[SnsObservation
 
     承認した価格はその POP の観測にしか付いていない（新しい POP へ使い回さない）。さらに、
     同じ店舗・商品・状態・価格区分で、承認より新しい掲載（確認待ちを含む）が処理結果にあれば、
-    その承認は現在価格の候補から外す（新しい掲載が優先。新しい方が確認待ちなら現在価格は空）。"""
+    その承認は現在価格の候補から外す（新しい掲載が優先。新しい方が確認待ちなら現在価格は空）。
+
+    承認済みファイルに記録のある確認ID（承認・撤回・自動採用の取消／要再確認／対象外）の自動採用は
+    使わない：担当者の最後の判定が優先し、取り消した自動採用価格は同じ画像（同じ sha → 同じ確認ID）を
+    読み直しても復活しない。新しい画像（別の sha）の自動採用は別の確認IDなので使う。"""
     import json  # noqa: PLC0415
     from .engine import observation_from_dict  # noqa: PLC0415
     from .resolve import order  # noqa: PLC0415
+    from .review import assign_ids  # noqa: PLC0415
     data_dir = Path(data_dir)
+    decided: set[str] = set()       # 担当者の判定の記録がある確認ID
     latest: dict[str, dict | None] = {}
     for path in sorted((data_dir / "approved").glob("*.jsonl")):
         for line in path.read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
             rec = json.loads(line)
+            decided.add(rec["review_id"])
             latest[rec["review_id"]] = None if rec.get("withdrawn") else rec
     approved = [observation_from_dict(rec.get("observation", rec)) for rec in latest.values() if rec is not None]
     # 同じ Drive ファイルの画像が差し替えられた（価格の訂正）：古い画像に付いた承認は現在価格に使わない
@@ -463,7 +470,8 @@ def load_approved(data_dir: Path, *, run: str = "latest") -> list[SnsObservation
             newest[k(o)] = max(newest.get(k(o), ("", "")), order(o))
     out = [a for a in approved if not (newest.get(k(a), ("", "")) > order(a))]
     approved_keys = {(o.image_id, o.slot, str(o.price_kind), str(o.condition)) for o in approved}
-    out += [o for o in seen if o.review == Review.AUTO
+    out += [o for obs in per_shop.values() for rid, o in assign_ids(obs).items()
+            if o.review == Review.AUTO and rid not in decided
             and (o.image_id, o.slot, str(o.price_kind), str(o.condition)) not in approved_keys]
     return out
 

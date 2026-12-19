@@ -189,6 +189,10 @@ class StructureTests(unittest.TestCase):
                     names = [getattr(node, "module", None) or ""] + [a.name for a in node.names]
                     self.assertFalse(any("sns_ocr" in n for n in names), path.name)
         for wf in (ROOT / ".github" / "workflows").glob("*.yml"):
+            if wf.name == "sns-ocr.yml":      # SNS 専用の手動ワークフロー（既存の定期更新とは別）
+                text = wf.read_text(encoding="utf-8")
+                self.assertNotIn("schedule:\n", text.replace("# schedule", ""))   # 定期実行は未有効
+                continue
             self.assertNotIn("sns_ocr", wf.read_text(encoding="utf-8"), wf.name)
 
     def test_shops_stay_without_collectors(self):

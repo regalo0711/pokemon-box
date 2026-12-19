@@ -14,6 +14,7 @@ from pathlib import Path
 
 API = "https://www.googleapis.com/drive/v3"
 UPLOAD = "https://www.googleapis.com/upload/drive/v3"
+PLACEHOLDERS = (b"", b"empty")   # 利用者が事前に作る空のファイルの中身
 STATE_NAME = "sns_state.tar.gz"
 # 保存する中身。画像そのもの（inbox）は入れない：元画像は Drive に残し、読み取り結果（parsed）と
 # 切り出し画像（crops：画像による商品の特定に使う）だけを保存する。sources.json は取り込み台帳
@@ -124,7 +125,13 @@ class DriveState:
             self.file = None
             self.loaded = True
             return False
-        unpack(self.drive.download(found["id"]), data_dir)
+        blob = self.drive.download(found["id"])
+        if blob.strip() in PLACEHOLDERS:        # 中身が壊れたファイルは空扱いにしない（展開で失敗させる）
+            # 利用者が事前に作った空のファイル（サービスアカウントは新しいファイルを作れないため、
+            # これを上書きして保存する）。保存データはまだ無い。
+            self.file, self.loaded = found, True
+            return False
+        unpack(blob, data_dir)
         self.file, self.loaded = found, True      # 展開に成功してから記録（失敗したら保存させない）
         return True
 

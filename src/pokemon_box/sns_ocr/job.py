@@ -34,7 +34,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 MODES = ("full", "expire-only", "dry-run", "ocr-check")
-OCR_CHECK_FOLDER = "OCR確認"   # ocr-check の結果（非公開。Mac の結果との比較用）
+OCR_CHECK_FOLDER = "OCR確認"
+OCR_CHECK_NAME = "ocr_check_result.json"   # 利用者が事前に作って共有したファイルを上書きする   # ocr-check の結果（非公開。Mac の結果との比較用）
 IMAGES_FOLDER, STATE_FOLDER, CROPS_FOLDER = "POP画像", "処理データ", "確認用画像"
 SOURCES_FILE, JOB_STATE_FILE = "sources.json", "job_state.json"   # 保存データ（state.KEEP）に含める
 SKIP_REASON = "変更なし（新しい画像・判定・投稿・認識辞書）"
@@ -102,18 +103,48 @@ def _latest_observations(data_dir: Path):
     return load_observations(dirs[-1] / "observations.json") if dirs else []
 
 
-def _crop_links(drive, folder_id: str, data_dir: Path, items) -> dict:
-    """確認待ちの切り出し画像を Drive の「確認用画像」に置き、確認ID → リンク。同じ名前は再利用。"""
-    import hashlib  # noqa: PLC0415
-    links = {}
+def _dictionary_counts(data_dir: Path) -> dict:
+    """認識辞書の状態ごとの件数（ログ用。内容は出さない）。"""
+    path = Path(data_dir) / "dictionary" / "dictionary.json"
+    try:
+        entries = json.loads(path.read_text(encoding="utf-8")).get("entries", []) if path.is_file() else []
+    except (ValueError, AttributeError):
+        return {}
+    counts: dict = {}
+    for e in entries if isinstance(entries, list) else []:
+        key = str(e.get("status", "")) if isinstance(e, dict) else ""
+        counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
+def _source_links(data_dir: Path) -> dict:
+    """画像ID（sha256 の先頭16文字）→ Drive の元の POP 画像のリンク（取り込み台帳から）。"""
+    manifest = _read_json(Path(data_dir) / SOURCES_FILE)
+    return {rec["sha256"][:16]: f"https://drive.google.com/file/d/{rec['file_id']}/view"
+            for rec in manifest.values()
+            if isinstance(rec, dict) and rec.get("sha256") and rec.get("file_id") and not rec.get("moved_to")}
+
+
+def _crop_links(drive, folder_id: str | None, data_dir: Path, items) -> dict:
+    """確認待ちの切り出し画像を Drive の「確認用画像」に置き、確認ID → リンク。同じ名前は再利用。
+    サービスアカウントは Drive の容量を持たず新しいファイルを作れないことがあるため、置けなければ
+    元の POP 画像（スタッフが Drive に置いたもの）へのリンクにする（「位置」列で枠を探す）。"""
+    links, originals, can_upload = {}, None, folder_id is not None
     for rid, o in items:
         src = Path(data_dir) / o.crop_path if o.crop_path else None
-        if not src or not src.is_file():
-            continue
-        name = hashlib.sha256(rid.encode()).hexdigest()[:24] + ".png"
-        found = drive.find(folder_id, name)
-        fid = found["id"] if found else drive.upload(folder_id, name, src.read_bytes(), "image/png")["id"]
-        links[rid] = f"https://drive.google.com/file/d/{fid}/view"
+        if can_upload and src and src.is_file():
+            try:
+                name = hashlib.sha256(rid.encode()).hexdigest()[:24] + ".png"
+                found = drive.find(folder_id, name)
+                fid = found["id"] if found else drive.upload(folder_id, name, src.read_bytes(), "image/png")["id"]
+                links[rid] = f"https://drive.google.com/file/d/{fid}/view"
+                continue
+            except Exception:  # noqa: BLE001 - 容量なし等：以降は元画像へのリンク
+                can_upload = False
+        if originals is None:
+            originals = _source_links(data_dir)
+        if o.image_id in originals:
+            links[rid] = originals[o.image_id]
     return links
 
 
@@ -124,7 +155,7 @@ def run_job(*, client, source, work: Path, master_path: Path | None = None, mode
     変更が無く省略した回は report["skipped"] に理由。force=True なら省略しない。"""
     from . import sheet_review  # noqa: PLC0415
     from .export import load_approved, master_names_from_lookup, to_price_records  # noqa: PLC0415
-    from .review import apply_decisions, assign_ids, queue_items  # noqa: PLC0415
+    from .review import apply_decisions, assign_ids  # noqa: PLC0415
 
     if mode not in MODES:
         raise ValueError(f"mode は {MODES} のいずれか")
@@ -158,7 +189,14 @@ def run_job(*, client, source, work: Path, master_path: Path | None = None, mode
         step("期限切れ除外", expire)
         if mode == "expire-only":
             return report
-    if state is not None and not step("復元", lambda: {"restored": state.load(data)}):
+    def restore():
+        restored = state.load(data)
+        counts = _dictionary_counts(data)
+        if not counts.get("approved"):
+            log("::warning title=SNS::認識辞書の承認済み登録が0件です（保存データが無い・移動された可能性。"
+                "初回でなければ処理データの sns_state.tar.gz を確認してください）")
+        return {"restored": restored, "dictionary": counts.get("approved", 0)}
+    if state is not None and not step("復元", restore):
         report["errors"].append("復元に失敗したため、以降の処理と保存を行わない（期限切れの除外だけ実施）")
         return report
     def load_master_step():
@@ -254,14 +292,15 @@ def run_job(*, client, source, work: Path, master_path: Path | None = None, mode
 
         if not skipped and decided_ok and "observations" in ctx:
             def queue():
-                decided = _decided_ids(data)
+                decided, applied = _decided_ids(data), _applied(data)
                 links = {}
-                if drive is not None and crops_folder:
+                if drive is not None:
                     links = _crop_links(drive, crops_folder, data,
-                                        queue_items(ctx["observations"], skip_ids=decided))
+                                        sheet_review.queue_targets(ctx["observations"], decided_ids=decided,
+                                                                   applied=applied, include_auto=True, now=now))
                 return sheet_review.write_queue(client, ctx["observations"], master=master_display,
                                                 decided_ids=decided, crop_links=links,
-                                                applied=_applied(data), now=now)
+                                                applied=applied, now=now, include_auto=True)
             step("確認待ち表示", queue)
 
     def publish():
@@ -326,10 +365,13 @@ def _ocr_check(*, client, source, work, master_path, drive, report, step) -> dic
     report["tesseract"] = version
     if drive is not None and os.environ.get("SNS_DRIVE_FOLDER_ID"):
         def upload():
+            # 事前に用意した（利用者が所有する）ファイルを上書きする。サービスアカウントは Drive の容量が
+            # 無く、新しいファイルを作れないことがあるため。無ければ作成を試す。
             folder = drive.folder(os.environ["SNS_DRIVE_FOLDER_ID"], OCR_CHECK_FOLDER)
-            name = f"ocr_check_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}.json"
-            drive.upload(folder, name, json.dumps(payload, ensure_ascii=False).encode("utf-8"), "application/json")
-            return {"uploaded": 1}
+            found = drive.find(folder, OCR_CHECK_NAME)
+            drive.upload(folder, OCR_CHECK_NAME, json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                         "application/json", file_id=found["id"] if found else None)
+            return {"uploaded": 1, "replaced": int(found is not None)}
         step("結果保存", upload)
     else:
         (work / "ocr_check.json").write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")

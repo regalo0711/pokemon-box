@@ -76,7 +76,10 @@ jobs:
           workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
           service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
           token_format: access_token
-          access_token_scopes: https://www.googleapis.com/auth/spreadsheets,https://www.googleapis.com/auth/drive.readonly,https://www.googleapis.com/auth/drive.file
+          # drive：サービスアカウントは Drive の容量を持たず新しいファイルを作れないため、利用者が作って
+          # 共有したファイル（保存データ・OCR 結果）を上書きする。サービスアカウントが見られるのは
+          # 共有された SNS フォルダだけ（drive.file では利用者のファイルを上書きできない）。
+          access_token_scopes: https://www.googleapis.com/auth/spreadsheets,https://www.googleapis.com/auth/drive
           create_credentials_file: false
 
       - name: Verify the temporary-copy target strictly

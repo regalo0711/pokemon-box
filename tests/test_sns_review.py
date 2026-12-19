@@ -469,6 +469,89 @@ class CancelAndRecheckTest(ReviewTestBase):
         self.assertEqual(set(review.recent_applied(state, now)), {"a", "e"})
 
 
+class AutoOverrideTest(ReviewTestBase):
+    """自動採用の価格にも 承認取消・対象外・要再確認（第5段階）。"""
+
+    def auto(self, **kw):
+        base = dict(image_id="a" * 16, slot="r9c9", product_id="P001", product_name=MASTER["P001"],
+                    review=Review.AUTO, review_reasons=[], posted_at="2026-12-19T09:00:00+09:00")
+        base.update(kw)
+        return obs(**base)
+
+    def write_run(self, name, observations):
+        run = self.data / "runs" / name
+        run.mkdir(parents=True, exist_ok=True)
+        (run / "observations.json").write_text(json.dumps(
+            [dataclasses.asdict(o) for o in observations], ensure_ascii=False, default=str), encoding="utf-8")
+        return review.assign_ids(observations)
+
+    def decide(self, by_id, rid, action, **kw):
+        d = review.Decision(rid, action, kw.pop("reviewer", "鈴木"), **kw)
+        return review.apply_decisions([d], by_id, dictionary=self.dictionary, approved_path=self.approved,
+                                      master=MASTER, data_dir=self.data, now="2026-12-19T11:00:00")
+
+    def prices(self):
+        from pokemon_box.sns_ocr import export
+        return sorted((o.image_id[:1], o.price) for o in export.load_approved(self.data))
+
+    def test_cancel_auto_survives_reprocessing_new_image_used_reapprove_restores(self):
+        by_id = self.write_run("20261219-100000", [self.auto()])
+        rid = next(iter(by_id))
+        self.assertEqual(self.prices(), [("a", 12000)])
+        s = self.decide(by_id, rid, review.CANCEL, memo="読み違い")
+        self.assertEqual((s["cancelled"], s["errors"], s["results"][rid]), (1, [], "cancelled"))
+        self.assertEqual(self.prices(), [])                                  # 現在価格から外れる
+        self.assertEqual((self.dictionary.calls, self.dictionary.revoked), ([], []))   # 辞書は変えない
+        self.assertEqual(self.approved_records("bancho")[-1]["auto_override"], review.CANCEL)
+        # 同じ画像（同じ sha → 同じ確認ID）を読み直しても復活しない
+        self.assertEqual(set(self.write_run("20261219-110000", [self.auto()])), {rid})
+        self.assertEqual(self.prices(), [])
+        # 新しい画像（別の sha）の同じ商品の自動採用は使う
+        self.write_run("20261219-120000", [self.auto(), self.auto(image_id="b" * 16, price=12500)])
+        self.assertEqual(self.prices(), [("b", 12500)])
+        # 同じ行を改めて承認すると戻る（承認した観測として）
+        s = self.decide(by_id, rid, review.APPROVE)
+        self.assertEqual((s["approved"], s["errors"]), (1, []))
+        self.assertEqual(self.prices(), [("a", 12000), ("b", 12500)])
+        self.assertEqual(review.applied_state(self.approved.with_suffix(".log"))[rid]["action"], review.APPROVE)
+
+    def test_recheck_and_exclude_stop_auto_price_hold_does_not(self):
+        autos = [self.auto(slot="r1c1"), self.auto(slot="r1c2", price=9000), self.auto(slot="r1c3", price=8000)]
+        by_id = self.write_run("20261219-100000", autos)
+        rid = {o.slot: r for r, o in by_id.items()}
+        s = review.apply_decisions(
+            [review.Decision(rid["r1c1"], review.RECHECK, "山田"), review.Decision(rid["r1c2"], review.EXCLUDE, "山田"),
+             review.Decision(rid["r1c3"], review.HOLD, "山田")],
+            by_id, dictionary=self.dictionary, approved_path=self.approved, master=MASTER, data_dir=self.data,
+            now="2026-12-19T11:00:00")
+        self.assertEqual((s["recheck"], s["excluded"], s["held"], s["errors"]), (1, 1, 1, []))
+        self.assertEqual(self.prices(), [("a", 8000)])                      # 保留は価格を止めない
+        log = review.applied_state(self.approved.with_suffix(".log"))
+        self.assertEqual(log[rid["r1c1"]]["action"], review.RECHECK)        # 自動採用の要再確認は記録する
+        self.assertNotIn(rid["r1c3"], log)
+        self.assertEqual(self.dictionary.kinds(), ["excluded"])             # 対象外はその判定の登録だけ
+        # 対象外を承認取消：その判定の辞書登録は取り消すが、価格は止めたまま（戻すには承認）
+        s = self.decide(by_id, rid["r1c2"], review.CANCEL)
+        self.assertEqual((s["cancelled"], s["revoked"]), (1, 1))
+        self.assertEqual(self.prices(), [("a", 8000)])
+        # 要再確認の行を別の担当者が承認すると戻る
+        self.decide(by_id, rid["r1c1"], review.APPROVE)
+        self.assertEqual(self.prices(), [("a", 8000), ("a", 12000)])
+
+    def test_cancel_on_approved_auto_row_and_pending_rule_unchanged(self):
+        by_id = self.write_run("20261219-100000", [self.auto(), obs(slot="r2c2")])
+        rid = {o.slot: r for r, o in by_id.items()}
+        self.decide(by_id, rid["r9c9"], review.FIX_PRICE, price=13000)
+        self.assertEqual(self.prices(), [("a", 13000)])
+        s = self.decide(by_id, rid["r9c9"], review.CANCEL)
+        self.assertEqual(s["cancelled"], 1)
+        self.assertEqual(self.prices(), [])                                  # 自動採用の 12000 も戻らない
+        recs = [r for r in self.approved_records("bancho") if r.get("withdrawn")]
+        self.assertEqual(len(recs), 1)                                       # 撤回の記録は1回
+        s = self.decide(by_id, rid["r2c2"], review.CANCEL)                   # 確認待ちの行は従来どおり
+        self.assertIn("取り消す承認", s["errors"][0])
+
+
 class CliTest(ReviewTestBase):
     def test_export_and_apply_commands(self):
         run = self.data / "runs" / "20261219-100000"
