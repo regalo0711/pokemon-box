@@ -39,10 +39,12 @@ COLUMNS = ["確認ID", "区分", "店舗", "画像", "位置", "切り出し画�
 OPERATOR_COLUMNS = ["判定", "修正商品ID", "修正価格", "修正状態", "確認者", "メモ"]
 HEADER = COLUMNS + OPERATOR_COLUMNS
 
-APPROVE, FIX_PRODUCT, FIX_PRICE, FIX_CONDITION, EXCLUDE, HOLD = (
-    "承認", "商品修正", "価格修正", "状態修正", "対象外", "保留")
-ACTIONS = (APPROVE, FIX_PRODUCT, FIX_PRICE, FIX_CONDITION, EXCLUDE, HOLD)
+APPROVE, FIX_PRODUCT, FIX_PRICE, FIX_CONDITION, EXCLUDE, HOLD, CANCEL, RECHECK = (
+    "承認", "商品修正", "価格修正", "状態修正", "対象外", "保留", "承認取消", "要再確認")
+ACTIONS = (APPROVE, FIX_PRODUCT, FIX_PRICE, FIX_CONDITION, EXCLUDE, HOLD, CANCEL, RECHECK)
 APPROVING = (APPROVE, FIX_PRODUCT, FIX_PRICE, FIX_CONDITION)
+FINAL = APPROVING + (EXCLUDE,)       # 反映済み（確認待ちに戻さない）判定。保留・承認取消・要再確認は確認待ちのまま
+APPLIED_RETENTION_DAYS = 7          # 反映済みの行を「SNS確認」に残す日数（この間は承認取消ができる）
 
 PRICE_MIN, PRICE_MAX = 100, 10_000_000
 
@@ -232,7 +234,7 @@ _HOWTO = """<h1>SNS POP 確認・承認</h1>
 <ol>
 <li>この画面で切り出し画像と認識結果を見比べる（この画面は読み取り専用）。</li>
 <li>同じフォルダの <b>review.csv</b> を Excel・Numbers・Google スプレッドシートで開き、
-「判定」に 承認／商品修正／価格修正／状態修正／対象外／保留 のいずれかを入れ、
+「判定」に 承認／商品修正／価格修正／状態修正／対象外／保留／承認取消／要再確認 のいずれかを入れ、
 「確認者」に名前を入れる（空欄の行は未確認のまま残る）。</li>
 <li>商品修正は「修正商品ID」、価格修正は「修正価格」、状態修正は「修正状態」
 （シュリンクあり／シュリンクなし／未開封／テープカット）も入れる。</li>
@@ -408,6 +410,47 @@ def _read_log(path: Path) -> dict:
     return state
 
 
+def applied_state(log_path) -> dict:
+    """承認済みの処理ログ（approved.log）の 確認ID → 最後に反映した判定の記録。"""
+    return _read_log(Path(log_path))
+
+
+def decided_ids(log_path) -> set:
+    """反映済み（承認・修正・対象外）で確認待ちに並べない確認ID。保留・承認取消・要再確認は含めない。"""
+    return {rid for rid, v in applied_state(log_path).items() if v.get("action") in FINAL}
+
+
+def _parse_when(text: str, ref: datetime) -> datetime | None:
+    try:
+        when = datetime.fromisoformat(str(text))
+    except ValueError:
+        return None
+    if (when.tzinfo is None) != (ref.tzinfo is None):
+        when = when.astimezone() if when.tzinfo is None else when.astimezone().replace(tzinfo=None)
+    return when
+
+
+def recent_applied(state: dict, now: datetime | None = None, days: int = APPLIED_RETENTION_DAYS) -> dict:
+    """反映済み（FINAL）で、反映から days 日以内の記録（「SNS確認」に残して承認取消を受け付ける）。"""
+    from datetime import timedelta  # noqa: PLC0415
+    now = now or datetime.now().astimezone()
+    out = {}
+    for rid, rec in (state or {}).items():
+        if rec.get("action") not in FINAL:
+            continue
+        when = _parse_when(rec.get("applied_at", ""), now)
+        if when is not None and now - when <= timedelta(days=days):
+            out[rid] = rec
+    return out
+
+
+def snapshot_observation(rec: dict | None) -> SnsObservation | None:
+    """処理ログに残した、判定したときの観測（無ければ None）。"""
+    if rec and isinstance(rec.get("observation"), dict):
+        return observation_from_dict(rec["observation"])
+    return None
+
+
 def _append_jsonl(path: Path, rec: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as f:
@@ -457,28 +500,40 @@ def apply_decisions(decisions, observations_by_id: dict, *, dictionary, approved
 
     - 承認／商品修正／価格修正／状態修正：承認済みの観測を approved_path に追記し、商品の識別を
       辞書に登録（参照画像または別名・OCR修正）。
-    - 対象外：辞書に対象外として登録（価格は出力しない）。 保留：何もしない（確認待ちのまま）。
-    - 同じ判定の再取り込みは何もしない。判定が変わった行は、前回の辞書登録を取り消してから反映。"""
+    - 対象外：辞書に対象外として登録（価格は出力しない）。 保留・要再確認：何もしない（確認待ちのまま）。
+    - 承認取消：前回の承認（または対象外）を撤回する。承認済みファイルに withdrawn を追記し
+      （export.load_approved が落とす＝次回の価格反映で比較対象から外れる）、その承認で辞書に入れた
+      登録（参照画像・略称・対象外）も取り消す。取り消した後に改めて承認できる。
+    - 同じ判定の再取り込みは何もしない。判定が変わった行は、前回の辞書登録を取り消してから反映。
+    - 反映済みの判定を変えるときは、判定したときの観測（処理ログに保存）に対して反映する
+      （画面に表示されている内容と同じ。最新の処理結果に観測が無くても取り消せる）。"""
     approved_path = Path(approved_path)
     log_path = approved_path.with_suffix(".log")
     state = _read_log(log_path)
     now = now or datetime.now().isoformat(timespec="seconds")
-    summary = {"approved": 0, "excluded": 0, "held": 0, "skipped": 0, "revoked": 0,
-               "references": 0, "aliases": 0, "errors": [], "results": {}}
+    summary = {"approved": 0, "excluded": 0, "held": 0, "skipped": 0, "revoked": 0, "cancelled": 0,
+               "recheck": 0, "references": 0, "aliases": 0, "errors": [], "results": {}}
     dict_changed = False
     for d in decisions:
+        prev = state.get(d.review_id)
         o = observations_by_id.get(d.review_id)
+        snap = snapshot_observation(prev)
+        if snap is not None and (o is None or prev.get("action") in FINAL):
+            o = snap                      # 反映済みの行は、判定したときの観測に対して判定を変える
         if o is None:
             _fail(summary, d.review_id, "確認IDが処理結果に無い")
             continue
-        prev = state.get(d.review_id)
         if prev and prev["digest"] == d.digest:
             summary["skipped"] += 1
             summary["results"][d.review_id] = _OUTCOME.get(prev["action"], "held")
             continue
-        if d.action == HOLD and not prev:
-            summary["held"] += 1
-            summary["results"][d.review_id] = "held"
+        if d.action in (HOLD, RECHECK) and not prev:
+            key = "recheck" if d.action == RECHECK else "held"
+            summary[key] += 1
+            summary["results"][d.review_id] = key
+            continue
+        if d.action == CANCEL and not (prev and prev["action"] in FINAL):
+            _fail(summary, d.review_id, "取り消す承認（または対象外）が無い")
             continue
         approved = None
         if d.action in APPROVING and o.review == Review.REJECTED:
@@ -491,14 +546,16 @@ def apply_decisions(decisions, observations_by_id: dict, *, dictionary, approved
                 continue
         # 判定の変更：前回の辞書登録を取り消し、前回の承認は撤回を記録する
         if prev:
+            reason = (f"承認取消（{prev['action']}を取消）" if d.action == CANCEL
+                      else f"判定の変更（{prev['action']}→{d.action}）") + (f"：{d.memo}" if d.memo else "")
             for eid in prev.get("entry_ids", []):
-                dictionary.revoke(eid, reviewer=d.reviewer, reason=f"判定の変更（{prev['action']}→{d.action}）")
+                dictionary.revoke(eid, reviewer=d.reviewer, reason=reason)
                 summary["revoked"] += 1
                 dict_changed = True
             if prev["action"] in APPROVING:
                 _append_jsonl(_approved_file(approved_path, o.shop_id),
                               {"review_id": d.review_id, "withdrawn": True, "withdrawn_by": d.reviewer,
-                               "withdrawn_at": now, "reason": f"判定の変更（{prev['action']}→{d.action}）"})
+                               "withdrawn_at": now, "reason": reason})
         entry_ids = []
         if approved is not None:
             entry_ids += _feed_dictionary(o, approved, d, dictionary, data_dir, summary, master)
@@ -510,17 +567,22 @@ def apply_decisions(decisions, observations_by_id: dict, *, dictionary, approved
         elif d.action == EXCLUDE:
             label = o.raw_name or o.product_name
             if label:
-                entry_ids.append(dictionary.add_excluded(shop_id=o.shop_id, label=label,
-                                                         reason=d.memo or "対象外", reviewer=d.reviewer,
-                                                         source=o.image_id))
+                entry_ids.append(_fresh_entry(dictionary, dictionary.add_excluded, o.image_id, shop_id=o.shop_id,
+                                              label=label, reason=d.memo or "対象外", reviewer=d.reviewer))
             summary["excluded"] += 1
+        elif d.action == CANCEL:
+            summary["cancelled"] += 1
         else:
-            summary["held"] += 1
+            summary["recheck" if d.action == RECHECK else "held"] += 1
         dict_changed = dict_changed or bool(entry_ids)
         summary["results"][d.review_id] = _OUTCOME.get(d.action, "held")
-        _append_jsonl(log_path, {"review_id": d.review_id, "digest": d.digest, "action": d.action,
-                                 "reviewer": d.reviewer, "entry_ids": entry_ids, "applied_at": now})
-        state[d.review_id] = {"digest": d.digest, "action": d.action, "entry_ids": entry_ids}
+        rec = {"review_id": d.review_id, "digest": d.digest, "action": d.action, "reviewer": d.reviewer,
+               "entry_ids": entry_ids, "applied_at": now, "shop_id": o.shop_id,
+               "fix": {"product_id": d.product_id, "price": d.price,
+                       "condition": str(d.condition) if d.condition else "", "memo": d.memo},
+               "observation": _obs_json(o)}
+        _append_jsonl(log_path, rec)
+        state[d.review_id] = rec
     if dict_changed:
         dictionary.save()
     summary["dictionary_version"] = str(getattr(dictionary, "version", ""))
@@ -528,7 +590,7 @@ def apply_decisions(decisions, observations_by_id: dict, *, dictionary, approved
 
 
 _OUTCOME = {APPROVE: "approved", FIX_PRODUCT: "approved", FIX_PRICE: "approved", FIX_CONDITION: "approved",
-            EXCLUDE: "excluded", HOLD: "held"}
+            EXCLUDE: "excluded", HOLD: "held", CANCEL: "cancelled", RECHECK: "recheck"}
 
 
 def _fail(summary: dict, rid: str, message: str) -> None:
@@ -557,6 +619,18 @@ def alias_conflict(label: str, product_id: str, master: dict | None) -> str:
     return ""
 
 
+def _fresh_entry(dictionary, add, source: str, **kw) -> str:
+    """辞書に登録して ID を返す。同じ内容が取り消し済みで残っていると辞書は既存（取り消し済み）の ID を
+    返すので、承認取消・判定変更の後の再承認では出典に「#再登録N」を付けて新しい登録にする。"""
+    is_revoked = getattr(dictionary, "is_revoked", None)
+    eid = add(source=source, **kw)
+    n = 1
+    while is_revoked is not None and is_revoked(eid):
+        n += 1
+        eid = add(source=f"{source}#再登録{n}", **kw)
+    return eid
+
+
 def _feed_dictionary(o: SnsObservation, a: SnsObservation, d: Decision, dictionary, data_dir, summary,
                      master: dict | None = None) -> list:
     """承認した商品の識別を辞書へ。価格は辞書に入れない。"""
@@ -570,8 +644,9 @@ def _feed_dictionary(o: SnsObservation, a: SnsObservation, d: Decision, dictiona
         if label:
             official = a.product_name
             kind = "alias" if official and label == official else "ocr_correction"
-            ids.append(dictionary.add_alias(shop_id=o.shop_id, label=label, product_id=a.product_id, kind=kind,
-                                            source=o.image_id, evidence="確認画面で承認", reviewer=d.reviewer))
+            ids.append(_fresh_entry(dictionary, dictionary.add_alias, o.image_id, shop_id=o.shop_id, label=label,
+                                    product_id=a.product_id, kind=kind, evidence="確認画面で承認",
+                                    reviewer=d.reviewer))
             summary["aliases"] += 1
         return ids
     if o.crop_path and data_dir is not None:
@@ -579,10 +654,10 @@ def _feed_dictionary(o: SnsObservation, a: SnsObservation, d: Decision, dictiona
         ref = _compute_reference(crop_file) if crop_file.is_file() else None
         if ref is not None:
             crop, vector = ref
-            ids.append(dictionary.add_reference(shop_id=o.shop_id, product_id=a.product_id, crop=crop,
-                                                vector=vector, source=f"{o.image_id}:{o.slot}",
-                                                evidence="確認画面で承認", reviewer=d.reviewer,
-                                                official_name=a.product_name))
+            ids.append(_fresh_entry(dictionary, dictionary.add_reference, f"{o.image_id}:{o.slot}",
+                                    shop_id=o.shop_id, product_id=a.product_id, crop=crop, vector=vector,
+                                    evidence="確認画面で承認", reviewer=d.reviewer,
+                                    official_name=a.product_name))
             summary["references"] += 1
     return ids
 
@@ -632,8 +707,7 @@ def main(argv=None) -> int:
     if args.cmd == "export":
         run_dir = _run_dir(args.data, args.run)
         obs = load_observations(run_dir / "observations.json")
-        decided = {rid for rid, v in _read_log((args.data / "approved").with_suffix(".log")).items()
-                   if v.get("action") != HOLD}       # 判定済み（保留以外）は再び並べない
+        decided = decided_ids((args.data / "approved").with_suffix(".log"))   # 反映済みは再び並べない
         csv_path, html_path = export_queue(obs, data_dir=args.data, out_dir=args.out, master=master,
                                            include_auto=args.include_auto, meta={"run": run_dir.name},
                                            skip_ids=decided)

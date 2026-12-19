@@ -15,9 +15,12 @@ from pathlib import Path
 API = "https://www.googleapis.com/drive/v3"
 UPLOAD = "https://www.googleapis.com/upload/drive/v3"
 STATE_NAME = "sns_state.tar.gz"
-# 保存する中身（images はキャッシュ済みなので不要。inbox は Drive の元画像から毎回同期する）
+# 保存する中身。画像そのもの（inbox）は入れない：元画像は Drive に残し、読み取り結果（parsed）と
+# 切り出し画像（crops：画像による商品の特定に使う）だけを保存する。sources.json は取り込み台帳
+# （Drive ファイルID → md5・更新日時・sha256）で、毎回まっさらな作業フォルダでも新規・変更分だけを取得する。
+# job_state.json は前回の完全実行時の投稿・判定・辞書の要約（変更が無ければ読み取りを省略する）。
 KEEP = ("dictionary", "ledger.json", "parsed", "crops", "approved", "approved.log", "effective_prices.json",
-        "runs")
+        "runs", "sources.json", "job_state.json")
 MAX_RUNS = 20
 MAX_UNPACKED = 2 * 1024 ** 3   # 展開後の上限（圧縮爆弾の防止）
 

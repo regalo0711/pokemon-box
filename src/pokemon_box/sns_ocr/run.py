@@ -33,10 +33,52 @@ def _dictionary(data_dir: Path, master_ids: set):
         return Dictionary(data_dir / "dictionary")
 
 
+def cached_entries(sources: dict | None, shop: str, inbox: Path) -> list[dict]:
+    """取り込み台帳のうち、この店舗の・手元に画像ファイルが無い・sha256 が分かっている記録。"""
+    out = []
+    for rec in (sources or {}).values():
+        if not isinstance(rec, dict) or rec.get("shop_id") != shop or not rec.get("sha256"):
+            continue
+        rel = rec.get("path", "")
+        if rel and (Path(inbox) / rel).is_file():
+            continue
+        out.append({"sha256": rec["sha256"], "name": Path(rel).name or rec.get("name", "")})
+    return out
+
+
+def need_file_for(data_dir: Path):
+    """source.sync の need_file：取り込み台帳の記録 → 画像ファイルを取得し直す必要があるか。
+    未処理・失敗（再試行待ち）・読み取りの版の変更・読み取り結果の欠落なら True。処理済み・重複・停止は False。"""
+    from .ledger import Ledger  # noqa: PLC0415
+    from .registry import parser_for  # noqa: PLC0415
+    ledger = Ledger(Path(data_dir) / "ledger.json")
+    versions: dict = {}
+
+    def need(rec: dict) -> bool:
+        shop, sha = rec.get("shop_id", ""), rec.get("sha256", "")
+        if not sha:
+            return True
+        if shop not in versions:
+            try:
+                versions[shop] = parser_for(shop).version
+            except KeyError:
+                versions[shop] = None
+        if versions[shop] is None:
+            return False
+        run_parse, why = ledger.should_parse(sha, versions[shop])
+        if run_parse:
+            return True
+        return why == "処理済み" and not (Path(data_dir) / "parsed" / f"{sha}.{versions[shop]}.json").exists()
+    return need
+
+
 def run(inbox: Path, data_dir: Path, master: Path, *, stores=None, retry_failed=False,
         time_limit: float | None = None, run_id: str | None = None,
-        meta_by_shop: dict | None = None) -> tuple[Path, list[dict]]:
-    """meta_by_shop：{店舗ID: {画像名: 投稿情報}}（確認シートの「SNS投稿」から）。無い店舗は posts.csv。"""
+        meta_by_shop: dict | None = None, sources: dict | None = None) -> tuple[Path, list[dict]]:
+    """meta_by_shop：{店舗ID: {画像名: 投稿情報}}（確認シートの「SNS投稿」から）。無い店舗は posts.csv。
+
+    sources：取り込み台帳（source.sync の manifest）。手元に画像が無い記録（前回までに取り込んで
+    Drive に残っている画像・Drive から削除された画像）は、読み取り結果のキャッシュだけで処理に含める。"""
     from .matching import load_master  # noqa: PLC0415
     master_ids = {m.product_id for m in load_master(master)}
     dictionary = _dictionary(data_dir, master_ids)
@@ -48,13 +90,14 @@ def run(inbox: Path, data_dir: Path, master: Path, *, stores=None, retry_failed=
         shop_dir = inbox / shop
         images = sorted(p for p in shop_dir.glob("*") if p.suffix.lower() in IMAGE_SUFFIXES) \
             if shop_dir.exists() else []
-        if not images:
+        cached = cached_entries(sources, shop, inbox)
+        if not images and not cached:
             continue
         remaining = None if time_limit is None else max(0.0, time_limit - (time.perf_counter() - started))
         try:
             result = run_store(shop, images, master_path=master, data_dir=data_dir, meta=(meta_by_shop or {}).get(shop) or _meta(shop_dir),
                                dictionary=dictionary, retry_failed=retry_failed,
-                               timeout_seconds=remaining, previous=state.get(shop))
+                               timeout_seconds=remaining, previous=state.get(shop), cached=cached)
             results.append(result)
             if result["observations"]:      # 前回の有効価格（急変±50%・古いPOP・枠数急減の判定に使う）
                 state[shop] = effective_state(result, state.get(shop))

@@ -3,6 +3,7 @@ import csv
 import dataclasses
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -225,6 +226,132 @@ class DecisionsTest(SheetBase):
         self.assertNotIn(a, by)
         self.assertEqual(by[b][1]["判定"], "承認")
         self.assertTrue(by[b][1]["反映結果"].startswith("誤り"))
+
+
+class StaffOperationsTest(SheetBase):
+    """承認取消・要再確認・反映済みの行の表示（第4段階）。"""
+    NOW = datetime(2026, 12, 19, 12, 0, tzinfo=timezone(timedelta(hours=9)))
+
+    def setUp(self):
+        super().setUp()
+        self.tmp = Path(tempfile.mkdtemp())
+        (self.tmp / "crops").mkdir()
+        for name in ("b1.png", "b2.png"):
+            (self.tmp / "crops" / name).write_bytes(b"png")
+        self.dictionary = FakeDictionary()
+        patcher = mock.patch.object(review, "_compute_reference", lambda p: ("IMG", [0.1]))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def applied(self):
+        return review.applied_state(self.tmp / "approved.log")
+
+    def cycle(self, observations=None, now=None):
+        """job.py と同じ順：判定を読む → 反映 → 結果を書く → 確認待ちを書き直す。"""
+        observations = observations or self.obs
+        by_id = review.assign_ids(observations)
+        decisions, errors = sr.read_decisions(self.client, master_ids=set(MASTER), known_ids=set(by_id),
+                                              observations_by_id=by_id, master=MASTER, applied=self.applied())
+        summary = {}
+        if decisions or errors:
+            summary = review.apply_decisions(decisions, by_id, dictionary=self.dictionary,
+                                             approved_path=self.tmp / "approved", master=MASTER, data_dir=self.tmp,
+                                             now=(now or self.NOW).isoformat(timespec="seconds"))
+            sr.mark_applied(self.client, sr.outcomes(summary, errors))
+        applied = self.applied()
+        res = sr.write_queue(self.client, observations, master=MASTER,
+                             decided_ids=review.decided_ids(self.tmp / "approved.log"), applied=applied,
+                             now=now or self.NOW)
+        return decisions, summary, res
+
+    def test_approved_rows_stay_visible_rerun_is_noop_and_cancel_withdraws(self):
+        from pokemon_box.sns_ocr import export
+        sr.write_queue(self.client, self.obs, master=MASTER, decided_ids=set(), applied={}, now=self.NOW)
+        a, b = self.rid("bancho", "r1c1"), self.rid("bancho", "r1c2")
+        self.set_cells(a, 判定="商品修正", 修正商品ID="P001", 確認者="山田")
+        decisions, summary, res = self.cycle()
+        self.assertEqual(summary["approved"], 1)
+        self.assertEqual(res["applied"], 1)
+        rows = self.table()
+        self.assertEqual(rows[-1][1]["確認ID"], a)                       # 確認待ちの後に並ぶ
+        row = self.rows_by_id()[a][1]
+        self.assertEqual((row["区分"], row["判定"], row["修正商品ID"], row["確認者"], row["反映結果"]),
+                         ("承認済み", "商品修正", "P001", "山田", "承認済み"))
+        self.assertEqual([r["区分"] for _, r in rows[:-1]], ["確認待ち"] * 3)
+        self.assertEqual([o.product_id for o in export.load_approved(self.tmp)], ["P001"])
+        # 変化なしの再実行：判定を読まない（反映・保存・書き込みをしない）
+        log_lines = (self.tmp / "approved.log").read_text(encoding="utf-8").count("\n")
+        decisions, summary, _ = self.cycle()
+        self.assertEqual((decisions, summary), ([], {}))
+        self.assertEqual(self.rows_by_id()[a][1]["区分"], "承認済み")
+        self.assertEqual((self.tmp / "approved.log").read_text(encoding="utf-8").count("\n"), log_lines)
+        # 承認取消：価格は比較対象から外れ、行は確認待ちに戻る（記入内容は残る）
+        self.set_cells(a, 判定="承認取消", 確認者="鈴木")
+        decisions, summary, _ = self.cycle()
+        self.assertEqual((summary["cancelled"], summary["revoked"]), (1, 1))
+        self.assertEqual(export.load_approved(self.tmp), [])
+        row = self.rows_by_id()[a][1]
+        self.assertEqual((row["区分"], row["判定"]), ("確認待ち", "承認取消"))
+        self.assertTrue(row["反映結果"].startswith("承認取消済み"))
+        self.assertEqual(self.cycle()[0], [])                             # 取消済みのままなら何もしない
+        # 改めて承認
+        self.set_cells(a, 判定="承認", 確認者="鈴木", 修正商品ID="P002")
+        decisions, summary, _ = self.cycle()
+        self.assertEqual(summary["approved"], 1)
+        self.assertEqual([o.product_id for o in export.load_approved(self.tmp)], ["P002"])
+        self.assertEqual(self.rows_by_id()[a][1]["区分"], "承認済み")
+        # 7日を過ぎた反映済みの行は消える（承認済みの記録は残る）
+        _, _, res = self.cycle(now=self.NOW + timedelta(days=8))
+        self.assertNotIn(a, self.rows_by_id())
+        self.assertIn(b, self.rows_by_id())
+        self.assertEqual(res["applied"], 0)
+        self.assertEqual([o.product_id for o in export.load_approved(self.tmp)], ["P002"])
+
+    def test_approved_row_shows_snapshot_when_recognition_changes_and_cancel_still_works(self):
+        sr.write_queue(self.client, self.obs, master=MASTER, decided_ids=set(), applied={}, now=self.NOW)
+        a = self.rid("bancho", "r1c1")
+        self.set_cells(a, 判定="商品修正", 修正商品ID="P001", 確認者="山田")
+        self.cycle()
+        changed = [dataclasses.replace(o, price=99000) if o.slot == "r1c1" else o for o in self.obs]
+        _, _, res = self.cycle(changed)
+        self.assertEqual(res["stale"], 0)
+        self.assertEqual(self.rows_by_id()[a][1]["認識価格"], "12,000")    # 判定したときの表示のまま
+        self.set_cells(a, 判定="承認取消")
+        _, summary, _ = self.cycle(changed)
+        self.assertEqual(summary["cancelled"], 1)
+
+    def test_recheck_stays_pending_and_is_marked(self):
+        sr.write_queue(self.client, self.obs, master=MASTER, decided_ids=set(), applied={}, now=self.NOW)
+        a, b = self.rid("bancho", "r1c1"), self.rid("bancho", "r1c2")
+        self.set_cells(a, 判定="要再確認", 確認者="山田", メモ="商品名が読めない")
+        self.set_cells(b, 判定="保留", 確認者="山田")
+        _, summary, _ = self.cycle()
+        self.assertEqual((summary["recheck"], summary["held"], summary["approved"]), (1, 1, 0))
+        row = self.rows_by_id()[a][1]
+        self.assertEqual((row["判定"], row["メモ"]), ("要再確認", "商品名が読めない"))
+        self.assertTrue(row["反映結果"].startswith("再確認待ち"))
+        self.assertEqual(self.rows_by_id()[b][1]["反映結果"], "保留中")
+        self.assertFalse((self.tmp / "bancho.jsonl").exists() or (self.tmp / "approved").exists())
+        self.assertEqual(self.cycle()[0], [])                             # 変化が無ければ読まない
+        # 別の担当者が承認
+        self.set_cells(a, 判定="商品修正", 修正商品ID="P001", 確認者="鈴木")
+        _, summary, _ = self.cycle()
+        self.assertEqual(summary["approved"], 1)
+
+    def test_dropdown_has_new_actions_and_old_tab_is_refreshed(self):
+        sr.ensure_tabs(self.client)
+        col = sr.REVIEW_HEADER.index("判定")
+        values = lambda: [v["userEnteredValue"] for v in  # noqa: E731
+                          self.client.meta["SNS確認"]["validation"][(5, col)]["condition"]["values"]]
+        self.assertIn("承認取消", values())
+        self.assertIn("要再確認", values())
+        # 第3段階で作ったタブ（古い選択肢）も書き出しのときに更新する
+        old = sr._list_rule(["承認", "商品修正", "価格修正", "状態修正", "対象外", "保留"], True)
+        for r in range(2, 1000):
+            self.client.meta["SNS確認"]["validation"][(r, col)] = old
+        sr.write_queue(self.client, self.obs, master=MASTER, decided_ids=set())
+        self.assertEqual(values(), list(review.ACTIONS))
+        self.assertEqual(list(review.ACTIONS)[-2:], ["承認取消", "要再確認"])
 
 
 class PostsTest(SheetBase):

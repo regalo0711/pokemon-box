@@ -15,8 +15,9 @@ import unicodedata
 
 from ..models import Condition
 from . import posts as posts_mod
-from .review import (RowError, ACTIONS, CONDITION_LABEL, HEADER, OPERATOR_COLUMNS, SHOP_LABELS, queue_items, queue_row,
-                     queue_sort_key, validate_rows)
+from .review import (RowError, ACTIONS, APPROVING, CANCEL, CONDITION_LABEL, FINAL, HEADER, HOLD, OPERATOR_COLUMNS,
+                     RECHECK, SHOP_LABELS, queue_items, queue_row, queue_sort_key, recent_applied,
+                     snapshot_observation, validate_rows)
 from .source import shop_id_for
 
 REVIEW_SHEET = "SNS確認"
@@ -30,9 +31,15 @@ FIRST_DATA_ROW = 3
 STALE_PREFIX = "要再確認"   # 判定の後に認識結果が変わった行（担当者が見直して反映結果欄を消すまで反映しない）
 CELL_LIMIT = 50000        # スプレッドシートの1セルの文字数上限
 
-REVIEW_HOWTO = ("使い方：「判定」で 承認／商品修正／価格修正／状態修正／対象外／保留 を選び、「確認者」に名前を入れる。"
-                "商品修正は修正商品ID、価格修正は修正価格、状態修正は修正状態も入れる。次回の処理で反映され、"
-                "結果が「反映結果」に出る。「要再確認」の行は内容を見直し、反映結果欄を消すと反映される。")
+REVIEW_HOWTO = ("使い方：「判定」で 承認／商品修正／価格修正／状態修正／対象外／保留／承認取消／要再確認 を選び、"
+                "「確認者」に名前を入れる。商品修正は修正商品ID、価格修正は修正価格、状態修正は修正状態も入れる。"
+                "次回の処理で反映され、結果が「反映結果」に出る。反映済みの行（区分＝承認済み・対象外）は7日間残り、"
+                "判定を「承認取消」にすると価格が比較対象から外れる。反映結果が「要再確認：…」の行は内容を見直し、"
+                "反映結果欄を消すと反映される。")
+APPLIED_LABELS = {"approved": "承認済み", "excluded": "対象外"}
+RESULT_WORDS = {"approved": "承認済み", "excluded": "対象外として反映済み", "held": "保留中",
+                "cancelled": "承認取消済み（次回の価格反映で比較対象から外れる）",
+                "recheck": "再確認待ち（別の担当者が判定を選び直す）"}
 POSTS_HOWTO = ("使い方：画像をドライブの店舗フォルダに保存し、必要なら1画像1行で投稿URL・投稿日時（例 2026-12-19 12:40）・"
                "投稿本文を入れる。1投稿に画像が複数あれば、2行目以降は投稿日時・本文を省略できる（同じ投稿URLの行から引き継ぐ）。"
                "「状態（取込結果）」は処理側が書く。")
@@ -129,6 +136,24 @@ def _posts_rules() -> dict:
 
 
 # ---------------------------------------------------------------- タブの用意
+
+def refresh_review_dropdowns(client) -> None:
+    """既にある「SNS確認」の「判定」列の選択肢を最新（承認取消・要再確認を含む）にする。
+    列は見出しの位置で探す（列の並べ替えに追従）。入力規則だけを書き、値は変えない。"""
+    props = _tabs(client).get(REVIEW_SHEET)
+    if props is None:
+        return
+    heading = client.get_values(f"'{REVIEW_SHEET}'!A{HEADER_ROW}:{column_letter(len(REVIEW_HEADER) + 9)}{HEADER_ROW}")
+    names = [_text(v) for v in (heading[0] if heading else [])]
+    if "判定" not in names:
+        return
+    col = names.index("判定")
+    rows = props.get("gridProperties", {}).get("rowCount", 1000)
+    client.batch_update([{"setDataValidation": {
+        "range": {"sheetId": props["sheetId"], "startRowIndex": HEADER_ROW, "endRowIndex": rows,
+                  "startColumnIndex": col, "endColumnIndex": col + 1},
+        "rule": _review_rules()["判定"]}}])
+
 
 def ensure_tabs(client, *, rows: int = 1000) -> list[str]:
     """「SNS確認」「SNS投稿」が無ければ作る（見出し・説明・選択肢つき）。作ったタブ名を返す。
@@ -231,31 +256,72 @@ def _key_fields(row: dict) -> dict:
     return {k: _text(row.get(k)) for k in ("商品ID", "認識価格", "状態", "価格区分")}
 
 
+def _applied_row(rid: str, rec: dict, o, *, master: dict, labels: dict, crop: str) -> dict:
+    """反映済み（承認・修正・対象外）の行：判定したときの観測と、処理ログの判定内容で作る。"""
+    row = queue_row(rid, o, master=master, labels=labels, crop=crop)
+    outcome = "approved" if rec.get("action") in APPROVING else "excluded"
+    fix = rec.get("fix") or {}
+    cond = fix.get("condition") or ""
+    row.update({"区分": APPLIED_LABELS[outcome], "判定": rec.get("action", ""),
+                "修正商品ID": fix.get("product_id") or "",
+                "修正価格": fix.get("price") if fix.get("price") is not None else "",
+                "修正状態": CONDITION_LABEL.get(Condition(cond), cond) if cond in {c.value for c in Condition} else cond,
+                "確認者": rec.get("reviewer", ""), "メモ": fix.get("memo") or "",
+                RESULT_COLUMN: RESULT_WORDS[outcome]})
+    return row
+
+
 def write_queue(client, observations, *, master: dict, decided_ids: set, crop_links: dict | None = None,
-                shop_labels: dict | None = None, include_auto: bool = False) -> dict:
+                shop_labels: dict | None = None, include_auto: bool = False, applied: dict | None = None,
+                now=None) -> dict:
     """確認待ちの一覧を「SNS確認」に書き直す。
 
-    - 反映済み（decided_ids）の確認IDは並べない。
+    - 反映済み（decided_ids）の確認IDは確認待ちに並べない。
+    - applied（review.applied_state の処理ログ）があれば、反映から7日以内の承認・修正・対象外の行を
+      「区分＝承認済み／対象外」で確認待ちの後に残す（判定を「承認取消」に変えて取り消せる）。
+      表示は判定したときの観測（処理ログに保存）。シートにある行は記入内容・反映結果を残す。
+      最後の判定が 保留・承認取消・要再確認 の確認IDは確認待ちとして並べる（要再確認は区分も要再確認）。
     - 担当者が記入した行（記入欄のどれかが空でない）で未反映のものは、記入内容ごと残す（消さない）。
       記入後に認識結果（商品ID・価格・状態・価格区分）が変わっていれば最新の内容に直し、
       反映結果を「要再確認：…」にして、見直すまで反映しない。
     - 切り出し画像の列は crop_links（確認ID → ドライブのURL）があればそのURL、無ければファイル名。
     - 店舗→画像→位置の順。戻り値は件数。"""
     ensure_tabs(client)
+    refresh_review_dropdowns(client)
     labels = {**SHOP_LABELS, **(shop_labels or {})}
     existing = _read_table(client, REVIEW_SHEET, REVIEW_HEADER)
-    decided = set(decided_ids or ())
+    applied = dict(applied or {})
+    open_ids = {rid for rid, rec in applied.items() if rec.get("action") not in FINAL}
+    decided = (set(decided_ids or ()) | (set(applied) - open_ids)) - open_ids
     items = queue_items(observations, include_auto=include_auto, skip_ids=decided)
     by_id = dict(items)
     all_ids = {rid: o for rid, o in queue_items(observations, include_auto=True)}
+
+    def crop_of(rid, o):
+        return (crop_links or {}).get(rid) or (o.crop_path.rsplit("/", 1)[-1] if o.crop_path else "")
+
     fresh = {}
     for rid, o in items:
-        crop = (crop_links or {}).get(rid) or (o.crop_path.rsplit("/", 1)[-1] if o.crop_path else "")
-        fresh[rid] = queue_row(rid, o, master=master, labels=labels, crop=crop)
+        fresh[rid] = queue_row(rid, o, master=master, labels=labels, crop=crop_of(rid, o))
         fresh[rid][RESULT_COLUMN] = ""
+        if applied.get(rid, {}).get("action") == RECHECK:
+            fresh[rid]["区分"] = RECHECK
+    shown, snapshots = {}, {}
+    for rid, rec in recent_applied(applied, now).items():
+        o = snapshot_observation(rec) or all_ids.get(rid)
+        if o is None:
+            continue
+        snapshots[rid] = o
+        shown[rid] = _applied_row(rid, rec, o, master=master, labels=labels, crop=crop_of(rid, o))
     kept, stale = {}, 0
     for _n, r in existing:
         rid = _text(r["確認ID"])
+        if rid in shown:                 # 反映済みの行：記入内容・反映結果・画像リンクはシートのまま
+            old = shown[rid]
+            shown[rid] = {**old, **{c: r.get(c, "") for c in OPERATOR_COLUMNS},
+                          RESULT_COLUMN: r.get(RESULT_COLUMN) or old[RESULT_COLUMN],
+                          "切り出し画像": r.get("切り出し画像") or old["切り出し画像"]}
+            continue
         filled = any(_text(r.get(c)) for c in OPERATOR_COLUMNS)
         if not filled or (rid and rid in decided):
             continue
@@ -272,13 +338,15 @@ def write_queue(client, observations, *, master: dict, decided_ids: set, crop_li
         kept[rid or f"#行{_n}"] = row
     rows = dict(fresh)
     rows.update(kept)
+    rows.update(shown)
 
-    def sort_key(item):
+    def sort_key(item):              # 確認待ち → 自動採用 → 反映済み（承認済み・対象外）
         rid, row = item
-        o = all_ids.get(rid) or by_id.get(rid)
+        group = 1 if rid in shown else 0
+        o = snapshots.get(rid) or all_ids.get(rid) or by_id.get(rid)
         if o is not None:
-            return (0,) + queue_sort_key(rid, o)
-        return (1, _text(row.get("店舗")), _text(row.get("画像")), _text(row.get("位置")), rid)
+            return (group, 0) + queue_sort_key(rid, o)
+        return (group, 1, _text(row.get("店舗")), _text(row.get("画像")), _text(row.get("位置")), rid)
 
     ordered = [row for _rid, row in sorted(rows.items(), key=sort_key)]
     values = [[_sheet_text(row.get(h, "")) for h in REVIEW_HEADER] for row in ordered]
@@ -294,7 +362,7 @@ def write_queue(client, observations, *, master: dict, decided_ids: set, crop_li
                      "values": values})
     client.batch_update_values(data, "RAW")
     return {"rows": len(ordered), "new": len([r for r in fresh if r not in kept]), "kept": len(kept),
-            "stale": stale}
+            "stale": stale, "applied": len(shown)}
 
 
 def _ensure_rows(client, sheet: str, needed: int, header: list, rules: dict) -> None:
@@ -308,18 +376,27 @@ def _ensure_rows(client, sheet: str, needed: int, header: list, rules: dict) -> 
 
 
 def read_decisions(client, *, master_ids: set, known_ids: set | None,
-                   observations_by_id: dict | None = None, master: dict | None = None) -> tuple[list, list]:
+                   observations_by_id: dict | None = None, master: dict | None = None,
+                   applied: dict | None = None) -> tuple[list, list]:
     """「SNS確認」の記入済みの行を review.load_decisions と同じ検証で Decision にする。
-    行番号はシートの行。「要再確認」の行は担当者が見直すまで読まない。
+    行番号はシートの行。反映結果が「要再確認：…」の行は担当者が見直すまで読まない。
     observations_by_id があれば、行に表示されている 商品ID・認識価格・状態・価格区分 が現在の認識結果と
-    同じ行だけを反映する（表示と違う内容のまま承認しない）。"""
+    同じ行だけを反映する（表示と違う内容のまま承認しない）。反映済みの行は判定したときの観測と比べる。
+    承認取消は表示内容に関係なく受け付ける（取り消しは常に安全側）。
+
+    applied（review.applied_state の処理ログ）があれば、処理ログにある確認IDも有効とし、
+    前回と同じ判定の行（反映済みのまま・保留のまま）は読まない（毎回の反映・保存を省く）。"""
+    final = {rid: rec for rid, rec in (applied or {}).items() if rec.get("action") in FINAL}
     rows = [(n, r) for n, r in _read_table(client, REVIEW_SHEET, REVIEW_HEADER)
             if not _text(r.get(RESULT_COLUMN)).startswith(STALE_PREFIX)]
     mismatched = []
     if observations_by_id is not None:
         keep = []
         for n, r in rows:
-            o = observations_by_id.get(_text(r.get("確認ID")))
+            rid = _text(r.get("確認ID"))
+            o = snapshot_observation(final.get(rid)) or observations_by_id.get(rid)
+            if _text(r.get("判定")) == CANCEL:
+                o = None
             if o is not None and any(_text(v) for k, v in r.items() if k in OPERATOR_COLUMNS):
                 shown = _key_fields(r)
                 now = _key_fields(queue_row(_text(r.get("確認ID")), o, master=master or {}, labels=SHOP_LABELS))
@@ -329,13 +406,27 @@ def read_decisions(client, *, master_ids: set, known_ids: set | None,
                     continue
             keep.append((n, r))
         rows = keep
+    if known_ids is not None and applied:
+        known_ids = set(known_ids) | {rid for rid, rec in applied.items() if rec.get("observation")}
     decisions, errors = validate_rows(rows, master_ids=master_ids, known_ids=known_ids)
+    if applied is not None:
+        shown = {_text(r.get("確認ID")): _text(r.get(RESULT_COLUMN)) for _n, r in rows}
+        changed = []
+        for d in decisions:
+            prev = applied.get(d.review_id)
+            if prev and prev.get("digest") == d.digest:
+                continue
+            if not prev and d.action in (HOLD, RECHECK) and \
+                    shown.get(d.review_id) == RESULT_WORDS["recheck" if d.action == RECHECK else "held"]:
+                continue
+            changed.append(d)
+        decisions = changed
     return decisions, list(errors) + mismatched
 
 
 def outcomes(summary: dict, errors=()) -> dict:
     """apply_decisions の結果と検証の誤りから、確認ID（または行番号）→ 反映結果の文言。"""
-    words = {"approved": "承認済み", "excluded": "対象外として反映済み", "held": "保留中"}
+    words = RESULT_WORDS
     out = {}
     for rid, result in (summary or {}).get("results", {}).items():
         out[rid] = ("誤り：" + result[len("error:"):]) if result.startswith("error:") else words.get(result, result)

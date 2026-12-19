@@ -194,8 +194,12 @@ def identify(parser, observations: list[SnsObservation], slots: dict, matcher: M
 def run_store(shop_id: str, images: list[Path], *, master_path, data_dir: Path,
               meta: dict | None = None, use_cache: bool = True, previous: dict | None = None,
               references: ReferenceIndex | None = None, timeout_seconds: float | None = None,
-              dictionary=None, retry_failed: bool = False) -> dict:
-    """戻り値：{"observations", "effective", "images", "timing", "warnings", "dictionary_version"}"""
+              dictionary=None, retry_failed: bool = False, cached: list[dict] | None = None) -> dict:
+    """戻り値：{"observations", "effective", "images", "timing", "warnings", "dictionary_version"}
+
+    cached：手元に画像ファイルが無い（Drive に残っている）読み取り済み画像 [{"sha256", "name"}]。
+    読み取り結果（parsed/<sha>.<版>.json）と切り出し画像（crops/）だけで商品の特定・投稿情報・安全装置を
+    やり直す（OCR はしない）。読み直しが必要なのに画像が無いものは「画像なし」として飛ばす。"""
     started = time.perf_counter()
     data_dir = Path(data_dir)
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -211,15 +215,18 @@ def run_store(shop_id: str, images: list[Path], *, master_path, data_dir: Path,
         digest = f"refs-{len(refs.entries)}"
     ledger = Ledger(data_dir / "ledger.json")
     observations, image_reports, warnings = [], [], []
-    for path in sorted(images):
+    work = [(Path(p).name, Path(p), None) for p in images]
+    local = {name for name, _, _ in work}
+    work += [(c["name"], None, c["sha256"]) for c in (cached or []) if c.get("sha256") and c["name"] not in local]
+    for name, path, known_sha in sorted(work, key=lambda w: w[0]):
         t0 = time.perf_counter()
-        report = {"image": path.name, "status": "ok", "seconds": 0.0, "cached": False}
+        report = {"image": name, "status": "ok", "seconds": 0.0, "cached": False}
         if timeout_seconds is not None and t0 - started >= timeout_seconds:
             report["status"] = "未処理（時間上限）"   # 次回の実行で続きから
             image_reports.append(report)
             continue
         try:
-            sha = imaging.sha256_file(path)
+            sha = known_sha or imaging.sha256_file(path)
             report["image_id"] = sha[:16]
             cache_path = data_dir / "parsed" / f"{sha}.{parser.version}.json"
             run_parse, why = ledger.should_parse(sha, parser.version, retry_failed=retry_failed)
@@ -228,6 +235,9 @@ def run_store(shop_id: str, images: list[Path], *, master_path, data_dir: Path,
                 run_parse = not (row and row.get("status") == DUPLICATE)
             if not run_parse and why != "処理済み":
                 report["status"] = why
+                continue
+            if path is None and (run_parse or not cache_path.exists()):
+                report["status"] = f"画像なし（{why if run_parse else '読み取り結果が無い'}・次回取得）"
                 continue
             if run_parse or not cache_path.exists():
                 try:
@@ -248,7 +258,7 @@ def run_store(shop_id: str, images: list[Path], *, master_path, data_dir: Path,
             identify(parser, obs, cache.get("slots", {}), matcher, refs, data_dir, shop_id)
             for o in obs:
                 o.dictionary_version = digest
-                apply_meta(o, (meta or {}).get(path.name, {}))
+                apply_meta(o, (meta or {}).get(name, {}))
                 o.fetched_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
                 safety.basic_checks(o)
             safety.cross_checks(obs)

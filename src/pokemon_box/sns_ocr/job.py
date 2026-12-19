@@ -1,7 +1,8 @@
 """SNS POP の一括処理（スタッフは端末を使わない。GitHub Actions の別ワークフローから毎時実行する想定）。
 
-  1. 非公開データ（認識辞書・処理済み台帳・承認記録）を Drive から復元
-  2. Drive の POP 画像フォルダから新しい画像だけを取り込む
+  1. 非公開データ（認識辞書・処理済み台帳・承認記録・取り込み台帳）を Drive から復元
+  2. Drive の POP 画像フォルダから新しい画像・変更された画像だけを取り込む（取り込み台帳の
+     ファイルID・md5 で判定。変更の無い画像は取得も OCR もせず、保存済みの読み取り結果を使う）
   3. 確認シート「SNS投稿」から投稿URL・本文・日時を読む
   4. 確認シート「SNS確認」の判定（承認・修正・対象外・保留）を反映 → 認識辞書へ
   5. 新しい画像の OCR（読み取り済みの画像は読み直さない）
@@ -10,11 +11,15 @@
      （期限切れ・未承認・状態不明・店頭限定・カートン・停止・訂正前は比較から外す）
   8. 非公開データを Drive に保存
 
+変更が何も無い回（新しい・変更された画像なし、「SNS確認」の判定に変化なし、「SNS投稿」に変化なし、
+認識辞書に変化なし）は 5〜7 を省略し、報告に skipped（理由）を残す（期限切れの除外は毎回最初に行う）。
+--force（または SNS_FORCE=1）で省略せずに全工程を行う（手動実行：Actions の「Run workflow」で force）。
+
 各段階は独立して失敗を記録し、他の段階は続ける（ただし判定の反映に失敗したら、その判定の
 元になった確認待ちを上書きしないよう 6 は行わない）。既存4店舗の更新とは別のジョブで、
 SNS 3店舗の列以外は書かない。ログには件数だけを出す（公開リポジトリのため商品名・価格は出さない）。
 
-  python -m pokemon_box.sns_ocr.job [--mode full|expire-only|dry-run] [--work <作業フォルダ>]
+  python -m pokemon_box.sns_ocr.job [--mode full|expire-only|dry-run] [--force] [--work <作業フォルダ>]
 環境変数：ACCESS_TOKEN・SPREADSHEET_ID・SNS_DRIVE_FOLDER_ID（Drive の SNS フォルダ。
 その中の「POP画像/<店舗>」が入力、「処理データ」に非公開データ、「確認用画像」に切り出し画像）。
 """
@@ -28,6 +33,34 @@ from pathlib import Path
 
 MODES = ("full", "expire-only", "dry-run")
 IMAGES_FOLDER, STATE_FOLDER, CROPS_FOLDER = "POP画像", "処理データ", "確認用画像"
+SOURCES_FILE, JOB_STATE_FILE = "sources.json", "job_state.json"   # 保存データ（state.KEEP）に含める
+SKIP_REASON = "変更なし（新しい画像・判定・投稿・認識辞書）"
+
+
+def _digest(value) -> str:
+    import hashlib  # noqa: PLC0415
+    text = json.dumps(value, ensure_ascii=False, sort_keys=True, default=repr)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def _file_digest(path: Path) -> str:
+    import hashlib  # noqa: PLC0415
+    return hashlib.sha256(path.read_bytes()).hexdigest()[:16] if path.is_file() else ""
+
+
+def _read_json(path: Path) -> dict:
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _dictionary_digests(data_dir: Path, master_ids: set) -> dict:
+    from .dictionary import Dictionary  # noqa: PLC0415
+    from .registry import STORES  # noqa: PLC0415
+    d = Dictionary(Path(data_dir) / "dictionary", master_ids=master_ids)
+    return {shop: d.digest(shop) for shop in STORES}
 
 
 def master_from_sheet(client, work: Path) -> Path:
@@ -39,8 +72,14 @@ def master_from_sheet(client, work: Path) -> Path:
 
 
 def _decided_ids(data_dir: Path) -> set:
-    from .review import HOLD, _read_log  # noqa: PLC0415
-    return {rid for rid, v in _read_log(Path(data_dir) / "approved.log").items() if v.get("action") != HOLD}
+    """判定済み（承認・修正・対象外）の確認ID。保留・承認取消・要再確認は含めない。"""
+    from .review import decided_ids  # noqa: PLC0415
+    return decided_ids(Path(data_dir) / "approved.log")
+
+
+def _applied(data_dir: Path) -> dict:
+    from .review import applied_state  # noqa: PLC0415
+    return applied_state(Path(data_dir) / "approved.log")
 
 
 def _latest_observations(data_dir: Path):
@@ -67,8 +106,9 @@ def _crop_links(drive, folder_id: str, data_dir: Path, items) -> dict:
 
 def run_job(*, client, source, work: Path, master_path: Path | None = None, mode: str = "full",
             state=None, drive=None, crops_folder: str | None = None, now: datetime | None = None,
-            log=print) -> dict:
-    """戻り値は段階ごとの件数・所要秒・失敗（ログ用。価格・商品名は含めない）。"""
+            log=print, force: bool = False) -> dict:
+    """戻り値は段階ごとの件数・所要秒・失敗（ログ用。価格・商品名は含めない）。
+    変更が無く省略した回は report["skipped"] に理由。force=True なら省略しない。"""
     from . import sheet_review  # noqa: PLC0415
     from .export import load_approved, master_names_from_lookup, to_price_records  # noqa: PLC0415
     from .review import apply_decisions, assign_ids, queue_items  # noqa: PLC0415
@@ -79,7 +119,7 @@ def run_job(*, client, source, work: Path, master_path: Path | None = None, mode
     work = Path(work)
     data, inbox = work / "data", work / "inbox"
     data.mkdir(parents=True, exist_ok=True)
-    report: dict = {"mode": mode, "steps": {}, "errors": []}
+    report: dict = {"mode": mode, "force": bool(force), "steps": {}, "errors": []}
 
     def step(name, fn):
         t = time.perf_counter()
@@ -119,20 +159,38 @@ def run_job(*, client, source, work: Path, master_path: Path | None = None, mode
         step("画像一覧", lambda: {"images": len(source.list_images())})
         return report
 
+    skipped = False
     if mode == "full":
+        sources_path, job_state_path = data / SOURCES_FILE, data / JOB_STATE_FILE
+        before = _read_json(job_state_path)
+        manifest_before = _file_digest(sources_path)
         step("シート準備", lambda: {"created": len(sheet_review.ensure_tabs(client))})
-        step("画像取込", lambda: {"new": len(__import__("pokemon_box.sns_ocr.source", fromlist=["sync"])
-                                       .sync(source, inbox))})
-        step("投稿情報", lambda: ctx.update(posts=sheet_review.read_posts(client)) or
-             {"images": sum(len(v) for v in ctx["posts"].values())})
+
+        def intake():
+            from .run import need_file_for  # noqa: PLC0415
+            from .source import sync  # noqa: PLC0415
+            new = sync(source, inbox, manifest_path=sources_path, need_file=need_file_for(data))
+            ctx["new_images"] = len(new)
+            return {"new": len(new)}
+        intake_ok = step("画像取込", intake)
+
+        def posts():
+            ctx["posts"] = sheet_review.read_posts(client)
+            ctx["posts_digest"] = _digest(ctx["posts"])
+            return {"images": sum(len(v) for v in ctx["posts"].values())}
+        posts_ok = step("投稿情報", posts)
 
         def decisions():
             from .dictionary import Dictionary  # noqa: PLC0415
             by_id = assign_ids(_latest_observations(data))
             decs, errs = sheet_review.read_decisions(client, master_ids=set(master_display), known_ids=set(by_id),
-                                                     observations_by_id=by_id, master=master_display)
+                                                     observations_by_id=by_id, master=master_display,
+                                                     applied=_applied(data))
+            ctx["decisions_digest"] = _digest([repr(d) for d in decs] + [repr(e) for e in errs])
             if not decs and not errs:
                 return {"decisions": 0}
+            if ctx["decisions_digest"] == before.get("decisions") and not force:
+                return {"decisions": 0, "unchanged": len(decs) + len(errs)}   # 前回反映済み（保留・誤りの行）
             summary = apply_decisions(decs, by_id, dictionary=Dictionary(data / "dictionary",
                                                                           master_ids=set(master_display)),
                                       approved_path=data / "approved", master=master_display, data_dir=data)
@@ -143,19 +201,39 @@ def run_job(*, client, source, work: Path, master_path: Path | None = None, mode
                     "errors": len(errs) + len(summary.get("errors", []))}
         decided_ok = step("判定反映", decisions)
 
+        def changes():
+            ctx["dictionary_digest"] = _dictionary_digests(data, set(master_display))
+            found = {"new_images": ctx.get("new_images", 0),
+                     "posts": int(ctx.get("posts_digest") != before.get("posts")),
+                     "decisions": int(ctx.get("decisions_digest") != before.get("decisions")),
+                     "dictionary": sum(1 for k, v in ctx["dictionary_digest"].items()
+                                       if (before.get("dictionary") or {}).get(k) != v)}
+            ctx["changed"] = {k: v for k, v in found.items() if v}
+            return {"changed": len(ctx["changed"])}
+        changes_ok = step("変更確認", changes)
+        skipped = (not force and bool(before) and not before.get("incomplete") and intake_ok and posts_ok and decided_ok and changes_ok
+                   and not ctx.get("changed"))
+        if skipped:
+            report["skipped"] = SKIP_REASON
+        else:
+            report["changes"] = ctx.get("changed", {}) if before else {"first_run": 1}
+
         def ocr():
             from .run import run  # noqa: PLC0415
-            _, results = run(inbox, data, ctx["master"], meta_by_shop=ctx.get("posts"), time_limit=480)
+            _, results = run(inbox, data, ctx["master"], meta_by_shop=ctx.get("posts"), time_limit=480,
+                             sources=_read_json(sources_path))
             ctx["observations"] = [o for r in results for o in r["observations"]]
             counts: dict = {}
             for o in ctx["observations"]:
                 counts[str(o.review)] = counts.get(str(o.review), 0) + 1
+            images = [i for r in results for i in r["images"]]
             return {"rows": len(ctx["observations"]), **counts,
-                    "failed_images": sum(1 for r in results for i in r["images"]
-                                         if i["status"].startswith("失敗"))}
-        step("読み取り", ocr)
+                    "images": len(images), "ocr": sum(1 for i in images if i["status"] == "ok" and not i["cached"]),
+                    "failed_images": sum(1 for i in images if i["status"].startswith("失敗"))}
+        if not skipped:
+            step("読み取り", ocr)
 
-        if decided_ok and "observations" in ctx:
+        if not skipped and decided_ok and "observations" in ctx:
             def queue():
                 decided = _decided_ids(data)
                 links = {}
@@ -163,7 +241,8 @@ def run_job(*, client, source, work: Path, master_path: Path | None = None, mode
                     links = _crop_links(drive, crops_folder, data,
                                         queue_items(ctx["observations"], skip_ids=decided))
                 return sheet_review.write_queue(client, ctx["observations"], master=master_display,
-                                                decided_ids=decided, crop_links=links)
+                                                decided_ids=decided, crop_links=links,
+                                                applied=_applied(data), now=now)
             step("確認待ち表示", queue)
 
     def publish():
@@ -172,10 +251,23 @@ def run_job(*, client, source, work: Path, master_path: Path | None = None, mode
         out = publish_sns(client, current, history, now=now)
         return {"current": len(current), "history": len(history), "not_compared": len(skipped),
                 **({k: v for k, v in out.items() if isinstance(v, int)} if isinstance(out, dict) else {})}
-    step("価格反映", publish)
+    if skipped:
+        report["steps"]["価格反映"] = {"seconds": 0.0, "skipped": True}
+    else:
+        step("価格反映", publish)
 
+    if mode == "full" and not skipped:
+        # 全工程が成功した回だけ「処理済みの状態」を記録する。失敗した回は incomplete を付け、
+        # 次回は変更が無くても省略しない（確認待ち表示・価格反映の失敗を次回やり直す）
+        done = ({"posts": ctx.get("posts_digest"), "decisions": ctx.get("decisions_digest"),
+                 "dictionary": ctx.get("dictionary_digest"), "completed_at": now.isoformat(timespec="seconds")}
+                if not report["errors"] else {**before, "incomplete": True})
+        (data / JOB_STATE_FILE).write_text(json.dumps(done, ensure_ascii=False, indent=1), encoding="utf-8")
     if state is not None:
-        step("保存", lambda: state.save(data) or {})
+        if skipped and _file_digest(data / SOURCES_FILE) == manifest_before:
+            report["steps"]["保存"] = {"seconds": 0.0, "skipped": True}     # 何も変わっていない
+        else:
+            step("保存", lambda: state.save(data) or {})
     return report
 
 
@@ -183,6 +275,9 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="python -m pokemon_box.sns_ocr.job")
     ap.add_argument("--mode", default=os.environ.get("SNS_MODE", "full"), choices=MODES)
     ap.add_argument("--work", type=Path, default=None)
+    ap.add_argument("--force", action="store_true",
+                    default=os.environ.get("SNS_FORCE", "").strip().lower() in ("1", "true", "yes"),
+                    help="変更が無くても読み取り・確認待ち・価格反映を行う（手動実行用）")
     ap.add_argument("--quiet-log", action="store_true", help="件数だけを出す（公開ログ用。既定でも価格は出さない）")
     a = ap.parse_args(argv)
     from ..sheets import SheetsClient  # noqa: PLC0415
@@ -198,7 +293,7 @@ def main(argv=None) -> int:
     report = run_job(client=SheetsClient(sheet_id, token),
                      source=DriveSource(drive.folder(folder, IMAGES_FOLDER), token),
                      work=work, mode=a.mode, state=DriveState(drive, drive.folder(folder, STATE_FOLDER)),
-                     drive=drive, crops_folder=drive.folder(folder, CROPS_FOLDER))
+                     drive=drive, crops_folder=drive.folder(folder, CROPS_FOLDER), force=a.force)
     print(json.dumps(report, ensure_ascii=False))
     for err in report["errors"]:
         print(f"::warning title=SNS::{err}")

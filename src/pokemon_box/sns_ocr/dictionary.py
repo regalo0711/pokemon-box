@@ -195,6 +195,10 @@ class Dictionary:
         self._changed()
 
     # --- 参照 ---
+    def is_revoked(self, entry_id) -> bool:
+        """取り消し済みのエントリか（確認画面の再承認で、取り消し済みの登録を新しい登録にするのに使う）。"""
+        return any(e["id"] == entry_id and e["status"] == "revoked" for e in self._entries)
+
     def entries(self, shop_id=None, status=None) -> list[dict]:
         return [dict(e) for e in self._entries
                 if (shop_id is None or e["shop_id"] == shop_id) and (status is None or e["status"] == status)]

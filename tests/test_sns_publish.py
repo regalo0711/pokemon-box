@@ -76,9 +76,9 @@ def main_run(client, at=NOW):
                                web("homura", "ホワイトフレア", "シュリンクあり", 15000),
                                web("homura", "ホワイトフレア", "シュリンクなし", 12000)]),
             ShopRun("masai", [web("masai", "ブラックボルト", "シュリンクなし", 16000)])]
-    publish_prices(client, runs, disabled=disabled, seven_day=seven_lookup(at))
+    publish_prices(client, runs, disabled=disabled, seven_day=seven_lookup(at), now=at)
     publish_prices(client, [ShopRun("homura", [web("homura", OP, "テープカット", 9000, "one_piece")])],
-                   ONE_PIECE_SPEC, disabled=disabled, seven_day=seven_lookup(at))
+                   ONE_PIECE_SPEC, disabled=disabled, seven_day=seven_lookup(at), now=at)
 
 
 def sample():

@@ -5,7 +5,14 @@
   <ルート>/<店舗>/画像.jpg …   店舗フォルダ名は店舗ID（maison など）または店舗名（メゾン など）
 
 sync() はルート以下の画像を受け取りフォルダ <inbox>/<shop_id>/ に1回だけ取り込む。
-取り込み済みの記録は <inbox>/.sources.json（ファイルID＋md5／更新日時）。同じファイルは再取得しない。
+取り込み済みの記録（取り込み台帳）は既定で <inbox>/.sources.json。定期実行（job.py）では保存データ側の
+<data>/sources.json に置き、毎回まっさらな作業フォルダでも前回までの記録を引き継ぐ：
+  ファイルID → md5Checksum・更新日時（version）・sha256・受け取りフォルダ内の名前・店舗
+同じファイル（version が同じ）は再取得しない。md5 が変わったファイルだけ取り直す（→ sha256 が変わり、
+読み取り＝価格の読み直しが行われる）。手元に画像が無くても、sha256 の読み取り結果（parsed/）が使えれば
+取得しない（need_file で「画像が必要」と判定されたものだけ取り直す）。画像そのものは保存データに入れない
+（元画像は Drive に残す）。Drive から削除されたファイルは台帳に deleted_at を付けて残し、過去の読み取り結果・
+承認は消さない（新しい読み取りだけ行わない）。
 画像以外・大きすぎるファイル・中身が画像でないファイルは取り込まない（理由を skipped に残す）。
 
 Google ドライブは REST v3 を標準ライブラリ（urllib）で直接呼ぶ。必要な権限は
@@ -50,6 +57,8 @@ class ImageEntry:
     mime: str
     size: int | None
     version: str        # 内容が変わると変わる値（md5Checksum／更新日時・サイズ）
+    md5: str = ""       # Drive の md5Checksum（記録用）
+    modified: str = ""  # Drive の modifiedTime（記録用）
 
 
 class LocalSource:
@@ -142,7 +151,8 @@ class DriveSource:
                     continue
                 size = int(f["size"]) if str(f.get("size", "")).isdigit() else None
                 version = f.get("md5Checksum") or f"{f.get('modifiedTime', '')}:{size}"
-                out.append(ImageEntry(shop, f["id"], f.get("name", ""), mime, size, version))
+                out.append(ImageEntry(shop, f["id"], f.get("name", ""), mime, size, version,
+                                      f.get("md5Checksum", ""), f.get("modifiedTime", "")))
         return out
 
     def fetch(self, entry: ImageEntry, max_bytes: int = MAX_BYTES) -> bytes:
@@ -210,21 +220,43 @@ def _atomic_write(path: Path, data: bytes) -> None:
         raise
 
 
-def sync(source, inbox: Path, *, max_bytes: int = MAX_BYTES, skipped: list | None = None) -> list[Path]:
+def load_manifest(path: Path) -> dict:
+    """取り込み台帳（壊れていれば空）。"""
+    return _load_manifest(Path(path))
+
+
+def sync(source, inbox: Path, *, max_bytes: int = MAX_BYTES, skipped: list | None = None,
+         manifest_path: Path | None = None, need_file=None) -> list[Path]:
     """取り込み元の新しい画像（または内容が変わった画像）を <inbox>/<shop_id>/ に保存し、そのパスを返す。
 
+    manifest_path：取り込み台帳の置き場所（既定 <inbox>/.sources.json）。
+    need_file(rec)：version が同じで手元に画像が無いとき、取り直す必要があるか（読み取りの版が変わった・
+    失敗の再試行・未処理など）。None なら手元に無ければ取り直す（従来どおり）。
     1ファイルの失敗（大きすぎる・画像でない・取得エラー）はそのファイルだけ飛ばして続ける。"""
+    import hashlib  # noqa: PLC0415
     inbox = Path(inbox)
     inbox.mkdir(parents=True, exist_ok=True)
-    manifest_path = inbox / MANIFEST
+    manifest_path = Path(manifest_path) if manifest_path else inbox / MANIFEST
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
     manifest = _load_manifest(manifest_path)
     owners = {rec.get("path"): key for key, rec in manifest.items() if isinstance(rec, dict)}
     new_paths = []
+    seen = set()
+
+    def write_manifest():
+        _atomic_write(manifest_path, json.dumps(manifest, ensure_ascii=False, indent=1).encode("utf-8"))
+
     for entry in source.list_images(skipped):
         key = f"{source.kind}:{entry.file_id}"
+        seen.add(key)
         rec = manifest.get(key)
-        if rec and rec.get("version") == entry.version and (inbox / rec.get("path", "")).is_file():
-            continue
+        if isinstance(rec, dict) and rec.pop("deleted_at", None):    # 削除後に戻されたファイル
+            write_manifest()
+        if rec and rec.get("version") == entry.version:
+            if (inbox / rec.get("path", "")).is_file():
+                continue
+            if rec.get("sha256") and need_file is not None and not need_file(rec):
+                continue                    # 読み取り結果が使える：画像は取得しない
         where = f"{entry.shop_id}/{entry.name}"
         if entry.size is not None and entry.size > max_bytes:
             _note(skipped, f"{where}: {max_bytes // (1024 * 1024)}MB を超えるため取り込まない")
@@ -252,8 +284,16 @@ def sync(source, inbox: Path, *, max_bytes: int = MAX_BYTES, skipped: list | Non
         target.parent.mkdir(parents=True, exist_ok=True)
         _atomic_write(target, data)
         manifest[key] = {"version": entry.version, "path": rel, "name": entry.name, "size": len(data),
+                         "shop_id": entry.shop_id, "file_id": entry.file_id, "md5": entry.md5,
+                         "modified": entry.modified, "sha256": hashlib.sha256(data).hexdigest(),
                          "fetched_at": datetime.now().isoformat(timespec="seconds")}
         owners[rel] = key
-        _atomic_write(manifest_path, json.dumps(manifest, ensure_ascii=False, indent=1).encode("utf-8"))
+        write_manifest()
         new_paths.append(inbox / rel)
+    gone = [k for k, rec in manifest.items() if isinstance(rec, dict) and k.startswith(f"{source.kind}:")
+            and k not in seen and not rec.get("deleted_at")]
+    for k in gone:       # 取り込み元から消えた：記録・読み取り結果・承認は残し、新しい読み取りだけ行わない
+        manifest[k]["deleted_at"] = datetime.now().isoformat(timespec="seconds")
+    if gone:
+        write_manifest()
     return new_paths

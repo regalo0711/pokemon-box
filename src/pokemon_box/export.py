@@ -8,7 +8,7 @@ instead of being merged.
 """
 from collections import defaultdict
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import math
 import re
@@ -70,6 +70,7 @@ class PublishReport:
     # (counts only, never a price) and any warning.
     seven_day: dict = field(default_factory=dict)
     stopped: int = 0                               # OFF-store prices set aside
+    expired: int = 0                               # SNS prices past their TTL cleared
     # One entry per collected record: how it was matched and whether its
     # price is compared.  Saved as 照合後データ; not printed in the run log.
     resolution: list[dict] = field(default_factory=list)
@@ -112,15 +113,48 @@ def _row_updates(sheet: str, row_number: int, row: list, writable: list[bool]) -
     return out
 
 
+# Same text as sns_ocr.publish.EXPIRED_ISSUE (the SNS job's 期限切れ除外), so
+# both paths leave identical cells.  Not imported: the official pipeline never
+# imports sns_ocr (a test checks the two stay equal).
+EXPIRED_ISSUE = "SNS価格の有効期限切れ（24時間超）。価格履歴には残る"
+
+
+def _validity_start(value) -> datetime | None:
+    """取得日時 of a cell as an aware datetime; missing, unparsable or
+    timezone-less -> None (treated as expired)."""
+    if isinstance(value, datetime):
+        t = value
+    elif isinstance(value, str) and value.strip():
+        try:
+            t = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    else:
+        return None
+    return t if t.tzinfo is not None and t.utcoffset() is not None else None
+
+
+def price_expired(shop_id: str, fetched_at, now: datetime) -> bool:
+    """True when a store with ``price_ttl_hours`` has a price whose 取得日時
+    (validity start) is missing, unreadable or older than ``now - TTL``."""
+    ttl = SHOP_BY_ID[shop_id].price_ttl_hours
+    if ttl is None:
+        return False
+    start = _validity_start(fetched_at)
+    return start is None or now - start > timedelta(hours=ttl)
+
+
 def compare_store_columns(row: list[object], headings: list[str],
-                          game: str, kind: str, spec: ComparisonSpec = BOX_SPEC
-                          ) -> dict[str, object]:
+                          game: str, kind: str, spec: ComparisonSpec = BOX_SPEC,
+                          *, now: datetime | None = None) -> dict[str, object]:
     """最高値 of each price group: only successful prices with the same exact
     condition.
 
     Stale, error, suspended, unlisted and unknown-condition cells are left out,
     and so is any price at or above the safety cap (it stays in the cell's raw
-    data, never in 最高値)."""
+    data, never in 最高値).  With ``now``, a price of a store with
+    ``price_ttl_hours`` whose 取得日時 is past its TTL (or unreadable) is left
+    out too."""
     indexes = header_index(headings, spec.columns)
     result = {}
     for group, prefix in GROUP_PREFIX.items():
@@ -132,6 +166,8 @@ def compare_store_columns(row: list[object], headings: list[str],
                 i = indexes[shop_key(shop.shop_id, prefix, field_name)]
                 return row[i] if i < len(row) else ""
             if cell("status") != FetchStatus.SUCCESS:
+                continue
+            if now is not None and price_expired(shop.shop_id, cell("fetched_at"), now):
                 continue
             raw_condition = cell("raw_condition")
             condition = normalize_condition(raw_condition)
@@ -583,7 +619,7 @@ def _seven_day_columns(header: list, spec: ComparisonSpec, seven_day,
 
 def publish_prices(client, runs: list[ShopRun], spec: ComparisonSpec = BOX_SPEC, *,
                    disabled=(), log_rows: list | None = None, ensure_products=(),
-                   seven_day=None) -> dict:
+                   seven_day=None, now: datetime | None = None) -> dict:
     """Publish valid store states while retaining unsuccessful previous prices.
 
     Raises before any write on identity, structure or provenance corruption.
@@ -599,7 +635,14 @@ def publish_prices(client, runs: list[ShopRun], spec: ComparisonSpec = BOX_SPEC,
     sheet every 7日前価格 cell is written in the same value write (a price,
     or blank = データなし; all blank when the history could not be read or
     no lookup is given).  A v2 sheet has no such column: nothing changes.
+    ``now``: the run time (default: the clock).  A success price of a store
+    with ``price_ttl_hours`` (the SNS stores) past its TTL is cleared in this
+    same write, exactly as the SNS job's 期限切れ除外 does, so an expired SNS
+    price never reaches 最高値 or the sheet formulas even when that job stops.
     """
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("now needs a timezone")
     if not runs:
         raise ValueError("no store runs to publish")
     if len({run.shop_id for run in runs}) != len(runs):
@@ -871,12 +914,27 @@ def publish_prices(client, runs: list[ShopRun], spec: ComparisonSpec = BOX_SPEC,
                     current[status_index] = "stale"
                     current[indexes[shop_key(shop, prefix, "issue")]] = STOPPED_ISSUE
                     report.stopped += 1
+        # After the OFF handling: an OFF store's kept price is already stale
+        # (as before); only a still-success SNS price past its TTL is cleared.
+        for shop in SHOPS:
+            if shop.price_ttl_hours is None:
+                continue
+            for prefix in spec.prefixes:
+                def at(suffix):
+                    return indexes[shop_key(shop.shop_id, prefix, suffix)]
+                if (current[at("status")] == "success"
+                        and price_expired(shop.shop_id, current[at("fetched_at")], now)):
+                    current[at("price")] = ""
+                    current[at("status")] = "unlisted"
+                    current[at("issue")] = EXPIRED_ISSUE
+                    current[at("attempted_at")] = now.isoformat()
+                    report.expired += 1
         if successful_times:
             latest = max(successful_times)
             current[indexes["updated_at"]] = display_time(latest)
         summary = compare_store_columns(current, rows[0],
                                         current[indexes["game_type"]],
-                                        current[indexes["product_type"]], spec)
+                                        current[indexes["product_type"]], spec, now=now)
         for key, value in summary.items():
             current[indexes[key]] = value
         if seven_columns:

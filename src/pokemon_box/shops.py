@@ -27,6 +27,11 @@ class Shop:
     # Notes earlier versions wrote in this store's 設定・ログ row (restore
     # still recognises such a row as created by migration).
     legacy_notes: tuple[str, ...] = ()
+    # Hours a success price stays current, counted from the cell's 取得日時
+    # (for SNS stores: the post time or the POP date 00:00 JST, never the
+    # time it was read).  Older prices are left out of 最高値 and cleared by
+    # every publish, even when the SNS job has stopped.  None: no limit.
+    price_ttl_hours: int | None = None
 
     @property
     def settings_note(self) -> str:
@@ -55,11 +60,11 @@ SHOPS: tuple[Shop, ...] = (
          # instead of being added to the master.
          adds_new_products=False),
     Shop("maison", "メゾン", None,
-         "公開Web価格表なし（X投稿・LINEのみ）。プレオープン中"),
+         "公開Web価格表なし（X投稿・LINEのみ）。プレオープン中", price_ttl_hours=24),
     Shop("bancho", "番長", None,
-         "公開Web価格表なし（X・LINEのみ）。運営者・所在地も未確認"),
+         "公開Web価格表なし（X・LINEのみ）。運営者・所在地も未確認", price_ttl_hours=24),
     Shop("daruma_nagano", "だるま長野", None,
-         "公開Web価格表なし（X投稿画像のみ）"),
+         "公開Web価格表なし（X投稿画像のみ）", price_ttl_hours=24),
     Shop("masai", "マサイ", "collectors.masai:MasaiCollector"),
     Shop("lounge", "ラウンジ", "collectors.lounge:LoungeCollector",
          adds_new_products=False),

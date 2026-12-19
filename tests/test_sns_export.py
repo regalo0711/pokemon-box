@@ -271,7 +271,7 @@ class IntegrationTests(unittest.TestCase):
                                    web("homura", "ホワイトフレア", "シュリンクあり", 15000),
                                    web("homura", "ホワイトフレア", "シュリンクなし", 12000)])]
         runs += sx.shop_runs(self.current, enabled)
-        report = publish_prices(client, runs, disabled=disabled)
+        report = publish_prices(client, runs, disabled=disabled, now=NOW)
         return client, report
 
     def test_current_contents(self):

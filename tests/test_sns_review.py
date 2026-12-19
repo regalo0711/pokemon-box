@@ -357,6 +357,118 @@ class DecisionTest(ReviewTestBase):
         self.assertEqual((len(decisions), errors), (1, []))
 
 
+class CancelAndRecheckTest(ReviewTestBase):
+    """承認取消・要再確認（第4段階）。"""
+
+    def load_approved(self):
+        from pokemon_box.sns_ocr import export
+        return export.load_approved(self.data)
+
+    def test_cancel_withdraws_price_and_revokes_dictionary_then_reapprove(self):
+        observations, csv_path, _ = self.export()
+        self.fill(csv_path, {("bancho", "r1c1"): {"判定": "商品修正", "修正商品ID": "P001", "確認者": "山田"}})
+        self.apply(csv_path, observations)
+        self.assertEqual([o.product_id for o in self.load_approved()], ["P001"])
+        # 承認取消：撤回の記録 → load_approved が落とす。その承認の辞書登録も取り消す
+        self.fill(csv_path, {("bancho", "r1c1"): {"判定": "承認取消", "確認者": "鈴木", "メモ": "別商品だった"}})
+        _, errors, s = self.apply(csv_path, observations)
+        self.assertEqual((errors, s["errors"]), ([], []))
+        self.assertEqual((s["cancelled"], s["revoked"], s["approved"]), (1, 1, 0))
+        self.assertEqual(self.dictionary.revoked[0][:2], ("e1", "鈴木"))
+        self.assertIn("承認取消", self.dictionary.revoked[0][2])
+        recs = self.approved_records("bancho")
+        self.assertTrue(recs[-1]["withdrawn"])
+        self.assertEqual(self.load_approved(), [])
+        self.assertEqual(s["results"][next(iter(s["results"]))], "cancelled")
+        # 同じ承認取消の再取り込みは何もしない
+        _, _, s2 = self.apply(csv_path, observations)
+        self.assertEqual((s2["skipped"], s2["revoked"]), (1, 0))
+        self.assertEqual(len(self.approved_records("bancho")), len(recs))
+        # 改めて承認できる（新しい辞書登録）
+        self.fill(csv_path, {("bancho", "r1c1"): {"判定": "商品修正", "修正商品ID": "P002", "確認者": "鈴木"}})
+        _, _, s3 = self.apply(csv_path, observations)
+        self.assertEqual((s3["approved"], s3["revoked"]), (1, 0))
+        self.assertEqual([o.product_id for o in self.load_approved()], ["P002"])
+        self.assertEqual(len(self.dictionary.calls), 2)
+
+    def test_reapprove_same_content_after_cancel_with_real_dictionary(self):
+        from pokemon_box.sns_ocr.dictionary import Dictionary
+        from pokemon_box.sns_ocr.matching import label_key
+        self.dictionary = Dictionary(self.tmp / "dictionary")
+        observations, csv_path, _ = self.export()
+        approve = {"判定": "価格修正", "修正商品ID": "P001", "修正価格": "13500", "確認者": "山田"}
+        self.fill(csv_path, {("maison", "p1-3"): approve})
+        self.apply(csv_path, observations)
+        key = label_key("拡張パックＡ")
+        self.assertEqual(self.dictionary.aliases("maison"), {key: "P001"})
+        self.fill(csv_path, {("maison", "p1-3"): {"判定": "承認取消"}})
+        _, _, s = self.apply(csv_path, observations)
+        self.assertEqual(s["cancelled"], 1)
+        self.assertEqual(self.dictionary.aliases("maison"), {})
+        self.assertEqual(self.load_approved(), [])
+        # 同じ内容で再承認：取り消し済みの登録を復活させず、新しい登録で有効になる
+        self.fill(csv_path, {("maison", "p1-3"): approve})
+        _, _, s = self.apply(csv_path, observations)
+        self.assertEqual(s["approved"], 1)
+        self.assertEqual(self.dictionary.aliases("maison"), {key: "P001"})
+        statuses = sorted(e["status"] for e in self.dictionary.entries("maison"))
+        self.assertEqual(statuses, ["approved", "revoked"])
+        self.assertEqual([o.price for o in self.load_approved()], [13500])
+
+    def test_cancel_exclusion_and_cancel_without_approval(self):
+        observations, csv_path, _ = self.export()
+        self.fill(csv_path, {("maison", "p1-9"): {"判定": "対象外", "確認者": "山田"},
+                             ("bancho", "r1c2"): {"判定": "承認取消", "確認者": "山田"}})
+        _, _, s = self.apply(csv_path, observations)
+        self.assertEqual(s["excluded"], 1)
+        self.assertEqual(len(s["errors"]), 1)
+        self.assertIn("取り消す承認", s["errors"][0])
+        self.fill(csv_path, {("maison", "p1-9"): {"判定": "承認取消"}})
+        _, _, s = self.apply(csv_path, observations)
+        self.assertEqual((s["cancelled"], s["revoked"]), (1, 1))
+        self.assertEqual(self.approved_records("maison"), [])     # 対象外は価格の記録が無い
+
+    def test_cancel_uses_saved_observation_when_not_in_latest_run(self):
+        observations, csv_path, _ = self.export()
+        self.fill(csv_path, {("bancho", "r1c1"): {"判定": "商品修正", "修正商品ID": "P001", "確認者": "山田"}})
+        decisions, _, _ = self.apply(csv_path, observations)
+        rid = decisions[0].review_id
+        cancel = review.Decision(rid, review.CANCEL, "鈴木")
+        s = review.apply_decisions([cancel], {}, dictionary=self.dictionary, approved_path=self.approved,
+                                   master=MASTER, data_dir=self.data, now="2026-12-19T11:00:00")
+        self.assertEqual((s["cancelled"], s["errors"]), (1, []))
+        self.assertEqual(self.load_approved(), [])
+        state = review.applied_state(self.approved.with_suffix(".log"))
+        self.assertEqual(state[rid]["action"], review.CANCEL)
+        self.assertEqual(review.decided_ids(self.approved.with_suffix(".log")), set())
+
+    def test_recheck_is_not_applied_and_withdraws_an_approval(self):
+        observations, csv_path, _ = self.export()
+        self.fill(csv_path, {("bancho", "r1c1"): {"判定": "要再確認", "確認者": "山田"},
+                             ("bancho", "r3c3"): {"判定": "承認", "確認者": "山田"}})
+        _, errors, s = self.apply(csv_path, observations)
+        self.assertEqual((errors, s["recheck"], s["approved"]), ([], 1, 1))
+        self.assertEqual([r["slot"] for r in self.approved_records("bancho")], ["r3c3"])
+        log = review.applied_state(self.approved.with_suffix(".log"))
+        self.assertEqual(len(log), 1)                        # 要再確認だけの行は記録しない（確認待ちのまま）
+        # 反映済みの承認を「要再確認」にすると、価格は比較対象から外す（別の担当者が判定し直す）
+        self.fill(csv_path, {("bancho", "r3c3"): {"判定": "要再確認"}})
+        _, _, s = self.apply(csv_path, observations)
+        self.assertEqual(s["recheck"], 2)                    # r1c1 は記録が無いので毎回「再確認待ち」
+        self.assertTrue(self.approved_records("bancho")[-1]["withdrawn"])
+        self.assertEqual(review.decided_ids(self.approved.with_suffix(".log")), set())
+
+    def test_recent_applied_window(self):
+        from datetime import datetime, timedelta, timezone
+        now = datetime(2026, 12, 19, 12, tzinfo=timezone(timedelta(hours=9)))
+        state = {"a": {"action": "承認", "applied_at": "2026-12-15T10:00:00+09:00"},
+                 "b": {"action": "対象外", "applied_at": "2026-12-01T10:00:00+09:00"},
+                 "c": {"action": "保留", "applied_at": "2026-12-19T10:00:00+09:00"},
+                 "d": {"action": "承認取消", "applied_at": "2026-12-19T10:00:00+09:00"},
+                 "e": {"action": "価格修正", "applied_at": "2026-12-19T10:00:00"}}
+        self.assertEqual(set(review.recent_applied(state, now)), {"a", "e"})
+
+
 class CliTest(ReviewTestBase):
     def test_export_and_apply_commands(self):
         run = self.data / "runs" / "20261219-100000"
