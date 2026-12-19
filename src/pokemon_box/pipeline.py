@@ -78,6 +78,20 @@ def run_all(client, *, only: tuple[str, ...] | None = None,
     # the 新商品検知 / 商品マスタ自動登録 settings.  An ambiguous layout
     # raises here, before anything is collected or written.
     layout = read_layout(client)
+    if timing is not None:
+        # GAS launch / backup cron / resale: an update already done is not
+        # fetched again (no store access, no history row; one log row).
+        from .schedule_timing import SKIP_KIND, skip_reason
+        try:
+            reason = skip_reason(timing, layout["rows"], now())
+        except Exception as exc:  # the check never stops an update
+            print(f"::warning title=更新の省略判定::{type(exc).__name__}: {exc}（更新は実行）")
+            reason = None
+        if reason:
+            timing["skipped"] = reason
+            print(f"::notice title=更新の省略::{reason}")
+            append_run_logs(client, [(SKIP_KIND, "info", 0, reason, "全店舗")])
+            return {"skipped": reason}
     bad_categories = [k for k in categories if k not in SPEC_BY_KEY or k == "box"]
     categories = tuple(dict.fromkeys(k for k in categories if k not in bad_categories))
     # OFF stores (whether or not they are in ``only``): their kept prices are
@@ -408,7 +422,8 @@ def _build_schedule_entry(timing: dict, log_rows, at: datetime, result: str) -> 
                           process_started_at=timing["process_started_at"],
                           fetch_started=timing.get("fetch_started"),
                           fetch_ended=timing.get("fetch_ended"),
-                          ended_at=at, result=result, log_rows=log_rows)
+                          ended_at=at, result=result, log_rows=log_rows,
+                          launch=timing.get("launch"))
     timing["record"] = record
     return log_entry(record)
 
@@ -892,7 +907,8 @@ def save_history(raw_dir: Path, *, config: str, official_id: str, client_for,
             pass
         return "error", f"{type(exc).__name__}: {exc}", {"warnings": warnings}
     detail = (f"{result['file']} / {history.OBS_PREFIX}{result['month']}: "
-              f"追記 {result['appended']}行（登録済み {result['already_present']}行）")
+              f"追記 {result['appended']}行（登録済み {result['already_present']}行）"
+              + (f"、容量 {result['cell_ratio']:.1%}" if isinstance(result.get("cell_ratio"), float) else ""))
     return "saved", detail, result
 
 
@@ -1356,6 +1372,8 @@ def main() -> int:
                                    final_result="書き込み停止（ジョブ失敗）")
             raise
         print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
+        if result.get("skipped"):
+            return 0  # nothing fetched: no history, no store result to report
         failed = report_to_actions(result)
         state = keep_history()
         code = 0

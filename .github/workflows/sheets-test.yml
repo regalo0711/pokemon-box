@@ -45,6 +45,10 @@ on:
         description: 'Verification only: ID of a restricted TEMPORARY COPY of the official spreadsheet to use instead of the official one (shared with the service account). The price history is not written while this is set. Leave empty for normal operation'
         type: string
         default: ''
+      launch:
+        description: 'GAS launcher only (leave empty by hand): "<normal|resale>;<slot>;<requested>[;<product IDs>]". Runs publish-all as an update slot (normal = BOX + added sheets, resale = BOX only); an update slot already done is skipped'
+        type: string
+        default: ''
       import_staging_sheet:
         description: 'history-import modes: ID of a restricted staging spreadsheet of local- history rows (made by pokemon_box.history_staging, shared with the service account as viewer)'
         type: string
@@ -67,8 +71,10 @@ jobs:
     timeout-minutes: 20
     env:
       # 定期実行では publish-all、手動実行では選んだ値（inputs は定期実行では空）
-      STORE_MODE: ${{ github.event_name == 'schedule' && 'publish-all' || inputs.store_mode }}
-      SCHEDULED: ${{ github.event_name == 'schedule' }}
+      # GAS起動（inputs.launch あり）も定期実行と同じ publish-all として扱う
+      STORE_MODE: ${{ (github.event_name == 'schedule' || inputs.launch != '') && 'publish-all' || inputs.store_mode }}
+      SCHEDULED: ${{ github.event_name == 'schedule' || inputs.launch != '' }}
+      LAUNCH: ${{ inputs.launch }}
     steps:
       # 定期実行の開始遅延の記録用（追加のAPI呼び出しなし）。ジョブ開始時刻を後の手順へ渡す
       - name: Record the job start time
@@ -236,7 +242,8 @@ jobs:
           OFFICIAL_PREVIEW: ${{ inputs.official_preview }}
           # 追加カテゴリ：定期実行ではBOX・ポケカセット・ワンピBOXを1ジョブで反映。
           # 手動実行では指定したときだけ（空 = BOXのみ）
-          CATEGORIES: ${{ github.event_name == 'schedule' && 'pokemon_sets,one_piece_box' || inputs.categories }}
+          # 再販更新（launch が resale で始まる）はBOXのみ
+          CATEGORIES: ${{ (github.event_name == 'schedule' || startsWith(inputs.launch, 'normal')) && 'pokemon_sets,one_piece_box' || inputs.categories }}
         run: |
           case "$STORE_MODE" in
             publish-all)
