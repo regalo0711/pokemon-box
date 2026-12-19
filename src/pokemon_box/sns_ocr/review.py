@@ -589,7 +589,8 @@ def apply_decisions(decisions, observations_by_id: dict, *, dictionary, approved
     return summary
 
 
-_OUTCOME = {APPROVE: "approved", FIX_PRODUCT: "approved", FIX_PRICE: "approved", FIX_CONDITION: "approved",
+_OUTCOME = {APPROVE: "approved", FIX_PRODUCT: "approved:product", FIX_PRICE: "approved:price",
+            FIX_CONDITION: "approved:condition",
             EXCLUDE: "excluded", HOLD: "held", CANCEL: "cancelled", RECHECK: "recheck"}
 
 

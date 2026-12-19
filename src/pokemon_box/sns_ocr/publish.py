@@ -31,7 +31,9 @@
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+
+JST = timezone(timedelta(hours=9))
 
 from ..export import (_append_updates, _whole, compare_store_columns,
                       product_id as master_product_id)
@@ -111,7 +113,8 @@ def _clear(row, indexes, shop, prefix, issue, at: datetime) -> None:
     row[indexes[shop_key(shop, prefix, "price")]] = ""
     row[indexes[shop_key(shop, prefix, "status")]] = "unlisted"
     row[indexes[shop_key(shop, prefix, "issue")]] = issue
-    row[indexes[shop_key(shop, prefix, "attempted_at")]] = at.isoformat()
+    row[indexes[shop_key(shop, prefix, "attempted_at")]] = (
+        at.astimezone(JST).isoformat(timespec="seconds") if at.tzinfo else at.isoformat())   # 日本時間で書く
 
 
 def _plan(client, specs, enabled, decide) -> tuple[list[dict], dict, dict]:

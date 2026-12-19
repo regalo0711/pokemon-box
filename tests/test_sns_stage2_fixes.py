@@ -120,3 +120,19 @@ class TimeLimitTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SamePostTimeTests(unittest.TestCase):
+    """第4段階 実機試験：同じ時刻にまとめて投稿された複数日の POP は、POP の日付が新しい方を採用する。"""
+
+    def test_newer_pop_date_wins_when_post_times_are_equal(self):
+        from pokemon_box.models import Condition
+        from pokemon_box.sns_ocr.models import Review
+        from pokemon_box.sns_ocr.resolve import resolve
+        from test_sns_export import obs
+        old = obs("maison", "x商品", Condition.SEALED, 5000, posted="2026-12-19T12:00:00+09:00", review=Review.AUTO)
+        new = obs("maison", "x商品", Condition.SEALED, 5500, posted="2026-12-19T12:00:00+09:00", review=Review.AUTO)
+        old.pop_date, new.pop_date = "2026-12-17", "2026-12-19"
+        result = resolve([old, new])
+        self.assertEqual([o.price for o in result.values()], [5500])
+        self.assertEqual(old.review, Review.REJECTED)

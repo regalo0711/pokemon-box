@@ -426,7 +426,7 @@ def load_approved(data_dir: Path, *, run: str = "latest") -> list[SnsObservation
     その承認は現在価格の候補から外す（新しい掲載が優先。新しい方が確認待ちなら現在価格は空）。"""
     import json  # noqa: PLC0415
     from .engine import observation_from_dict  # noqa: PLC0415
-    from .resolve import _when  # noqa: PLC0415
+    from .resolve import order  # noqa: PLC0415
     data_dir = Path(data_dir)
     latest: dict[str, dict | None] = {}
     for path in sorted((data_dir / "approved").glob("*.jsonl")):
@@ -460,8 +460,8 @@ def load_approved(data_dir: Path, *, run: str = "latest") -> list[SnsObservation
     newest: dict[tuple, str] = {}
     for o in seen:
         if o.product_id and o.review != Review.REJECTED:
-            newest[k(o)] = max(newest.get(k(o), ""), _when(o))
-    out = [a for a in approved if not (newest.get(k(a), "") > _when(a))]
+            newest[k(o)] = max(newest.get(k(o), ("", "")), order(o))
+    out = [a for a in approved if not (newest.get(k(a), ("", "")) > order(a))]
     approved_keys = {(o.image_id, o.slot, str(o.price_kind), str(o.condition)) for o in approved}
     out += [o for o in seen if o.review == Review.AUTO
             and (o.image_id, o.slot, str(o.price_kind), str(o.condition)) not in approved_keys]

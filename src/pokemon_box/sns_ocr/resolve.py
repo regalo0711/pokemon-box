@@ -24,6 +24,12 @@ def _when(o: SnsObservation) -> str:
     return f"{o.pop_date}T00:00:00+09:00" if o.pop_date else ""
 
 
+def order(o: SnsObservation) -> tuple:
+    """新しさの順：投稿日時（無ければ POP 日付 00:00）、同じなら POP に書かれた日付が新しい方。
+    同じ時刻にまとめて投稿された複数日の POP で、古い日付の価格を選ばない。"""
+    return (_when(o), o.pop_date or "")
+
+
 def key(o: SnsObservation) -> tuple:
     return (o.shop_id, o.product_id, o.game_type, str(o.condition), str(o.price_kind), o.conditions_note)
 
@@ -42,14 +48,14 @@ def resolve(observations: list[SnsObservation], current: dict | None = None) -> 
             groups[key(o)].append(o)
     result = {}
     for k, group in groups.items():
-        group.sort(key=_when, reverse=True)
+        group.sort(key=order, reverse=True)
         newest = _when(group[0])
         prev = current.get(k)
         if prev and newest and newest < prev["when"]:
             for o in group:
                 o.review, o.review_reasons = Review.REJECTED, ["古いPOP（前回の有効価格より古い）"]
             continue
-        top = [o for o in group if _when(o) == newest]
+        top = [o for o in group if order(o) == order(group[0])]
         for o in group[len(top):]:
             o.review, o.review_reasons = Review.REJECTED, ["古いPOP（新しい掲載あり）"]
         prices = {o.price for o in top}

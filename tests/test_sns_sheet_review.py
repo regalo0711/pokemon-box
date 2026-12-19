@@ -207,20 +207,20 @@ class DecisionsTest(SheetBase):
                                              approved_path=tmp / "approved", master=MASTER, data_dir=tmp,
                                              now="2026-12-19T10:00:00")
         results = sr.outcomes(summary, errors)
-        self.assertEqual(results[a], "承認済み")
+        self.assertEqual(results[a], "商品を修正して反映済み")
         self.assertTrue(results[b].startswith("誤り：承認できない理由"))
         self.assertTrue(results[d].startswith("誤り：判定"))
         before = {rid: list(map(str, r.values())) for rid, (_, r) in self.rows_by_id().items()}
         self.assertEqual(sr.mark_applied(self.client, results), 3)
         after = self.rows_by_id()
-        self.assertEqual(after[a][1]["反映結果"], "承認済み")
+        self.assertEqual(after[a][1]["反映結果"], "商品を修正して反映済み")
         # 反映結果の列以外は変えない
         for rid, (_, r) in after.items():
             vals = [str(r[h]) for h in sr.REVIEW_HEADER if h != sr.RESULT_COLUMN]
             self.assertEqual(vals, [v for h, v in zip(sr.REVIEW_HEADER, before[rid]) if h != sr.RESULT_COLUMN])
         self.assertEqual(sr.mark_applied(self.client, results), 0)   # 同じ内容は書かない
         # 次の書き出し：反映済みは消え、誤りの行は記入ごと残る
-        decided = {rid for rid, v in summary["results"].items() if v in ("approved", "excluded")}
+        decided = {rid for rid, v in summary["results"].items() if v.startswith("approved") or v == "excluded"}
         sr.write_queue(self.client, self.obs, master=MASTER, decided_ids=decided)
         by = self.rows_by_id()
         self.assertNotIn(a, by)
@@ -276,7 +276,7 @@ class StaffOperationsTest(SheetBase):
         self.assertEqual(rows[-1][1]["確認ID"], a)                       # 確認待ちの後に並ぶ
         row = self.rows_by_id()[a][1]
         self.assertEqual((row["区分"], row["判定"], row["修正商品ID"], row["確認者"], row["反映結果"]),
-                         ("承認済み", "商品修正", "P001", "山田", "承認済み"))
+                         ("承認済み", "商品修正", "P001", "山田", "商品を修正して反映済み"))
         self.assertEqual([r["区分"] for _, r in rows[:-1]], ["確認待ち"] * 3)
         self.assertEqual([o.product_id for o in export.load_approved(self.tmp)], ["P001"])
         # 変化なしの再実行：判定を読まない（反映・保存・書き込みをしない）
