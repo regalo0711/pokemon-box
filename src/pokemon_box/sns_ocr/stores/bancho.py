@@ -19,7 +19,8 @@ TEXT_RED = [((0, 50, 50), (14, 255, 255)), ((160, 50, 50), (179, 255, 255))]   #
 
 class Parser:
     shop_id = "bancho"
-    version = "bancho-2"
+    version = "bancho-3"
+    identify_by = "image"     # 商品の特定は engine が認識辞書の参照画像で行う
     # 別商品どうしの対応点は最大42（実証、8枚・81枠）。同一商品の実測は無い（同じ商品が
     # 複数の画像に無いため）ので暫定値。別の日のPOPで再確認が必要。
     MIN_INLIERS = 60
@@ -44,10 +45,8 @@ class Parser:
             below = [] if mode == "special" else [rb for rb in rcells if self._under(yb, rb)]
             pkg = self._package(yb, ycells + rcells, H)
             vec = imaging.descriptor(imaging.crop(image, pkg)) if pkg[3] > 10 else None
-            pid, score, why = ctx.references.best(ctx.shop_id, vec, crop=imaging.crop(image, pkg), min_inliers=self.MIN_INLIERS) if vec is not None else ("", 0.0, "商品画像なし")
-            item = ctx.matcher.by_id.get(pid)
-            game = item.game_type if item else ("one_piece" if mode == "one_piece" else "pokemon")
-            ptype = item.product_type if item else ("special_set" if mode == "special" else "box")
+            game = "one_piece" if mode == "one_piece" else "pokemon"
+            ptype = "special_set" if mode == "special" else "box"
             slot = f"r{row}c{col}"
             prices = [("yellow", yb, ymask)] + [("red", rb, rmask) for rb in below[:1]]
             for colour, box, mask in prices:
@@ -56,16 +55,13 @@ class Parser:
                 reading = pricecell.read_cell(pricecell.text_mask(cell, bg))
                 cond, raw, kind, otype = self._condition(mode, colour, ptype)
                 obs = ctx.observation(
-                    slot=slot, row=row, col=col, product_id=pid, product_name=item.name if item else "",
+                    slot=slot, row=row, col=col,
                     raw_name="", game_type=game, product_type=otype or ptype, condition=cond, raw_condition=raw,
                     price=reading.price, price_text=reading.text, price_kind=kind,
                     availability=reading.availability, ocr_text=reading.text,
-                    confidence=min(reading.confidence, score if pid else 0.0),
-                    match_method="image" if pid else "none")
+                    confidence=reading.confidence, match_method="none")
                 if reading.reason:
                     obs.pend(reading.reason)
-                if not pid and reading.availability == Availability.AVAILABLE:
-                    obs.pend(f"商品を特定できない（{why}）")
                 result.observations.append(obs)
             result.vectors[slot] = vec
             result.crops[slot] = imaging.crop(image, pkg)

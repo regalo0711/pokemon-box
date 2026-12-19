@@ -33,7 +33,8 @@ def _ocr_box(image, box, *, lang="jpn", psm=7, scale=2.0):
 
 class Parser:
     shop_id = "maison"
-    version = "maison-2"
+    version = "maison-3"
+    identify_by = "name"      # 商品名（＋認識辞書の店舗別略称・OCR誤り）で engine が特定する
 
     def parse(self, image, ctx: Context) -> ParseResult:
         H, W = image.shape[:2]
@@ -110,26 +111,25 @@ class Parser:
             left = min([lb[0] for lb in labels if lb] + [first[0]])
             name_box = self._name_above(lines, first, left)
             raw_name = _nfkc(_ocr_box(image, name_box, psm=7)[0]) if name_box else ""
-            pid, method, why = ctx.matcher.match_name(raw_name, game="pokemon")
-            item = ctx.matcher.by_id.get(pid)
+            last = group[-1][0]
+            region_top = name_box[1] if name_box else first[1]
+            region = (int(left) - 4, region_top - 4, int(last[0] + last[2] - left) + 8,
+                      last[1] + last[3] - region_top + 8)
+            crop_key = f"{page or 'p'}-r{row}c{col}"
+            result.crops[crop_key] = imaging.crop(image, region)   # 確認画面用（商品名〜価格の部分）
             for (box, reading), lb in zip(group, labels):
                 label = _nfkc(_ocr_box(image, lb, psm=7)[0]) if lb else ""
                 cond = next((c for k, c in _LABEL.items() if k in label), Condition.UNKNOWN)
                 obs = ctx.observation(
                     slot=f"{page or 'p'}-r{row}c{col}", row=row, col=col, page=page, table_type=table,
-                    product_id=pid, product_name=item.name if item else "", raw_name=raw_name,
-                    game_type=item.game_type if item else "pokemon",
-                    product_type=item.product_type if item else "box",
+                    raw_name=raw_name, game_type="pokemon", product_type="box",
                     condition=cond, raw_condition=label, price=reading.price, price_text=reading.text,
                     price_kind=kind, conditions_note=note,
                     availability=reading.availability if reading.price is not None else Availability.UNDETERMINED,
                     ocr_text=reading.text,
-                    confidence=min(reading.confidence, {"name": 0.95, "alias": 0.85}.get(method, 0.0)),
-                    match_method=method, pop_date=result.pop_date)
+                    confidence=reading.confidence, match_method="none", pop_date=result.pop_date)
                 if reading.reason:
                     obs.pend(reading.reason)
-                if not pid:
-                    obs.pend(f"商品を特定できない（{why}：{raw_name}）")
                 result.observations.append(obs)
         return result
 

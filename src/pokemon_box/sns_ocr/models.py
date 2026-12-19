@@ -54,13 +54,19 @@ class SnsObservation:
     table_type: str = ""
     ocr_text: str = ""            # OCR 認識結果（価格・商品名など、そのまま）
     confidence: float = 0.0       # 0〜1（商品照合と価格認識の低い方）
-    match_method: str = ""        # name | alias | image | template | none
+    match_method: str = ""        # name | alias | dictionary | image | excluded | none
+    candidates: str = ""          # 商品マスタの候補「商品ID:根拠値|…」（確認画面に出す）
+    crop_path: str = ""           # 該当部分の切り出し画像（非公開フォルダ内の相対パス）
+    post_text: str = ""           # 投稿本文（手動投入）
+    engine_version: str = ""      # 読み取り（Parser）の版
+    dictionary_version: str = ""  # 照合に使った認識辞書の版（店舗別ダイジェスト）
     review: Review = Review.PENDING
     review_reasons: list = field(default_factory=list)
     fetched_at: str = ""          # 処理日時（ISO）
 
     def pend(self, reason: str) -> None:
-        self.review = Review.PENDING
+        if self.review != Review.REJECTED:      # 不採用（古いPOP・対象外）は確認待ちに戻さない
+            self.review = Review.PENDING
         if reason not in self.review_reasons:
             self.review_reasons.append(reason)
 

@@ -303,22 +303,35 @@ def text_lines(mask, *, join: int, min_h: int, max_h: int, min_w: int) -> list[t
 
 
 
+_FEATURES: dict = {}
+
+
+def _orb_features(img, features: int):
+    """ORB の特徴点（画像の内容のハッシュでキャッシュ：参照画像を毎回計算し直さない）。"""
+    cv2, np = _cv()
+    key = (hashlib.blake2b(img.tobytes(), digest_size=16).hexdigest(), img.shape, features)
+    if key in _FEATURES:
+        return _FEATURES[key]
+    g = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
+    scale = 320 / max(g.shape[:2])
+    g = cv2.resize(g, None, fx=scale, fy=scale,
+                   interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_CUBIC)
+    kps, des = cv2.ORB_create(features).detectAndCompute(g, None)
+    if len(_FEATURES) > 5000:
+        _FEATURES.clear()
+    _FEATURES[key] = (kps, des)
+    return kps, des
+
+
 def local_match(a, b, *, features: int = 800) -> int:
     """2枚の商品画像の局所特徴（ORB）の一致数のうち、同じ平面上の対応（ホモグラフィ）として
     幾何学的に整合するもの（RANSAC の内点）の数。別の商品なら小さい。"""
     cv2, np = _cv()
-    def prep(img):
-        g = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
-        scale = 320 / max(g.shape[:2])
-        return cv2.resize(g, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale < 1 else \
-            cv2.resize(g, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
-    orb = cv2.ORB_create(features)
-    ka, da = orb.detectAndCompute(prep(a), None)
-    kb, db = orb.detectAndCompute(prep(b), None)
+    ka, da = _orb_features(a, features)
+    kb, db = _orb_features(b, features)
     if da is None or db is None or len(ka) < 8 or len(kb) < 8:
         return 0
-    matcher = cv2.BFMatcher(cv2.NORM_HAMMING)
-    pairs = matcher.knnMatch(da, db, k=2)
+    pairs = cv2.BFMatcher(cv2.NORM_HAMMING).knnMatch(da, db, k=2)
     good = [m for m, *rest in pairs if rest and m.distance < 0.8 * rest[0].distance]
     if len(good) < 8:
         return 0

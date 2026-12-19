@@ -17,11 +17,18 @@ src/pokemon_box/sns_ocr/
   matching.py    既存の商品マスタとの照合（名称・別名）、承認済み参照画像による照合
   safety.py      安全装置（確認待ちの判定）
   resolve.py     有効価格の決定（最高値ではなく新しい掲載を優先、同日の矛盾は確認待ち）
-  engine.py      店舗単位の処理（キャッシュ・重複画像・画像ごとの失敗の分離・時間上限）
+  engine.py      店舗単位の処理：読み取り（キャッシュ）→ 商品の特定（認識辞書）→ 投稿情報 → 安全装置
+  ledger.py      処理済み台帳（画像ハッシュ・投稿ID・読み取りの版・状態・試行回数）
+  dictionary.py  認識辞書（承認済み参照画像・店舗別の略称・OCR誤り・対象外・POPテンプレート、版と取り消し）
+  bootstrap.py   正解データ（目視確認）からの初期登録（確認済みの行だけ）
+  posts.py       投稿URL・本文・日時の手動入力と、本文からの状態・買取条件の抽出
+  review.py      確認・承認（review.csv と切り出し画像つきの review.html、判定の取り込み）
+  export.py      承認済みだけを既存の共通形式（PriceRecord・原データCSV・価格履歴の行）へ
+  run.py         受け取りフォルダの一括処理
   registry.py    店舗 Parser の登録
   evaluate.py    正解データとの照合（実証試験）
-  stores/        店舗固有の処理（daruma_nagano.py / bancho.py / maison.py）
-tests/test_sns_ocr.py   試験（標準ライブラリのみの試験＋合成画像による異常系）
+  stores/        店舗固有の読み取り（daruma_nagano.py / bancho.py / maison.py）
+tests/test_sns_ocr.py ほか test_sns_{ledger,dictionary,review,posts,export}.py
 ```
 
 ### 新しいSNS店舗の追加
@@ -80,19 +87,50 @@ tests/test_sns_ocr.py   試験（標準ライブラリのみの試験＋合成�
 - 番長は承認済み参照画像が登録されるまで全件確認待ち（設計どおり）。
 - 処理時間は本機（Apple シリコン Mac）で、1回の全画像処理の実測。
 
-## 実行方法（手動）
+## 第2段階：日々の運用の流れ（すべてローカル。正式シートには書かない）
 
-OpenCV・NumPy・Tesseract（jpn・eng）が必要（標準ライブラリだけの既存処理には不要）。
+OpenCV・NumPy・Tesseract（jpn・eng）が必要。`PYTHONPATH=src:.`、データは非公開フォルダに置く
+（辞書はリポジトリ内への保存を拒否する）。
+
+1. 画像を `<受け取り>/<店舗ID>/` に保存。投稿の URL・本文・日時は
+   `python -m pokemon_box.sns_ocr.posts add --dir <受け取り>/<店舗ID> --image <画像> --url <投稿URL> --posted-at "2026-12-19 12:40" --text-file <本文>`
+2. `python -m pokemon_box.sns_ocr.run --inbox <受け取り> --data <データ> --master <商品マスタCSV>`
+   （読み取り済みの画像は読み直さない。失敗は最大3回まで自動で再試行、それ以上は `--retry-failed`）
+3. `python -m pokemon_box.sns_ocr.review export --data <データ> --run latest --out <確認> --master <商品マスタCSV>`
+   → review.html で切り出し画像と見比べ、review.csv の「判定」（承認／商品修正／価格修正／状態修正／対象外／保留）と「確認者」を記入
+4. `python -m pokemon_box.sns_ocr.review apply --data <データ> --csv <確認>/review.csv --master <商品マスタCSV>`
+   → 承認した商品の特定（参照画像・略称・OCR誤り・対象外）は認識辞書に入り、次回から自動で使う。
+   **承認した価格はその POP だけのもの**で、次の POP には使い回さない
+5. `python -m pokemon_box.sns_ocr.export --data <データ> --out <CSV>` → 承認済み・状態確定・24時間以内だけを
+   既存の原データ形式で書き出す（期限切れ・店頭限定・カートンは履歴用 CSV のみ）
+
+### 処理済みデータの管理
+
+- 画像の sha256 ごとに台帳へ記録。同じ画像は2度読まない（読み取り結果は `parsed/<sha>.<版>.json`）。
+  再圧縮・別名の同じ画像は知覚ハッシュで重複として除く。
+- 認識辞書を更新しても OCR はやり直さず、商品の特定だけを毎回やり直す（結果の各行に辞書の版を記録）。
+  読み取りの版（Parser の version）を上げたときだけ読み直す。
+- 時間上限で止まった分は次回続きから。誤った辞書項目は `revoke` で取り消し、取り消した項目は照合に使わない。
+
+### 第2段階の評価（調整用の画像だけで辞書を作り、未使用の画像で評価）
+
+| 店舗 | 未使用画像の商品特定（辞書前→後） | 登録済み画像 | 誤った自動採用 | 処理時間（初回→キャッシュ） |
+|---|---|---|---|---|
+| だるま長野 | 0/33 → 31/33 | 33/33 | 0 | 13秒 → 2秒 |
+| 番長 | 0/106 → 0/106（未使用画像に登録商品が無い） | 0/28 → 28/28 | 0 | 27秒 → 3秒 |
+| メゾン | 54/66 → 54/66 | 32/35 → 34/35 | 0 | 39秒 → 0.4秒 |
+
+番長は8枚の間で同じ商品が無いため、未使用画像での改善は別の日の POP で確認する必要がある。
+
+## 実証試験の実行
 
 ```
-SNS_OCR_TESSERACT=<tesseract> TESSDATA_PREFIX=<tessdata> PYTHONPATH=src \
+SNS_OCR_TESSERACT=<tesseract> TESSDATA_PREFIX=<tessdata> PYTHONPATH=src:. \
   python -m pokemon_box.sns_ocr.evaluate --private <非公開フォルダ> --out <結果フォルダ>
 ```
 
 ## 未実装・次の工程
 
-- 確認待ちの一覧と承認の画面（承認した商品画像だけを参照画像に登録する流れ）
-- X 投稿本文（状態・日付・投稿日時・投稿ID）の取り込み（当面は手動投入）
-- 商品名の OCR 誤り（濁点・半濁点など）への対応（あいまい一致は確認待ちの候補提示のみ）
-- 価格履歴・シートへの反映（現状は CSV 出力まで。正式シートには書かない）
+- 価格履歴・シートへの反映（現状は CSV 出力まで。正式シートには書かない。検証用シートでの確認は別途承認）
+- 基準ショップ・当店価格・ランキング・価格内訳メモ（シートの数式・GAS 側）との結合確認
 - GitHub Actions への組み込み（7店舗の一括実行、キャッシュ、時間上限、店舗ごとの失敗分離）

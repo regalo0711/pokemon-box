@@ -37,7 +37,8 @@ def flatten_background(crop):
 
 class Parser:
     shop_id = "daruma_nagano"
-    version = "daruma-3"
+    version = "daruma-4"
+    identify_by = "image"
     # ワンピースのパックは共通の意匠（ロゴ・枠）が多く、別商品でも対応点が最大237（実証）。
     # 同一商品は288以上。余裕を取り 260 未満は同一商品とみなさない。
     MIN_INLIERS = 260
@@ -82,23 +83,18 @@ class Parser:
             pkg = (int(cx - pitch * 0.42), top, int(pitch * 0.84), max(10, y - int(h * 1.0) - top))
             crop = flatten_background(imaging.crop(image, pkg))
             vec = imaging.descriptor(crop)
-            pid, score, why = ctx.references.best(ctx.shop_id, vec, crop=crop, min_inliers=self.MIN_INLIERS)
-            item = ctx.matcher.by_id.get(pid)
             reading = reading_of[(x, y, w, h)]
             slot = f"r{row}c{col}"
             obs = ctx.observation(
-                slot=slot, row=row, col=col, product_id=pid, product_name=item.name if item else "",
-                game_type=item.game_type if item else ("pokemon" if rows >= 3 else "one_piece"),
-                product_type=item.product_type if item else "box",
+                slot=slot, row=row, col=col,
+                game_type="pokemon" if rows >= 3 else "one_piece", product_type="box",
                 condition=hint, raw_condition=ctx.meta.get("condition_text", ""),
                 price=reading.price, price_text=reading.text, price_kind=PriceKind.NORMAL,
                 availability=reading.availability, ocr_text=reading.text,
-                confidence=min(reading.confidence, score if pid else 0.0),
-                match_method="image" if pid else "none", pop_date=ctx.meta.get("pop_date", ""))
+                confidence=reading.confidence, match_method="none", pop_date=ctx.meta.get("pop_date", ""),
+                conditions_note=ctx.meta.get("conditions_note", ""))
             if reading.reason:
                 obs.pend(reading.reason)
-            if not pid and reading.availability == Availability.AVAILABLE:
-                obs.pend(f"商品を特定できない（{why}）")
             result.observations.append(obs)
             result.vectors[slot] = vec
             result.crops[slot] = crop

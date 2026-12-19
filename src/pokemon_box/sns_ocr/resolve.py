@@ -2,12 +2,26 @@
 優先し、同じ日の矛盾は訂正関係が分からない限り確認待ちにする。古いPOPは新しい価格を
 上書きしない。"""
 from collections import defaultdict
+from datetime import datetime, timedelta, timezone
 
 from .models import Review, SnsObservation
 
 
+JST = timezone(timedelta(hours=9))
+
+
 def _when(o: SnsObservation) -> str:
-    return o.posted_at or o.pop_date or ""
+    """比較用の時刻（日本時間の ISO にそろえる。時差の違う表記を文字列のまま比べない）。
+    投稿日時が無いときは POP の日付の 12:00（export と同じ扱い）。"""
+    if o.posted_at:
+        try:
+            value = datetime.fromisoformat(o.posted_at.replace("Z", "+00:00"))
+            if value.tzinfo is None:
+                value = value.replace(tzinfo=JST)
+            return value.astimezone(JST).isoformat(timespec="seconds")
+        except ValueError:
+            return ""
+    return f"{o.pop_date}T12:00:00+09:00" if o.pop_date else ""
 
 
 def key(o: SnsObservation) -> tuple:

@@ -3,6 +3,7 @@
 確証がない紐付けはしない：完全一致（正規化名・別名）→ 一意な緩い一致の順に試し、候補が
 複数・類似品（DX・ハイクラス等）の取り違えの恐れがあれば照合しない（確認待ち）。"""
 import csv
+import difflib
 import json
 import re
 from dataclasses import dataclass
@@ -47,13 +48,28 @@ def load_master(path) -> list[MasterItem]:
     return items
 
 
+_TRAILING_CUT = re.compile(r"[…‥・.。\s]+$")
+
+
+def label_key(text: str) -> str:
+    """認識辞書（店舗別の略称・OCR誤り・対象外）の照合キー。normalize_name に加え、空白を除き
+    （OCR は空白を落とす）、POP の省略記号（…）・末尾の「.」「・」を除く。"""
+    value = re.sub(r"\s+", "", normalize_name(text or ""))
+    return _TRAILING_CUT.sub("", value)
+
+
 def _variant_words(text: str) -> set:
     return {m.group(0).lower() for m in _VARIANT.finditer(text or "")}
 
 
 class Matcher:
-    def __init__(self, items: list[MasterItem]):
+    """aliases: 認識辞書の承認済み {照合キー: 商品ID}（店舗別略称・OCR誤り）。
+    excluded: 認識辞書の対象外 {照合キー: 理由}（例 メゾンの9種まとめ商品）。"""
+
+    def __init__(self, items: list[MasterItem], *, aliases: dict | None = None, excluded: dict | None = None):
         self.items = items
+        self.aliases = {label_key(k): v for k, v in (aliases or {}).items() if label_key(k)}
+        self.excluded = {label_key(k): v for k, v in (excluded or {}).items() if label_key(k)}
         self.exact: dict[str, set] = {}
         self.loose: dict[str, set] = {}
         for it in items:
@@ -68,6 +84,16 @@ class Matcher:
         """(product_id, 方法, 理由)。照合できなければ ("", "none", 理由)。"""
         if not raw or len(normalize_name(raw)) < 2:
             return "", "none", "商品名なし"
+        key = label_key(raw)
+        if key in self.excluded:
+            return "", "excluded", self.excluded[key] or "対象外"
+        pid = self.aliases.get(key)
+        if pid:
+            item = self.by_id.get(pid)
+            if item is None:
+                return "", "none", f"認識辞書の商品IDが商品マスタに無い（{pid}）"
+            if not game or item.game_type == game:
+                return pid, "dictionary", ""
         for method, table, key in (("name", self.exact, normalize_name(raw)),
                                    ("alias", self.loose, loose_match_key(raw))):
             ids = {i for i in table.get(key, set()) if not game or self.by_id[i].game_type == game} if key else set()
@@ -80,6 +106,24 @@ class Matcher:
             if len(ids) > 1:
                 return "", "none", f"候補が複数（{len(ids)}件）"
         return "", "none", "商品マスタに該当なし"
+
+    def candidates_for_name(self, raw: str, k: int = 3) -> list[tuple[str, float]]:
+        """確認画面に出す候補（商品ID, 類似度）。表示専用で、自動の紐付けには使わない。"""
+        key = label_key(raw)
+        if not key:
+            return []
+        best: dict[str, float] = {}
+        labels = [(it.product_id, label) for it in self.items for label in (it.name, *it.aliases)]
+        labels += [(pid, label) for label, pid in self.aliases.items()]
+        for pid, label in labels:
+            other = label_key(label)
+            if not other:
+                continue
+            score = difflib.SequenceMatcher(None, key, other).ratio()
+            if score > best.get(pid, -1.0):
+                best[pid] = score
+        ranked = sorted(best.items(), key=lambda kv: (-kv[1], kv[0]))[:k]
+        return [(pid, round(score, 3)) for pid, score in ranked]
 
 
 class ReferenceIndex:
@@ -108,6 +152,22 @@ class ReferenceIndex:
         if self.path:
             data = [{k: v for k, v in e.items() if k != "crop"} for e in self.entries]
             Path(self.path).write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+    def candidates(self, shop_id: str, vector, k: int = 3) -> list[tuple[str, float]]:
+        """全体の特徴量の類似度が高い商品（商品ID, 類似度）。確認画面の候補表示専用（自動採用には
+        best() の局所特徴の確認が必要）。"""
+        if vector is None:
+            return []
+        v = [float(x) for x in vector]
+        best: dict[str, float] = {}
+        for e in self.entries:
+            if e["shop_id"] != shop_id:
+                continue
+            s = sum(a * b for a, b in zip(v, e["vector"]))
+            if s > best.get(e["product_id"], float("-inf")):
+                best[e["product_id"]] = s
+        ranked = sorted(best.items(), key=lambda kv: (-kv[1], kv[0]))[:k]
+        return [(pid, round(score, 4)) for pid, score in ranked]
 
     def best(self, shop_id: str, vector, *, crop=None, shortlist: int = 12, min_inliers: int | None = None):
         """(product_id, 信頼度0〜1, 理由)。確かめられなければ ("", 値, 理由)。"""
