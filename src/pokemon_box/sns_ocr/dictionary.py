@@ -203,6 +203,26 @@ class Dictionary:
         return [e for e in self._entries if e["shop_id"] == shop_id and e["status"] == "approved"
                 and e["kind"] in kinds]
 
+    def _active_labels(self, shop_id, *kinds):
+        """承認済みの表記エントリ（略称・OCR誤り・対象外）。ただし同じ表記→同じ商品（対象外は同じ表記）の
+        エントリが取り消された場合、その取り消しより前に登録された同じ内容のエントリも使わない
+        （出典違いで同じ表記が複数登録されていても、1件の取り消しで表記ごと無効にする）。
+        取り消しの後に改めて承認された登録は有効。"""
+        kinds_group = {"alias": "label", "ocr_correction": "label", "excluded": "excluded"}
+        revoked: dict[tuple, int] = {}
+        for e in self._entries:
+            if e["shop_id"] == shop_id and e["status"] == "revoked" and e["kind"] in kinds:
+                key = (kinds_group[e["kind"]], e.get("label_key", ""), e.get("product_id", ""))
+                at = int(e.get("version_revoked") or 10 ** 9)   # 版の記録が無い古い取り消しは全てに効かせる
+                revoked[key] = max(revoked.get(key, 0), at)
+        out = []
+        for e in self._approved(shop_id, *kinds):
+            key = (kinds_group[e["kind"]], e.get("label_key", ""), e.get("product_id", ""))
+            if key in revoked and int(e.get("version_added") or 0) <= revoked[key]:
+                continue
+            out.append(e)
+        return out
+
     def references(self, shop_id) -> ReferenceIndex:
         """承認済みの参照画像だけ（切り出し画像を読み込む）。"""
         refs = ReferenceIndex()
@@ -220,7 +240,7 @@ class Dictionary:
         """{照合キー: 商品ID}。同じ表記が別々の商品に登録されていれば、その表記は使わない（確認待ち）。"""
         out: dict[str, str] = {}
         conflict = set()
-        for e in self._approved(shop_id, "alias", "ocr_correction"):
+        for e in self._active_labels(shop_id, "alias", "ocr_correction"):
             key = e["label_key"]
             if key in out and out[key] != e["product_id"]:
                 conflict.add(key)
@@ -229,7 +249,7 @@ class Dictionary:
         return {k: v for k, v in out.items() if k not in conflict and k not in excluded}
 
     def excluded(self, shop_id) -> dict:
-        return {e["label_key"]: e.get("reason", "") or "対象外" for e in self._approved(shop_id, "excluded")}
+        return {e["label_key"]: e.get("reason", "") or "対象外" for e in self._active_labels(shop_id, "excluded")}
 
     def templates(self, shop_id) -> list[dict]:
         return [dict(e) for e in self._approved(shop_id, "template")]

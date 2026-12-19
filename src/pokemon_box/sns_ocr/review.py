@@ -160,6 +160,42 @@ def csv_safe(value):
     return value
 
 
+def queue_items(observations, *, include_auto: bool = False, skip_ids=None) -> list[tuple]:
+    """確認に並べる (確認ID, 観測) を、確認待ち→店舗→画像→位置の順で返す（CSV・シート共通）。"""
+    wanted = (Review.PENDING, Review.AUTO) if include_auto else (Review.PENDING,)
+    ids = assign_ids(observations)
+    order = sorted(ids.items(), key=lambda kv: queue_sort_key(kv[0], kv[1]))
+    return [(rid, o) for rid, o in order if o.review in wanted and rid not in (skip_ids or ())]
+
+
+def queue_sort_key(rid: str, o: SnsObservation) -> tuple:
+    return (o.review != Review.PENDING, o.shop_id, o.image_name, o.row, o.col, rid)
+
+
+def queue_row(rid: str, o: SnsObservation, *, master: dict, labels: dict, crop: str = "") -> dict:
+    """確認の1行（列は HEADER。担当者の記入欄は空）。CSV とシートで同じ行を使う。"""
+    return {
+        "確認ID": rid,
+        "区分": "確認待ち" if o.review == Review.PENDING else "自動採用",
+        "店舗": labels.get(o.shop_id, o.shop_id),
+        "画像": o.image_name,
+        "位置": o.slot,
+        "切り出し画像": crop,
+        "認識した商品名": o.raw_name,
+        "商品ID": o.product_id,
+        "商品名（マスタ）": master.get(o.product_id, o.product_name) if o.product_id else "",
+        "候補（マスタ）": _candidates_cell(o.candidates, master),
+        "状態": CONDITION_LABEL.get(o.condition, str(o.condition)),
+        "認識価格": _price_cell(o),
+        "価格区分": PRICE_KIND_LABEL.get(o.price_kind, str(o.price_kind)),
+        "買取条件": o.conditions_note,
+        "投稿日時": o.posted_at,
+        "POP日付": o.pop_date,
+        "確認が必要な理由": "／".join(o.review_reasons),
+        **{c: "" for c in OPERATOR_COLUMNS},
+    }
+
+
 def export_queue(observations, *, data_dir: Path, out_dir: Path, master: dict,
                  shop_labels: dict | None = None, include_auto: bool = False,
                  meta: dict | None = None, skip_ids: set | None = None) -> tuple[Path, Path]:
@@ -169,13 +205,7 @@ def export_queue(observations, *, data_dir: Path, out_dir: Path, master: dict,
     out_dir.mkdir(parents=True, exist_ok=True)
     crops_dir = out_dir / "crops"
     rows = []
-    wanted = (Review.PENDING, Review.AUTO) if include_auto else (Review.PENDING,)
-    ids = assign_ids(observations)
-    order = sorted(ids.items(), key=lambda kv: (kv[1].review != Review.PENDING, kv[1].shop_id,
-                                                kv[1].image_name, kv[1].row, kv[1].col, kv[0]))
-    for rid, o in order:
-        if o.review not in wanted or rid in (skip_ids or ()):
-            continue
+    for rid, o in queue_items(observations, include_auto=include_auto, skip_ids=skip_ids):
         crop_rel = ""
         if o.crop_path:
             src = data_dir / o.crop_path
@@ -184,26 +214,7 @@ def export_queue(observations, *, data_dir: Path, out_dir: Path, master: dict,
                 dst = crops_dir / f"{_safe_name(rid)}{src.suffix or '.png'}"
                 shutil.copy2(src, dst)
                 crop_rel = dst.relative_to(out_dir).as_posix()
-        rows.append({
-            "確認ID": rid,
-            "区分": "確認待ち" if o.review == Review.PENDING else "自動採用",
-            "店舗": labels.get(o.shop_id, o.shop_id),
-            "画像": o.image_name,
-            "位置": o.slot,
-            "切り出し画像": crop_rel,
-            "認識した商品名": o.raw_name,
-            "商品ID": o.product_id,
-            "商品名（マスタ）": master.get(o.product_id, o.product_name) if o.product_id else "",
-            "候補（マスタ）": _candidates_cell(o.candidates, master),
-            "状態": CONDITION_LABEL.get(o.condition, str(o.condition)),
-            "認識価格": _price_cell(o),
-            "価格区分": PRICE_KIND_LABEL.get(o.price_kind, str(o.price_kind)),
-            "買取条件": o.conditions_note,
-            "投稿日時": o.posted_at,
-            "POP日付": o.pop_date,
-            "確認が必要な理由": "／".join(o.review_reasons),
-            **{c: "" for c in OPERATOR_COLUMNS},
-        })
+        rows.append(queue_row(rid, o, master=master, labels=labels, crop=crop_rel))
     csv_path = out_dir / "review.csv"
     with csv_path.open("w", encoding="utf-8-sig", newline="") as f:
         w = csv.DictWriter(f, fieldnames=HEADER)
@@ -292,17 +303,38 @@ def _read_csv(path: Path) -> list[dict]:
     return list(csv.DictReader(text.splitlines()))
 
 
-def load_decisions(csv_path, *, master_ids: set, known_ids: set | None = None) -> tuple[list, list]:
-    """記入済みの行を検証して Decision にする。誤りのある行は適用しない（errors に理由）。"""
+class RowError(str):
+    """検証の誤り（文字列としては従来どおり「N行目（確認ID）: 理由」）。行番号と確認IDも持つ。"""
+    line: int = 0
+    review_id: str = ""
+    message: str = ""
+
+    @classmethod
+    def make(cls, line: int, review_id: str, message: str) -> "RowError":
+        err = cls(f"{line}行目（{review_id or '確認IDなし'}）: {message}")
+        err.line, err.review_id, err.message = line, review_id, message
+        return err
+
+
+def _cell_text(value) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    return str(value).strip()
+
+
+def validate_rows(rows, *, master_ids: set, known_ids: set | None = None) -> tuple[list, list]:
+    """(行番号, {列名: 値}) の並びを検証して Decision にする（CSV・シート共通）。
+    判定が空の行は読み飛ばす。誤りのある行は適用しない（errors に RowError）。"""
     decisions, errors = [], []
     seen = set()
-    for i, r in enumerate(_read_csv(Path(csv_path)), start=2):
-        get = lambda k: (r.get(k) or "").strip()  # noqa: E731
+    for i, r in rows:
+        get = lambda k: _cell_text(r.get(k))  # noqa: E731
         action = get("判定")
         if not action:
             continue
         rid = get("確認ID")
-        where = f"{i}行目（{rid or '確認IDなし'}）"
         errs = []
         if action not in ACTIONS:
             errs.append(f"判定「{action}」は使えない（{'／'.join(ACTIONS)}）")
@@ -337,10 +369,16 @@ def load_decisions(csv_path, *, master_ids: set, known_ids: set | None = None) -
         if rid:
             seen.add(rid)
         if errs:
-            errors.append(f"{where}: " + "、".join(errs))
+            errors.append(RowError.make(i, rid, "、".join(errs)))
             continue
         decisions.append(Decision(rid, action, get("確認者"), pid, price, cond, get("メモ"), i))
     return decisions, errors
+
+
+def load_decisions(csv_path, *, master_ids: set, known_ids: set | None = None) -> tuple[list, list]:
+    """記入済みの行を検証して Decision にする。誤りのある行は適用しない（errors に理由）。"""
+    rows = enumerate(_read_csv(Path(csv_path)), start=2)
+    return validate_rows(rows, master_ids=master_ids, known_ids=known_ids)
 
 
 # ---------------------------------------------------------------- 反映
@@ -426,28 +464,30 @@ def apply_decisions(decisions, observations_by_id: dict, *, dictionary, approved
     state = _read_log(log_path)
     now = now or datetime.now().isoformat(timespec="seconds")
     summary = {"approved": 0, "excluded": 0, "held": 0, "skipped": 0, "revoked": 0,
-               "references": 0, "aliases": 0, "errors": []}
+               "references": 0, "aliases": 0, "errors": [], "results": {}}
     dict_changed = False
     for d in decisions:
         o = observations_by_id.get(d.review_id)
         if o is None:
-            summary["errors"].append(f"{d.review_id}: 確認IDが処理結果に無い")
+            _fail(summary, d.review_id, "確認IDが処理結果に無い")
             continue
         prev = state.get(d.review_id)
         if prev and prev["digest"] == d.digest:
             summary["skipped"] += 1
+            summary["results"][d.review_id] = _OUTCOME.get(prev["action"], "held")
             continue
         if d.action == HOLD and not prev:
             summary["held"] += 1
+            summary["results"][d.review_id] = "held"
             continue
         approved = None
         if d.action in APPROVING and o.review == Review.REJECTED:
-            summary["errors"].append(f"{d.review_id}: 不採用の観測（{'／'.join(o.review_reasons)}）は承認できない")
+            _fail(summary, d.review_id, f"不採用の観測（{'／'.join(o.review_reasons)}）は承認できない")
             continue
         if d.action in APPROVING:
             approved, why = build_approved(o, d, master)
             if approved is None:
-                summary["errors"].append(f"{d.review_id}: {why}")
+                _fail(summary, d.review_id, why)
                 continue
         # 判定の変更：前回の辞書登録を取り消し、前回の承認は撤回を記録する
         if prev:
@@ -477,6 +517,7 @@ def apply_decisions(decisions, observations_by_id: dict, *, dictionary, approved
         else:
             summary["held"] += 1
         dict_changed = dict_changed or bool(entry_ids)
+        summary["results"][d.review_id] = _OUTCOME.get(d.action, "held")
         _append_jsonl(log_path, {"review_id": d.review_id, "digest": d.digest, "action": d.action,
                                  "reviewer": d.reviewer, "entry_ids": entry_ids, "applied_at": now})
         state[d.review_id] = {"digest": d.digest, "action": d.action, "entry_ids": entry_ids}
@@ -484,6 +525,15 @@ def apply_decisions(decisions, observations_by_id: dict, *, dictionary, approved
         dictionary.save()
     summary["dictionary_version"] = str(getattr(dictionary, "version", ""))
     return summary
+
+
+_OUTCOME = {APPROVE: "approved", FIX_PRODUCT: "approved", FIX_PRICE: "approved", FIX_CONDITION: "approved",
+            EXCLUDE: "excluded", HOLD: "held"}
+
+
+def _fail(summary: dict, rid: str, message: str) -> None:
+    summary["errors"].append(f"{rid}: {message}")
+    summary["results"][rid] = "error:" + message
 
 
 def alias_conflict(label: str, product_id: str, master: dict | None) -> str:
@@ -601,6 +651,7 @@ def main(argv=None) -> int:
     summary = apply_decisions(decisions, by_id, dictionary=_open_dictionary(args.data),
                               approved_path=args.data / "approved", master=master, data_dir=args.data)
     errors += summary.pop("errors")
+    summary.pop("results", None)
     print(json.dumps(summary, ensure_ascii=False))
     for err in errors:
         print("誤り:", err, file=sys.stderr)

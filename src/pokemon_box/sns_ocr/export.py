@@ -30,9 +30,14 @@
 
 * 商品名は商品マスタの正規化名。既存の比較は ``export.product_id(game, kind, 正規化名)`` を商品ID
   とするので、観測の ``product_id`` がこれと一致することを確認する（一致しなければ出力しない）。
-  ``master_names``（商品ID → 正規化名）を渡せば、それを正とする。
+  ``master_names``（商品ID → 正規化名）を渡せば、それを正とする。商品マスタの表示名（商品名）は
+  正規化名と違うことがある（例 表示「MEGAドリームex」・正規化名「メガドリームex」、ワンピースの
+  「ROMANCE DAWN【OP-01】」・正規化名「op-01」）。表示名から商品IDを作り直すと一致しないので、
+  ``master_names_from_rows``（シートの行。正規化名の列）または ``master_names_from_lookup``
+  （master_lookup.csv。商品名・別名・【型番】のうち商品IDに一致する名前）で正規化名を得る。
+* 対象外（認識辞書の excluded。例 メゾンの9種まとめ）と照合された観測は出力しない。
 * 取得日時（fetched_at）は投稿日時（``posted_at``、時差なしは JST とみなす）。無ければ
-  POP 記載日（``pop_date``）の 12:00 JST とする（POP には時刻が無いため、日中の代表時刻）。
+  POP 記載日（``pop_date``）の 00:00 JST とする（時刻が無いので、有効期限が長くならない側に倒す）。
 * 取得元URL は投稿URL。無ければ ``sns-pop:<image_id>#<slot>``。
 * SNS 価格の有効期限 ``SNS_TTL`` = 24時間。期限切れは履歴に残すが、現在価格（current）には入れない。
 * current は 店舗×商品×価格列 ごとに1件。複数あれば最も新しいもの（最高値ではない）。
@@ -42,6 +47,7 @@
 from __future__ import annotations
 
 import csv
+import re
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
@@ -59,7 +65,7 @@ from .models import Availability, PriceKind, Review, SnsObservation
 
 JST = timezone(timedelta(hours=9))
 SNS_TTL = timedelta(hours=24)
-POP_DATE_TIME = time(12, 0)          # POP 記載日だけのときの代表時刻（JST）
+POP_DATE_TIME = time(0, 0)           # POP 記載日だけのときは 00:00 JST から数える（期限を延ばさない）
 FUTURE_TOLERANCE = timedelta(hours=1)
 COMPARABLE_KINDS = (PriceKind.NORMAL, PriceKind.PICKUP)
 
@@ -91,6 +97,7 @@ FUTURE = "日時が未来"
 OVER_CAP = "安全上限以上の価格"
 UNKNOWN_SHOP = "未登録の店舗"
 UNSUPPORTED = "比較対象外の商品区分"
+EXCLUDED_ITEM = "対象外の商品（認識辞書の対象外。商品マスタに追加しない）"
 STORE_ONLY = "店頭限定価格（通常価格と混ぜない。履歴のみ）"
 CARTON_KIND = "カートン価格（BOX価格と混ぜない。履歴のみ）"
 EXPIRED = "期限切れ（24時間超。履歴のみ）"
@@ -105,7 +112,7 @@ class _Item:
 
 
 def fetched_at_of(obs: SnsObservation) -> datetime | None:
-    """投稿日時（時差なしは JST）、無ければ POP 記載日の 12:00 JST。"""
+    """投稿日時（時差なしは JST）、無ければ POP 記載日の 00:00 JST。"""
     for text, is_date in ((obs.posted_at, False), (obs.pop_date, True)):
         text = (text or "").strip()
         if not text:
@@ -136,6 +143,63 @@ def master_names_from_rows(master_rows: list[list[object]]) -> dict[str, str]:
     return out
 
 
+_ALIAS_SPLIT = re.compile(r"[\n、,／/|｜]")
+_CODE = re.compile(r"[【\[［]([^】\]］]+)[】\]］]")
+
+
+def _name_candidates(row: dict) -> list[str]:
+    """商品IDの元になった正規化名の候補（正規化名の列・商品名・別名・【型番】の順）。"""
+    names = [row.get("正規化名") or "", row.get("商品名") or ""]
+    names += [a.strip() for a in _ALIAS_SPLIT.split(row.get("別名・表記揺れ") or "") if a.strip()]
+    names += [m.group(1) for n in list(names) for m in _CODE.finditer(n)]
+    return [n for n in dict.fromkeys(normalize_name(n) for n in names) if n]
+
+
+def resolve_master_name(row: dict) -> tuple[str, str]:
+    """(正規化名, 一致した元：正規化名/商品名/別名/型番)。どれも商品IDに一致しなければ ("", "")。
+
+    row は master_lookup.csv の1行（商品ID,商品名,別名・表記揺れ,ゲーム,区分[,正規化名]）。"""
+    pid, game, kind = row.get("商品ID") or "", row.get("ゲーム") or "", row.get("区分") or ""
+    display = normalize_name(row.get("商品名") or "")
+    given = normalize_name(row.get("正規化名") or "")
+    for name in _name_candidates(row):
+        if master_product_id(game, kind, name) == pid:
+            if name == given:
+                return name, "正規化名"
+            if name == display:
+                return name, "商品名"
+            codes = {normalize_name(m.group(1)) for m in _CODE.finditer(row.get("商品名") or "")}
+            return name, "型番" if name in codes else "別名"
+    return "", ""
+
+
+def master_names_from_lookup(path, unresolved: list | None = None,
+                             sources: dict | None = None) -> dict[str, str]:
+    """master_lookup.csv（または sheets 応答の JSON）から 商品ID → 正規化名。
+
+    商品IDに一致する名前が無い商品は含めない（その商品の観測は ID_MISMATCH で出力しない）。
+    unresolved に渡したリストへ (商品ID, 商品名) を追記、sources に 商品ID → 一致した元 を入れる。"""
+    path = Path(path)
+    if path.suffix == ".json":
+        import json  # noqa: PLC0415
+        return master_names_from_rows(json.loads(path.read_text(encoding="utf-8"))["values"])
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    out = {}
+    for row in rows:
+        pid = row.get("商品ID") or ""
+        if not pid:
+            continue
+        name, source = resolve_master_name(row)
+        if name:
+            out[pid] = name
+            if sources is not None:
+                sources[pid] = source
+        elif unresolved is not None:
+            unresolved.append((pid, row.get("商品名") or ""))
+    return out
+
+
 def _raw_condition(obs: SnsObservation, game: str, kind: str) -> tuple[str, str]:
     """(既存の比較列に合う掲載状態, 出力しない理由)。"""
     if obs.condition == Condition.UNKNOWN:
@@ -157,6 +221,8 @@ def _record(obs: SnsObservation, master_names: dict[str, str] | None,
             now: datetime) -> tuple[PriceRecord | None, str]:
     if obs.review != Review.AUTO:
         return None, NOT_APPROVED
+    if obs.match_method == "excluded":
+        return None, EXCLUDED_ITEM
     if obs.shop_id not in SHOP_BY_ID:
         return None, UNKNOWN_SHOP
     if not obs.product_id or not obs.product_name:
@@ -394,9 +460,22 @@ def main(argv=None) -> int:
     ap.add_argument("--data", required=True, type=Path)
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--run", default="latest")
+    ap.add_argument("--master", type=Path, default=None,
+                    help="商品マスタ（master_lookup.csv または sheets 応答の JSON）。表示名と正規化名が"
+                         "違う商品（例 MEGAドリームex・ワンピース）の出力に必要")
     a = ap.parse_args(argv)
     now = datetime.now(timezone.utc)
-    current, history, skipped = to_price_records(load_approved(a.data, run=a.run), now=now)
+    master_names = None
+    if a.master:
+        unresolved: list = []
+        master_names = master_names_from_lookup(a.master, unresolved)
+        print(f"商品マスタ {len(master_names)} 件の正規化名を確定／確定できない {len(unresolved)} 件")
+        for pid, name in unresolved:
+            print(f"  正規化名を確定できない（出力しない）: {pid} {name}")
+    else:
+        print("注意: --master なし。表示名と正規化名が違う商品は出力しない（商品IDの不一致）")
+    current, history, skipped = to_price_records(load_approved(a.data, run=a.run), now=now,
+                                                 master_names=master_names)
     write_csv(current, a.out)
     write_csv(history, a.out.with_name(a.out.stem + "_history.csv"))
     print(f"現在価格 {len(current)} 件 → {a.out}／履歴 {len(history)} 件／出力しない {len(skipped)} 件")
@@ -405,6 +484,9 @@ def main(argv=None) -> int:
         reasons[why] = reasons.get(why, 0) + 1
     for why, n in sorted(reasons.items(), key=lambda x: -x[1])[:10]:
         print(f"  {n:4d}  {why}")
+    mismatched = sorted({(o.product_id, o.product_name) for o, why in skipped if why == ID_MISMATCH})
+    for pid, name in mismatched:
+        print(f"  商品IDの不一致: {pid} {name}")
     return 0
 
 

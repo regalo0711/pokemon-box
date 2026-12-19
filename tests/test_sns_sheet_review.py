@@ -1,0 +1,296 @@
+"""シートでの確認・承認（sns_ocr.sheet_review）の試験。MemorySheets を使い、通信しない。"""
+import csv
+import dataclasses
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from pokemon_box.memory_sheets import MemorySheets
+from pokemon_box.models import Condition
+from pokemon_box.sns_ocr import review, sheet_review as sr
+from pokemon_box.sns_ocr.models import Availability, Review
+from test_sns_review import MASTER, FakeDictionary, obs
+
+
+class RecordingSheets(MemorySheets):
+    """書き込みの valueInputOption を記録する。"""
+
+    def __init__(self, sheets=None):
+        super().__init__(sheets or {"BOX価格比較": [["商品名", "価格"], ["A", 1000]]})
+        self.input_options = []
+
+    def batch_update_values(self, data, input_option="RAW"):
+        self.input_options.append(input_option)
+        return super().batch_update_values(data, input_option)
+
+
+def observations():
+    return [
+        obs(),
+        obs(slot="r1c2", col=2, crop_path="crops/b2.png", condition=Condition.UNSEALED, price=9000,
+            price_text="9,000"),
+        obs(shop_id="maison", image_id="img0003", image_name="m.jpg", slot="p1-3", row=3, col=1,
+            raw_name="=HYPERLINK(\"http://x\")", match_method="name", candidates="P001:name"),
+        obs(shop_id="daruma_nagano", image_id="img0002", image_name="d.jpg", slot="r2c1", row=2,
+            product_id="P002", condition=Condition.UNKNOWN, match_method="image",
+            review_reasons=["商品状態が未確定（unknown）"]),
+        obs(image_id="img0005", slot="r9c9", product_id="P001", review=Review.AUTO, review_reasons=[]),
+    ]
+
+
+class SheetBase(unittest.TestCase):
+    def setUp(self):
+        self.client = RecordingSheets()
+        self.obs = observations()
+        self.ids = review.assign_ids(self.obs)
+
+    def table(self):
+        return sr._read_table(self.client, sr.REVIEW_SHEET, sr.REVIEW_HEADER)
+
+    def rows_by_id(self):
+        return {r["確認ID"]: (n, r) for n, r in self.table()}
+
+    def set_cells(self, rid, **cells):
+        n, _ = self.rows_by_id()[rid]
+        for col, value in cells.items():
+            c = sr.column_letter(sr.REVIEW_HEADER.index(col))
+            self.client.update_values(f"'{sr.REVIEW_SHEET}'!{c}{n}", [[value]])
+
+    def rid(self, shop, slot):
+        return next(r for r, o in self.ids.items() if o.shop_id == shop and o.slot == slot)
+
+
+class EnsureTabsTest(SheetBase):
+    def test_creates_exactly_two_tabs_with_headers_and_dropdowns(self):
+        before = [list(r) for r in self.client.grids["BOX価格比較"]]
+        self.assertEqual(sr.ensure_tabs(self.client), [sr.REVIEW_SHEET, sr.POSTS_SHEET])
+        self.assertEqual(set(self.client.grids), {"BOX価格比較", "SNS確認", "SNS投稿"})
+        self.assertEqual(self.client.grids["BOX価格比較"], before)
+        self.assertEqual(self.client.grids["SNS確認"][1], sr.REVIEW_HEADER)
+        self.assertEqual(self.client.grids["SNS投稿"][1], sr.POSTS_HEADER)
+        self.assertTrue(self.client.grids["SNS確認"][0][0].startswith("使い方"))
+        self.assertEqual(self.client.meta["SNS確認"]["frozen"], (2, 0))
+        col = sr.REVIEW_HEADER.index("判定")
+        rule = self.client.meta["SNS確認"]["validation"][(2, col)]
+        self.assertEqual([v["userEnteredValue"] for v in rule["condition"]["values"]], list(review.ACTIONS))
+        self.assertIn((2, sr.REVIEW_HEADER.index("修正状態")), self.client.meta["SNS確認"]["validation"])
+        self.assertIn((2, 0), self.client.meta["SNS投稿"]["validation"])
+        self.assertNotIn((1, col), self.client.meta["SNS確認"]["validation"])   # 見出しには付けない
+        # 2回目は何も作らない・消さない
+        self.client.update_values("'SNS投稿'!A3", [["メゾン", "a.jpg"]])
+        self.assertEqual(sr.ensure_tabs(self.client), [])
+        self.assertEqual(self.client.grids["SNS投稿"][2][:2], ["メゾン", "a.jpg"])
+        self.assertTrue(all(o == "RAW" for o in self.client.input_options))
+
+    def test_existing_tab_with_other_content_is_not_overwritten(self):
+        client = RecordingSheets({"SNS確認": [["誰かのメモ"]]})
+        with self.assertRaises(ValueError):
+            sr.ensure_tabs(client)
+        self.assertEqual(client.grids["SNS確認"], [["誰かのメモ"]])
+
+    def test_existing_empty_tab_gets_headers(self):
+        client = RecordingSheets({"SNS投稿": []})
+        sr.ensure_tabs(client)
+        self.assertEqual(client.grids["SNS投稿"][1], sr.POSTS_HEADER)
+        self.assertEqual(set(client.grids), {"SNS確認", "SNS投稿"})
+
+
+class WriteQueueTest(SheetBase):
+    def test_pending_only_sorted_same_row_builder_raw(self):
+        links = {self.rid("bancho", "r1c1"): "https://drive.google.com/file/d/abc/view"}
+        res = sr.write_queue(self.client, self.obs, master=MASTER, decided_ids=set(), crop_links=links)
+        self.assertEqual(res["rows"], 4)
+        rows = self.table()
+        self.assertEqual([(r["店舗"], r["位置"]) for _, r in rows],
+                         [("買取番長", "r1c1"), ("買取番長", "r1c2"), ("だるま買取 長野店", "r2c1"),
+                          ("トレカメゾン", "p1-3")])
+        self.assertEqual([n for n, _ in rows], [3, 4, 5, 6])
+        by = {r["確認ID"]: r for _, r in rows}
+        self.assertEqual(by[self.rid("bancho", "r1c1")]["切り出し画像"], links[self.rid("bancho", "r1c1")])
+        self.assertEqual(by[self.rid("bancho", "r1c2")]["切り出し画像"], "b2.png")
+        # CSV と同じ行（切り出し画像の列以外）
+        rid = self.rid("daruma_nagano", "r2c1")
+        expect = review.queue_row(rid, self.ids[rid], master=MASTER, labels=review.SHOP_LABELS, crop="b1.png")
+        for col in review.COLUMNS:
+            if col != "切り出し画像":
+                self.assertEqual(str(by[rid][col]), str(expect[col]), col)
+        # 「=」で始まる文字列は RAW で文字のまま
+        self.assertEqual(by[self.rid("maison", "p1-3")]["認識した商品名"], "=HYPERLINK(\"http://x\")")
+        self.assertTrue(self.client.input_options and all(o == "RAW" for o in self.client.input_options))
+        self.assertEqual(set(self.client.grids), {"BOX価格比較", "SNS確認", "SNS投稿"})
+
+    def test_staff_input_is_kept_and_decided_rows_leave(self):
+        sr.write_queue(self.client, self.obs, master=MASTER, decided_ids=set())
+        a, b = self.rid("bancho", "r1c1"), self.rid("bancho", "r1c2")
+        self.set_cells(a, 判定="保留", 確認者="山田", メモ="明日見る")
+        self.set_cells(b, 判定="承認", 確認者="山田")
+        # 記入欄だけに入力（判定なし）でも消さない
+        m = self.rid("maison", "p1-3")
+        self.set_cells(m, 修正価格=12000)
+        res = sr.write_queue(self.client, self.obs, master=MASTER, decided_ids={b})
+        by = self.rows_by_id()
+        self.assertNotIn(b, by)
+        self.assertEqual((by[a][1]["判定"], by[a][1]["確認者"], by[a][1]["メモ"]), ("保留", "山田", "明日見る"))
+        self.assertEqual(by[m][1]["修正価格"], 12000)
+        self.assertEqual(res["kept"], 2)
+        # 行が減っても古い行は残らない
+        self.assertEqual(len(self.table()), 3)
+
+    def test_filled_row_for_unknown_id_is_kept(self):
+        sr.write_queue(self.client, self.obs, master=MASTER, decided_ids=set())
+        a = self.rid("bancho", "r1c1")
+        self.set_cells(a, 判定="承認", 確認者="山田")
+        sr.write_queue(self.client, self.obs[2:], master=MASTER, decided_ids=set())
+        self.assertEqual(self.rows_by_id()[a][1]["判定"], "承認")
+
+    def test_changed_recognition_marks_row_for_recheck(self):
+        sr.write_queue(self.client, self.obs, master=MASTER, decided_ids=set())
+        a = self.rid("bancho", "r1c1")
+        self.set_cells(a, 判定="承認", 確認者="山田")
+        changed = [dataclasses.replace(o, product_id="P002") if o.slot == "r1c1" else o for o in self.obs]
+        res = sr.write_queue(self.client, changed, master=MASTER, decided_ids=set())
+        self.assertEqual(res["stale"], 1)
+        row = self.rows_by_id()[a][1]
+        self.assertEqual((row["判定"], row["商品ID"]), ("承認", "P002"))
+        self.assertTrue(row["反映結果"].startswith("要再確認"))
+        decisions, _ = sr.read_decisions(self.client, master_ids=set(MASTER), known_ids=set(self.ids))
+        self.assertNotIn(a, [d.review_id for d in decisions])
+        # 見直して反映結果欄を消すと読む
+        self.set_cells(a, 反映結果="")
+        decisions, _ = sr.read_decisions(self.client, master_ids=set(MASTER), known_ids=set(self.ids))
+        self.assertIn(a, [d.review_id for d in decisions])
+
+
+class DecisionsTest(SheetBase):
+    def test_same_validation_as_csv_with_sheet_line_numbers(self):
+        sr.write_queue(self.client, self.obs, master=MASTER, decided_ids=set())
+        a, b = self.rid("bancho", "r1c1"), self.rid("bancho", "r1c2")
+        m, d = self.rid("maison", "p1-3"), self.rid("daruma_nagano", "r2c1")
+        self.set_cells(a, 判定="価格修正", 修正価格=12500.0, 確認者="山田")
+        self.set_cells(b, 判定="なんとなく", 確認者="山田")
+        self.set_cells(m, 判定="商品修正", 修正商品ID="NOPE", 確認者="山田")
+        self.set_cells(d, 判定="状態修正", 修正状態="シュリンクなし", 確認者="")
+        decisions, errors = sr.read_decisions(self.client, master_ids=set(MASTER), known_ids=set(self.ids))
+        self.assertEqual([(x.review_id, x.price) for x in decisions], [(a, 12500)])
+        self.assertEqual(decisions[0].line, self.rows_by_id()[a][0])
+        self.assertEqual(sorted(e.review_id for e in errors), sorted([b, m, d]))
+        self.assertTrue(all("行目" in e for e in errors))
+        self.assertIn("確認者が空", next(e for e in errors if e.review_id == d))
+
+    def test_decision_on_changed_recognition_is_not_applied(self):
+        sr.write_queue(self.client, self.obs, master=MASTER, decided_ids=set())
+        a = self.rid("bancho", "r1c1")
+        self.set_cells(a, 判定="承認", 確認者="山田")
+        self.ids[a].price = 99000                                  # 表示後に認識結果が変わった
+        decisions, errors = sr.read_decisions(self.client, master_ids=set(MASTER), known_ids=set(self.ids),
+                                              observations_by_id=self.ids, master=MASTER)
+        self.assertEqual(decisions, [])
+        self.assertTrue(sr.outcomes({}, errors)[a].startswith(sr.STALE_PREFIX))
+
+    def test_posted_time_typed_as_a_sheet_date_is_read(self):
+        self.assertEqual(sr._posted_text(46375.5277777778), "2026-12-19 12:40")
+        self.assertEqual(sr._posted_text(46375), "2026-12-19")         # 時刻なし → 日時エラーになる
+        self.assertEqual(sr._posted_text("2026-12-19 12:40"), "2026-12-19 12:40")
+
+    def test_round_trip_apply_and_mark(self):
+        sr.write_queue(self.client, self.obs, master=MASTER, decided_ids=set())
+        a, b, d = self.rid("bancho", "r1c1"), self.rid("bancho", "r1c2"), self.rid("daruma_nagano", "r2c1")
+        self.set_cells(a, 判定="商品修正", 修正商品ID="P001", 確認者="山田")
+        self.set_cells(b, 判定="承認", 確認者="山田")        # 商品ID が無いので承認できない
+        self.set_cells(d, 判定="判定X", 確認者="山田")
+        decisions, errors = sr.read_decisions(self.client, master_ids=set(MASTER), known_ids=set(self.ids))
+        tmp = Path(tempfile.mkdtemp())
+        with mock.patch.object(review, "_compute_reference", lambda p: None):
+            summary = review.apply_decisions(decisions, self.ids, dictionary=FakeDictionary(),
+                                             approved_path=tmp / "approved", master=MASTER, data_dir=tmp,
+                                             now="2026-12-19T10:00:00")
+        results = sr.outcomes(summary, errors)
+        self.assertEqual(results[a], "承認済み")
+        self.assertTrue(results[b].startswith("誤り：承認できない理由"))
+        self.assertTrue(results[d].startswith("誤り：判定"))
+        before = {rid: list(map(str, r.values())) for rid, (_, r) in self.rows_by_id().items()}
+        self.assertEqual(sr.mark_applied(self.client, results), 3)
+        after = self.rows_by_id()
+        self.assertEqual(after[a][1]["反映結果"], "承認済み")
+        # 反映結果の列以外は変えない
+        for rid, (_, r) in after.items():
+            vals = [str(r[h]) for h in sr.REVIEW_HEADER if h != sr.RESULT_COLUMN]
+            self.assertEqual(vals, [v for h, v in zip(sr.REVIEW_HEADER, before[rid]) if h != sr.RESULT_COLUMN])
+        self.assertEqual(sr.mark_applied(self.client, results), 0)   # 同じ内容は書かない
+        # 次の書き出し：反映済みは消え、誤りの行は記入ごと残る
+        decided = {rid for rid, v in summary["results"].items() if v in ("approved", "excluded")}
+        sr.write_queue(self.client, self.obs, master=MASTER, decided_ids=decided)
+        by = self.rows_by_id()
+        self.assertNotIn(a, by)
+        self.assertEqual(by[b][1]["判定"], "承認")
+        self.assertTrue(by[b][1]["反映結果"].startswith("誤り"))
+
+
+class PostsTest(SheetBase):
+    def put_posts(self, rows):
+        sr.ensure_tabs(self.client)
+        self.client.update_values(f"'{sr.POSTS_SHEET}'!A3:F{2 + len(rows)}", rows)
+
+    def test_read_posts_labels_inherit_errors_and_status_column_only(self):
+        url = "https://x.com/shop/status/123"
+        rows = [
+            ["メゾン", "m1.jpg", url, "2026-12-19 12:40", "シュリンクあり 12/19更新", ""],
+            ["maison", "m2.jpg", url, "", "", ""],                         # 同じ投稿から引き継ぐ
+            ["だるま長野", "d1.jpg", "https://x.com/d/status/9", "12/19", "未開封", ""],   # 時刻なし
+            ["ほかの店", "z.jpg", "", "", "", ""],
+            ["番長", "../evil.jpg", "", "", "", ""],
+            ["番長", "b1.jpg", "", "", "=1+1", ""],
+            ["番長", "b1.jpg", "", "2026-12-19T10:00:00+09:00", "シュリンクなし", ""],
+        ]
+        self.put_posts(rows)
+        out = sr.read_posts(self.client)
+        self.assertEqual(set(out), {"maison", "daruma_nagano", "bancho"})
+        m1, m2 = out["maison"]["m1.jpg"], out["maison"]["m2.jpg"]
+        self.assertEqual(m1["posted_at"], "2026-12-19T12:40:00+09:00")
+        self.assertEqual((m1["condition_hint"], m1["post_id"]), ("sealed", "123"))
+        self.assertEqual((m2["posted_at"], m2["condition_hint"]), (m1["posted_at"], "sealed"))
+        self.assertEqual(out["daruma_nagano"]["d1.jpg"]["posted_at"], "")
+        self.assertIn("posted_at_error", out["daruma_nagano"]["d1.jpg"])
+        self.assertEqual(out["bancho"]["b1.jpg"]["condition_hint"], "unsealed")
+        grid = self.client.grids[sr.POSTS_SHEET]
+        status = [grid[n][5] if len(grid[n]) > 5 else "" for n in range(2, 9)]
+        self.assertTrue(status[0].startswith("取込済み：状態 シュリンクあり"))
+        self.assertIn("掲載日 2026-12-19", status[0])
+        self.assertTrue(status[2].startswith("日時エラー："))
+        self.assertTrue(status[3].startswith("エラー：店舗"))
+        self.assertTrue(status[4].startswith("エラー：画像ファイル名"))
+        self.assertEqual(status[5], "重複のため不使用（9行目を使用）")
+        for n, original in enumerate(rows, start=2):   # 入力欄（A〜E）は変えない
+            self.assertEqual(grid[n][:5], original[:5])
+        writes = len(self.client.writes)
+        sr.read_posts(self.client)
+        self.assertEqual(len(self.client.writes), writes)     # 変化が無ければ書かない
+        self.assertTrue(all(o == "RAW" for o in self.client.input_options))
+
+    def test_empty_posts_sheet(self):
+        sr.ensure_tabs(self.client)
+        self.assertEqual(sr.read_posts(self.client), {})
+
+
+class CsvStillSharedTest(unittest.TestCase):
+    def test_load_decisions_errors_are_structured_strings(self):
+        tmp = Path(tempfile.mkdtemp())
+        path = tmp / "review.csv"
+        with path.open("w", encoding="utf-8-sig", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=review.HEADER)
+            w.writeheader()
+            w.writerow({"確認ID": "x|y", "判定": "保留X", "確認者": "山田"})
+        decisions, errors = review.load_decisions(path, master_ids=set(MASTER))
+        self.assertEqual(decisions, [])
+        self.assertEqual((errors[0].line, errors[0].review_id), (2, "x|y"))
+        self.assertTrue(errors[0].startswith("2行目（x|y）: 判定「保留X」"))
+
+    def test_stopped_symbol_row_price_cell(self):
+        o = obs(availability=Availability.STOPPED, price=None, price_text="×")
+        row = review.queue_row("id", o, master=MASTER, labels=review.SHOP_LABELS)
+        self.assertEqual(row["認識価格"], "（買取停止の記号：×）")
+
+
+if __name__ == "__main__":
+    unittest.main()

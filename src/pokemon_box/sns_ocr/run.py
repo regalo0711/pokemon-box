@@ -34,7 +34,9 @@ def _dictionary(data_dir: Path, master_ids: set):
 
 
 def run(inbox: Path, data_dir: Path, master: Path, *, stores=None, retry_failed=False,
-        time_limit: float | None = None, run_id: str | None = None) -> tuple[Path, list[dict]]:
+        time_limit: float | None = None, run_id: str | None = None,
+        meta_by_shop: dict | None = None) -> tuple[Path, list[dict]]:
+    """meta_by_shop：{店舗ID: {画像名: 投稿情報}}（確認シートの「SNS投稿」から）。無い店舗は posts.csv。"""
     from .matching import load_master  # noqa: PLC0415
     master_ids = {m.product_id for m in load_master(master)}
     dictionary = _dictionary(data_dir, master_ids)
@@ -50,7 +52,7 @@ def run(inbox: Path, data_dir: Path, master: Path, *, stores=None, retry_failed=
             continue
         remaining = None if time_limit is None else max(0.0, time_limit - (time.perf_counter() - started))
         try:
-            result = run_store(shop, images, master_path=master, data_dir=data_dir, meta=_meta(shop_dir),
+            result = run_store(shop, images, master_path=master, data_dir=data_dir, meta=(meta_by_shop or {}).get(shop) or _meta(shop_dir),
                                dictionary=dictionary, retry_failed=retry_failed,
                                timeout_seconds=remaining, previous=state.get(shop))
             results.append(result)

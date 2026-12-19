@@ -113,6 +113,30 @@ class DictionaryTest(unittest.TestCase):
         self.assertEqual(d.excluded("maison"), {"※ポケセン段ボール未開封": "9種まとめ商品"})
         self.assertEqual(d.entries(shop_id="maison", status="approved")[0]["shop_id"], "maison")
 
+    def test_revoking_a_label_revokes_its_earlier_duplicates(self):
+        d = Dictionary(self.root, master_ids=IDS)
+        a = d.add_alias(shop_id="maison", label="ブレイブ", product_id="p-brave", source="img1", reviewer=R)
+        d.add_alias(shop_id="maison", label="ブレイブ", product_id="p-brave", source="img2", reviewer=R)
+        d.add_alias(shop_id="maison", label="ブレイブ", product_id="p-brave", kind="ocr_correction",
+                    source="img3", reviewer=R)
+        d.add_alias(shop_id="maison", label="シンフォ", product_id="p-symph", reviewer=R)
+        x = d.add_excluded(shop_id="maison", label="9種セット まとめ", reason="9種", reviewer=R, source="img1")
+        d.add_excluded(shop_id="maison", label="9種セット まとめ", reason="9種", reviewer=R, source="img2")
+        d.revoke(a, reviewer=R, reason="誤登録")
+        d.revoke(x, reviewer=R, reason="誤登録")
+        self.assertEqual(d.aliases("maison"), {label_key("シンフォ"): "p-symph"})
+        self.assertEqual(d.excluded("maison"), {})
+        self.assertEqual(Dictionary(self.root).aliases("maison"), {label_key("シンフォ"): "p-symph"})
+        # 取り消しの後に改めて承認した登録は有効
+        d.add_alias(shop_id="maison", label="ブレイブ", product_id="p-brave", source="img9", reviewer=R)
+        self.assertEqual(d.aliases("maison")[label_key("ブレイブ")], "p-brave")
+        # 別の商品への同じ表記は、取り消した対応に巻き込まれない
+        d2 = Dictionary(Path(self.tmp.name) / "d2", master_ids=IDS)
+        b = d2.add_alias(shop_id="maison", label="メガ", product_id="p-brave", source="1", reviewer=R)
+        d2.revoke(b, reviewer=R, reason="誤登録")
+        d2.add_alias(shop_id="maison", label="メガ", product_id="p-symph", source="2", reviewer=R)
+        self.assertEqual(d2.aliases("maison"), {"メガ": "p-symph"})
+
     @unittest.skipUnless(HAS_CV, "cv2/numpy が無い環境")
     def test_reference_roundtrip(self):
         import numpy as np
@@ -143,6 +167,17 @@ class MatcherTest(unittest.TestCase):
         # ゲームが違う辞書の別名は使わない
         self.assertEqual(m.match_name("ROMANCE", game="pokemon")[0], "")
         self.assertEqual(m.match_name("ROMANCE", game="one_piece"), ("op-01", "dictionary", ""))
+
+    def test_truncated_excluded_names(self):
+        m = Matcher(MASTER, excluded={"※ポケセン段ボール未開封 …": "9種まとめ商品",
+                                      "30thカードセット 9種セッ…": "9種まとめ商品", "メガ…": "短い"})
+        for raw in ("※ポケセン段ボール未開封 30thカードセ…", "※ポケセン段ボール未開封30thカードセット9...",
+                    "30thカードセット 9種セット（プロモのみ）"):
+            self.assertEqual(m.match_name(raw, game="pokemon")[1], "excluded", raw)
+        # 短い対象外の表記・対象外の表記の先頭部分だけの名前は前方一致で除外しない
+        self.assertEqual(m.match_name("メガブレイブ", game="pokemon"), ("p-brave", "name", ""))
+        self.assertNotEqual(m.match_name("※ポケセン段ボール", game="pokemon")[1], "excluded")
+        self.assertNotEqual(m.match_name("30th CELEBRATION", game="pokemon")[1], "excluded")
 
     def test_existing_behaviour_unchanged(self):
         m = Matcher(MASTER)

@@ -49,6 +49,11 @@ def load_master(path) -> list[MasterItem]:
 
 
 _TRAILING_CUT = re.compile(r"[…‥・.。\s]+$")
+# 対象外の表記を前方一致でも使う最小の長さ。POP は長い名前を途中で省略する（例「※ポケセン段ボール
+# 未開封 …」「※ポケセン段ボール未開封 30thカードセ…」）ので、登録済みの対象外の表記で始まる名前も
+# 対象外とする。短い表記（汎用語）で広く除外しないよう長さの下限を設ける。逆向き（読んだ名前が
+# 対象外の表記の先頭部分）は通常の商品名と区別できないので対象外にしない。
+EXCLUDED_PREFIX_MIN = 10
 
 
 def label_key(text: str) -> str:
@@ -85,8 +90,9 @@ class Matcher:
         if not raw or len(normalize_name(raw)) < 2:
             return "", "none", "商品名なし"
         key = label_key(raw)
-        if key in self.excluded:
-            return "", "excluded", self.excluded[key] or "対象外"
+        hit = self.excluded_key(key)
+        if hit is not None:
+            return "", "excluded", self.excluded[hit] or "対象外"
         pid = self.aliases.get(key)
         if pid:
             item = self.by_id.get(pid)
@@ -106,6 +112,13 @@ class Matcher:
             if len(ids) > 1:
                 return "", "none", f"候補が複数（{len(ids)}件）"
         return "", "none", "商品マスタに該当なし"
+
+    def excluded_key(self, key: str) -> str | None:
+        """読んだ名前（照合キー）に当たる対象外の表記（完全一致、または十分長い表記の前方一致）。"""
+        if key in self.excluded:
+            return key
+        hits = [k for k in self.excluded if len(k) >= EXCLUDED_PREFIX_MIN and key.startswith(k)]
+        return max(hits, key=len) if hits else None
 
     def candidates_for_name(self, raw: str, k: int = 3) -> list[tuple[str, float]]:
         """確認画面に出す候補（商品ID, 類似度）。表示専用で、自動の紐付けには使わない。"""

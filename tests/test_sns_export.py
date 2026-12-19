@@ -161,13 +161,54 @@ class MappingTests(unittest.TestCase):
                          {pid("ブラックボルト"): "ブラックボルト",
                           pid("ホワイトフレア"): "ホワイトフレア"})
 
+    def test_master_lookup_resolves_the_name_the_id_was_made_from(self):
+        # 架空の商品：商品IDは別名「ゆめのはこex」から作られ、表示名「YUMEのハコex」とは違う（MEGAドリームex と同じ形）
+        alias_pid = pid("ゆめのはこex")
+        code_pid = pid("zz-01", "one_piece")
+        rows = [["商品ID", "商品名", "商品種別", "発売日", "別名・表記揺れ", "ゲーム", "区分", "公式正式名称"],
+                [alias_pid, "YUMEのハコex", "ポケカBOX", "", "ユメノハコ\nゆめのはこex", "pokemon", "box", ""],
+                [pid("ブラックボルト"), "ブラックボルト", "ポケカBOX", "", "", "pokemon", "box", ""],
+                [code_pid, "架空の海【ZZ-01】", "ワンピースBOX", "", "カクウノウミ", "one_piece", "box", ""],
+                ["homura-0000000000000000", "どれにも一致しない", "ポケカBOX", "", "", "pokemon", "box", ""]]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "master_lookup.csv"
+            with path.open("w", encoding="utf-8-sig", newline="") as f:
+                csv.writer(f).writerows(rows)
+            unresolved, sources = [], {}
+            names = sx.master_names_from_lookup(path, unresolved, sources)
+        self.assertEqual(names, {alias_pid: "ゆめのはこex", pid("ブラックボルト"): "ブラックボルト",
+                                 code_pid: "zz-01"})
+        self.assertEqual(sources, {alias_pid: "別名", pid("ブラックボルト"): "商品名", code_pid: "型番"})
+        self.assertEqual(unresolved, [("homura-0000000000000000", "どれにも一致しない")])
+        # 観測の商品名は表示名（照合で商品マスタの商品名が入る）。表示名から商品IDを作り直すと一致しない
+        o = obs("maison", "YUMEのハコex", Condition.SEALED, 12000, product_id=alias_pid)
+        self.assertEqual(sx.to_price_records([o], now=NOW)[2][0][1], sx.ID_MISMATCH)
+        cur, hist, skipped = sx.to_price_records([o], now=NOW, master_names=names)
+        self.assertEqual((len(cur), skipped), (1, []))
+        self.assertEqual(cur[0].product_name, "ゆめのはこex")          # 既存の比較と同じ正規化名で結合
+        self.assertEqual(product_id("pokemon", "box", cur[0].product_name), alias_pid)
+        self.assertEqual(cur[0].raw_name, "YUMEのハコex（POP）")
+        entry = sx.resolution_entries(hist, cur)[0]
+        self.assertEqual((entry["product_id"], entry["compared"]), (alias_pid, True))
+        op = obs("bancho", "架空の海【ZZ-01】", Condition.TAPE_CUT, 9000, game="one_piece", product_id=code_pid)
+        self.assertEqual(sx.to_price_records([op], now=NOW, master_names=names)[0][0].product_name, "zz-01")
+        # 一致する名前の無い商品は出力しない
+        bad = obs("maison", "どれにも一致しない", Condition.SEALED, 5000, product_id="homura-0000000000000000")
+        self.assertEqual(sx.to_price_records([bad], now=NOW, master_names=names)[2][0][1], sx.ID_MISMATCH)
+
+    def test_excluded_items_are_never_output(self):
+        o = obs("maison", "ブラックボルト", Condition.SEALED, 9000)
+        o.match_method = "excluded"
+        cur, hist, skipped = sx.to_price_records([o], now=NOW)
+        self.assertEqual((cur, hist, [r for _, r in skipped]), ([], [], [sx.EXCLUDED_ITEM]))
+
     def test_time_and_source(self):
         a = obs("daruma_nagano", "x商品", Condition.SEALED, 1000, posted="", pop_date="2026-12-19")
         b = obs("bancho", "x商品", Condition.UNSEALED, 1000, posted="2026-12-19T09:30:00",
                 url="https://x.com/i/status/1")
         cur, _, _ = sx.to_price_records([a, b], now=NOW)
         by_shop = {r.shop_id: r for r in cur}
-        self.assertEqual(by_shop["daruma_nagano"].fetched_at, datetime(2026, 12, 19, 12, tzinfo=JST))
+        self.assertEqual(by_shop["daruma_nagano"].fetched_at, datetime(2026, 12, 19, 0, tzinfo=JST))   # POP 日付だけ → 00:00 から
         self.assertEqual(by_shop["daruma_nagano"].source_url, "sns-pop:0123456789abcdef#r1c1")
         self.assertEqual(by_shop["bancho"].fetched_at, datetime(2026, 12, 19, 9, 30, tzinfo=JST))
         self.assertEqual(by_shop["bancho"].source_url, "https://x.com/i/status/1")
