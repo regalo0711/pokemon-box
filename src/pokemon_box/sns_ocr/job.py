@@ -106,7 +106,7 @@ def _crop_links(drive, folder_id: str, data_dir: Path, items) -> dict:
 
 def run_job(*, client, source, work: Path, master_path: Path | None = None, mode: str = "full",
             state=None, drive=None, crops_folder: str | None = None, now: datetime | None = None,
-            log=print, force: bool = False) -> dict:
+            log=print, force: bool = False, update_store_rows: bool = False) -> dict:
     """戻り値は段階ごとの件数・所要秒・失敗（ログ用。価格・商品名は含めない）。
     変更が無く省略した回は report["skipped"] に理由。force=True なら省略しない。"""
     from . import sheet_review  # noqa: PLC0415
@@ -248,7 +248,7 @@ def run_job(*, client, source, work: Path, master_path: Path | None = None, mode
     def publish():
         from .publish import publish_sns  # noqa: PLC0415
         current, history, skipped = to_price_records(load_approved(data), now=now, master_names=names)
-        out = publish_sns(client, current, history, now=now)
+        out = publish_sns(client, current, history, now=now, update_store_rows=update_store_rows)
         return {"current": len(current), "history": len(history), "not_compared": len(skipped),
                 **({k: v for k, v in out.items() if isinstance(v, int)} if isinstance(out, dict) else {})}
     if skipped:
@@ -278,6 +278,9 @@ def main(argv=None) -> int:
     ap.add_argument("--force", action="store_true",
                     default=os.environ.get("SNS_FORCE", "").strip().lower() in ("1", "true", "yes"),
                     help="変更が無くても読み取り・確認待ち・価格反映を行う（手動実行用）")
+    ap.add_argument("--update-store-rows", action="store_true",
+                    default=os.environ.get("SNS_UPDATE_STORE_ROWS", "").strip().lower() in ("1", "true", "yes"),
+                    help="設定・ログの SNS 店舗行の最終更新日時・取得状態も書く（基準ショップの鮮度判定用）")
     ap.add_argument("--quiet-log", action="store_true", help="件数だけを出す（公開ログ用。既定でも価格は出さない）")
     a = ap.parse_args(argv)
     from ..sheets import SheetsClient  # noqa: PLC0415
@@ -293,7 +296,8 @@ def main(argv=None) -> int:
     report = run_job(client=SheetsClient(sheet_id, token),
                      source=DriveSource(drive.folder(folder, IMAGES_FOLDER), token),
                      work=work, mode=a.mode, state=DriveState(drive, drive.folder(folder, STATE_FOLDER)),
-                     drive=drive, crops_folder=drive.folder(folder, CROPS_FOLDER), force=a.force)
+                     drive=drive, crops_folder=drive.folder(folder, CROPS_FOLDER), force=a.force,
+                     update_store_rows=a.update_store_rows)
     print(json.dumps(report, ensure_ascii=False))
     for err in report["errors"]:
         print(f"::warning title=SNS::{err}")
