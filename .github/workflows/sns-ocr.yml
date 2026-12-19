@@ -1,0 +1,119 @@
+# SNS POP 画像認識（検証用・手動実行のみ）。
+# 対象は検証用の一時コピー（test_spreadsheet_id、タイトルに「検証用・一時」）だけ。正式シートは test_target で拒否する。
+# 価格履歴には書かない（SNS ジョブは価格履歴を扱わない。HISTORY_SPREADSHEETS も渡さない）。
+#
+# 定期実行は無効。有効化（下の schedule のコメント解除）・正式シートへの切り替えは別途ユーザーの承認が必要。
+# 既存の定期更新（sheets-test.yml）とは別ワークフロー。SNS の失敗は既存4店舗の価格更新に影響しない。
+#
+# mode:
+#   ocr-check  : 全画像を読み取り、結果を非公開 Drive フォルダ「OCR確認」にだけ保存（シートは商品マスタの読み取りのみ）
+#   dry-run    : 読み取りのみ（期限切れ除外・書き込みなし。商品マスタと画像一覧の件数）
+#   full       : 期限切れ除外 → 画像取込 → 確認シートの判定反映 → 読み取り → SNS 3店舗の列だけ反映
+#   expire-only: 期限切れ（24時間）の SNS 価格の除外だけ
+# 公開リポジトリのため、ログには件数だけを出す（商品名・価格・画像・ID は出さない）。
+# 認識辞書・処理済み台帳・承認記録・画像は非公開の Drive フォルダに置き、artifact・cache には保存しない。
+name: SNS POP recognition (verification, manual only)
+
+on:
+  # 定期実行（毎時37分）は未有効。有効化にはユーザーの承認が必要：
+  # schedule:
+  #   - cron: '37 * * * *'
+  workflow_dispatch:
+    inputs:
+      test_spreadsheet_id:
+        description: 'Required: ID of the restricted TEMPORARY verification copy (title contains 検証用・一時). The official sheet is refused'
+        type: string
+        required: true
+      mode:
+        description: 'ocr-check (OCR all images, results to the private Drive folder only) / dry-run (reads only) / full (images + review + SNS columns) / expire-only'
+        type: choice
+        default: ocr-check
+        options: [ocr-check, dry-run, full, expire-only]
+      force:
+        description: 'full: run OCR, the review queue and publishing even if nothing changed'
+        type: boolean
+        default: false
+
+# 既存の定期更新と同じグループ（同じシートを同時に書かない）。
+# 注意：同じグループで「待機中」は1件だけ。後から来た実行が待機中の実行を取り消すため、
+# 既存の定期更新（UTC 0,3,6,10 時の7分＝日本時間 9:07・12:07・15:07・19:07）の前後には手動実行しない。
+# 手動実行を続けて2件以上キューに入れない（待機中の定期更新が取り消されうる）。
+concurrency:
+  group: pokemon-box-official-sheet
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  sns:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      # 認証より前に止める：一時コピーの ID が空、または正式シートの ID が未設定なら実行しない
+      # （正式シートの ID が空だと test_target の「正式シートと同じ」判定が働かないため）
+      - name: Refuse a run without a temporary copy
+        env:
+          TEST_ID: ${{ inputs.test_spreadsheet_id }}
+          OFFICIAL_ID: ${{ vars.SPREADSHEET_ID }}
+        run: |
+          if [ -z "$(printf '%s' "$TEST_ID" | tr -d '[:space:]')" ]; then
+            echo "::error title=実行を停止::test_spreadsheet_id（検証用の一時コピー）が必要です"; exit 1
+          fi
+          if [ -z "$(printf '%s' "$OFFICIAL_ID" | tr -d '[:space:]')" ]; then
+            echo "::error title=実行を停止::Variables の SPREADSHEET_ID が空のため、正式シートを拒否できません"; exit 1
+          fi
+          echo "## SNS 検証実行（一時コピーのみ・価格履歴は書かない）" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check out repository
+        uses: actions/checkout@v5
+
+      - name: Authenticate Google Cloud
+        id: auth
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/spreadsheets,https://www.googleapis.com/auth/drive.readonly,https://www.googleapis.com/auth/drive.file
+          create_credentials_file: false
+
+      - name: Verify the temporary-copy target strictly
+        env:
+          ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+          TEST_SPREADSHEET_ID: ${{ inputs.test_spreadsheet_id }}
+          OFFICIAL_SPREADSHEET_ID: ${{ vars.SPREADSHEET_ID }}
+          HISTORY_CONFIG: ${{ vars.HISTORY_SPREADSHEETS }}
+          PYTHONPATH: src:.
+        run: python3 -m pokemon_box.test_target
+
+      - name: Install OCR (free, from Ubuntu and PyPI)
+        if: ${{ inputs.mode != 'expire-only' }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq tesseract-ocr tesseract-ocr-jpn tesseract-ocr-jpn-vert
+          python3 -m pip install --quiet --break-system-packages opencv-python-headless==4.10.0.84 numpy==2.1.3
+          # Mac との比較用にバージョンを記録（件数・版のみ）
+          {
+            echo "- tesseract: $(tesseract --version 2>&1 | head -n 1)"
+            echo "- tesseract-ocr-jpn: $(dpkg-query -W -f='${Version}' tesseract-ocr-jpn)"
+            echo "- python: $(python3 --version 2>&1)"
+            echo "- opencv: $(python3 -c 'import cv2; print(cv2.__version__)')"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Run the SNS job
+        env:
+          ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+          SPREADSHEET_ID: ${{ inputs.test_spreadsheet_id }}
+          SNS_DRIVE_FOLDER_ID: ${{ vars.SNS_DRIVE_FOLDER_ID }}
+          SNS_MODE: ${{ inputs.mode }}
+          SNS_FORCE: ${{ inputs.force && '1' || '' }}
+          SNS_UPDATE_STORE_ROWS: ${{ vars.SNS_UPDATE_STORE_ROWS }}
+          PYTHONPATH: src:.
+        run: |
+          started=$(date +%s)
+          status=0
+          python3 -m pokemon_box.sns_ocr.job --quiet-log || status=$?
+          echo "- mode: $SNS_MODE / 所要: $(( $(date +%s) - started )) 秒 / 終了コード: $status" | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "$status"
