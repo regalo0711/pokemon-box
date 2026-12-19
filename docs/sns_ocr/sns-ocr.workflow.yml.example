@@ -22,16 +22,18 @@ on:
         type: string
         default: ''
       mode:
-        description: 'full (images + review + publish) / expire-only / dry-run (reads only)'
+        description: 'full (images + review + publish) / expire-only / dry-run (reads only) / ocr-check (OCR all images, results to the private Drive folder only)'
         type: choice
         default: dry-run
-        options: [dry-run, full, expire-only]
+        options: [dry-run, full, expire-only, ocr-check]
       force:
         description: 'Run OCR identification, the review queue and publishing even if nothing changed (manual run)'
         type: boolean
         default: false
 
-# 既存の定期更新と同じグループ：同時に比較シートを書かない（最高値の上書きを防ぐ）
+# 既存の定期更新と同じグループ：同時に比較シートを書かない（最高値の上書きを防ぐ）。
+# 注意：GitHub は同じグループで「待機中」の実行を1つしか残さない（後から来た実行が待機中の実行を取り消す）。
+# SNS は毎時37分・15分以内、既存は7分開始で約1分のため重ならない想定。手動実行は既存の更新時刻（7分）を避ける。
 concurrency:
   group: pokemon-box-official-sheet
   cancel-in-progress: false
@@ -80,5 +82,6 @@ jobs:
           SNS_DRIVE_FOLDER_ID: ${{ vars.SNS_DRIVE_FOLDER_ID }}
           SNS_MODE: ${{ inputs.mode || 'full' }}
           SNS_FORCE: ${{ inputs.force && '1' || '' }}
+          SNS_UPDATE_STORE_ROWS: ${{ vars.SNS_UPDATE_STORE_ROWS }}
           PYTHONPATH: src:.
         run: python3 -m pokemon_box.sns_ocr.job --quiet-log

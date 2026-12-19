@@ -67,6 +67,17 @@ class JobTests(unittest.TestCase):
         self.assertNotIn("failed", report["steps"]["期限切れ除外"])
         self.assertTrue(report["steps"]["商品マスタ"]["failed"])
 
+    def test_ocr_check_reads_everything_without_touching_sheets_or_state(self):
+        state = mock.Mock()
+        before = {k: [r[:] for r in v] for k, v in self.client.grids.items()}
+        with mock.patch("pokemon_box.sns_ocr.run.run", return_value=(None, [])) as run:
+            report = self.run_job(mode="ocr-check", state=state)
+        run.assert_called_once()
+        self.assertEqual(report["errors"], [])
+        self.assertEqual({k: v for k, v in self.client.grids.items()}, before)
+        state.load.assert_not_called()
+        state.save.assert_not_called()
+
     def test_unknown_mode_is_refused(self):
         with self.assertRaises(ValueError):
             self.run_job(mode="publish-everything")

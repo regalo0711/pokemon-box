@@ -24,6 +24,7 @@ SNS 3店舗の列以外は書かない。ログには件数だけを出す（公
 その中の「POP画像/<店舗>」が入力、「処理データ」に非公開データ、「確認用画像」に切り出し画像）。
 """
 import argparse
+from dataclasses import asdict
 import hashlib
 import json
 import os
@@ -32,7 +33,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-MODES = ("full", "expire-only", "dry-run")
+MODES = ("full", "expire-only", "dry-run", "ocr-check")
+OCR_CHECK_FOLDER = "OCR確認"   # ocr-check の結果（非公開。Mac の結果との比較用）
 IMAGES_FOLDER, STATE_FOLDER, CROPS_FOLDER = "POP画像", "処理データ", "確認用画像"
 SOURCES_FILE, JOB_STATE_FILE = "sources.json", "job_state.json"   # 保存データ（state.KEEP）に含める
 SKIP_REASON = "変更なし（新しい画像・判定・投稿・認識辞書）"
@@ -144,6 +146,9 @@ def run_job(*, client, source, work: Path, master_path: Path | None = None, mode
             return False
 
     ctx: dict = {}
+    if mode == "ocr-check":
+        return _ocr_check(client=client, source=source, work=work, master_path=master_path, drive=drive,
+                          report=report, step=step)
     if mode != "dry-run":
         # 期限切れ（24時間）の除外は最初に、商品マスタ・保存データ・画像に依存せず行う
         def expire():
@@ -283,6 +288,51 @@ def run_job(*, client, source, work: Path, master_path: Path | None = None, mode
             report["steps"]["保存"] = {"seconds": 0.0, "skipped": True}     # 何も変わっていない
         else:
             step("保存", lambda: state.save(data) or {})
+    return report
+
+
+def _ocr_check(*, client, source, work, master_path, drive, report, step) -> dict:
+    """実行環境（GitHub の Tesseract）での認識結果を確かめる：保存データを使わず、まっさらな作業フォルダで
+    全画像を読み、観測を非公開の Drive フォルダへ置く。シート・保存データ・承認には書かない。"""
+    import platform  # noqa: PLC0415
+    import subprocess  # noqa: PLC0415
+    from .run import run  # noqa: PLC0415
+    from .source import sync  # noqa: PLC0415
+    work = Path(work)
+    inbox, data = work / "inbox", work / "data"
+    ctx: dict = {}
+    if not step("商品マスタ", lambda: ctx.update(master=master_path or master_from_sheet(client, work)) or {}):
+        return report
+    step("画像取込", lambda: {"new": len(sync(source, inbox))})
+
+    def ocr():
+        _, results = run(inbox, data, ctx["master"], time_limit=1500)
+        ctx["results"] = results
+        obs = [o for r in results for o in r["observations"]]
+        counts: dict = {}
+        for o in obs:
+            counts[str(o.review)] = counts.get(str(o.review), 0) + 1
+        return {"rows": len(obs), **counts, "images": sum(len(r["images"]) for r in results)}
+    if not step("読み取り", ocr):
+        return report
+    tess = os.environ.get("SNS_OCR_TESSERACT", "tesseract")
+    try:
+        version = subprocess.run([tess, "--version"], capture_output=True, text=True, timeout=30).stdout.split("\n")[0]
+    except Exception:  # noqa: BLE001
+        version = "unknown"
+    payload = {"tesseract": version, "platform": platform.platform(), "steps": report["steps"],
+               "observations": [{k: str(v) for k, v in asdict(o).items()}
+                                for r in ctx["results"] for o in r["observations"]]}
+    report["tesseract"] = version
+    if drive is not None and os.environ.get("SNS_DRIVE_FOLDER_ID"):
+        def upload():
+            folder = drive.folder(os.environ["SNS_DRIVE_FOLDER_ID"], OCR_CHECK_FOLDER)
+            name = f"ocr_check_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}.json"
+            drive.upload(folder, name, json.dumps(payload, ensure_ascii=False).encode("utf-8"), "application/json")
+            return {"uploaded": 1}
+        step("結果保存", upload)
+    else:
+        (work / "ocr_check.json").write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
     return report
 
 
