@@ -201,12 +201,16 @@ function handleResale_(sheet, props, now) {
     status = '自動解除 ' + isoJst(now).slice(0, 16).replace('T', ' ');
   } else if (decision.action === 'dispatch') {
     var today = slotKey(now).slice(0, 10);
-    state.count = (state.day === today ? state.count : 0) + 1;
-    state.day = today;
-    state.last = now;
-    props.setProperty('RESALE_STATE', JSON.stringify(state));
     var code = dispatch_('resale', now, now, cfg.targets || []);
-    status = '再販起動 ' + isoJst(now).slice(11, 16) + '（本日' + state.count + '回、応答' + code + '）';
+    if (dispatchAccepted(code)) {  // 失敗時は状態を変えず、次の tick で再試行
+      state.count = (state.day === today ? state.count : 0) + 1;
+      state.day = today;
+      state.last = now;
+      props.setProperty('RESALE_STATE', JSON.stringify(state));
+      status = '再販起動 ' + isoJst(now).slice(11, 16) + '（本日' + state.count + '回）';
+    } else {
+      status = '再販起動に失敗 ' + isoJst(now).slice(11, 16) + '（応答' + code + '、次回再試行）';
+    }
   }
   if (cfg.stateRow && decision.action !== 'none') {
     sheet.getRange(cfg.stateRow, cfg.col + 1).setValue(status);
@@ -222,7 +226,9 @@ function checkDeadline_(sheet, props, now) {
   var finder = sheet.getRange('A:A').createTextFinder('実行日時').matchEntireCell(true).findNext();
   if (!finder) return;
   var start = finder.getRow() + 1;
-  var details = sheet.getRange(start, 6, Math.min(300, sheet.getLastRow() - start + 1), 1)
+  if (sheet.getLastRow() < start) return;
+  // ログ全体（最大約1,000行）を読む。並び順に依存しない
+  var details = sheet.getRange(start, 6, sheet.getLastRow() - start + 1, 1)
       .getDisplayValues().map(function (r) { return r[0]; });
   if (mainSlotDone(details, now)) return;
   MailApp.sendEmail(Session.getEffectiveUser().getEmail(),
@@ -241,7 +247,7 @@ function dispatch_(kind, slot, requested, targets) {
     return 0;
   }
   var token = props.getProperty('GITHUB_TOKEN');
-  if (!token) { console.log('GITHUB_TOKEN 未設定'); return 0; }
+  if (!token) { console.log('GITHUB_TOKEN 未設定（起動できません）'); return -2; }
   var response;
   try {
     response = UrlFetchApp.fetch(
