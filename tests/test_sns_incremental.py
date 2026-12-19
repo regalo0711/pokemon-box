@@ -224,6 +224,59 @@ class IncrementalJobTests(unittest.TestCase):
         self.assertNotIn("failed", report["steps"]["価格反映"])
         self.assert_skipped(self.run_job())
 
+    # --- 第4段階レビュー（担当D）の指摘への対応 ---
+    def test_turning_a_store_on_is_not_skipped(self):
+        self.first_run()
+        settings = self.client.grids["設定・ログ"]
+        head = settings[0]
+        row = next(r for r in settings if r and r[0] == "メゾン")
+        row[head.index("取得ON/OFF")] = "OFF" if row[head.index("取得ON/OFF")] == "ON" else "ON"
+        report = self.run_job()
+        self.assertEqual(report["errors"], [])
+        self.assertEqual(report["changes"], {"settings": 1})
+        self.assertEqual(self.parsed, [])                                    # OCR はしない
+        self.assert_skipped(self.run_job())
+
+    def test_image_moved_to_another_store_folder_is_not_kept_as_the_old_store(self):
+        self.first_run()
+        self.tree["ROOT"].append({"id": "Fb", "name": "番長", "mimeType": FOLDER})
+        self.tree["Fb"] = [self.tree["Fm"].pop(1)]                          # pop2 を番長へ移す（md5 同じ）
+        report = self.run_job()
+        self.assertEqual(report["errors"], [])
+        manifest = json.loads((self.work / "data" / "sources.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["drive:m2"]["shop_id"], "bancho")
+        self.assertEqual(manifest["drive:m2#moved:maison"]["moved_to"], "bancho")
+        self.assertEqual(self.downloaded, ["m2"])
+        from pokemon_box.sns_ocr.run import cached_entries
+        self.assertEqual([e["name"] for e in cached_entries(manifest, "maison", self.work / "inbox")], ["pop1.jpg"])
+
+    def test_replaced_image_drops_the_approval_of_the_old_image(self):
+        from pokemon_box.sns_ocr.export import _superseded_images
+        self.first_run()
+        self.tree["Fm"][0]["md5Checksum"] = "b1"
+        self.contents["m1"] = JPEG + b"1-new"
+        self.run_job()
+        manifest = json.loads((self.work / "data" / "sources.json").read_text(encoding="utf-8"))
+        old = manifest["drive:m1"]["previous_sha256"][0][:16]
+        self.assertEqual(_superseded_images(self.work / "data"), {old})
+
+    def test_time_limit_leftovers_mark_the_run_incomplete(self):
+        self.first_run()
+        self.tree["Fm"][0]["md5Checksum"] = "b1"
+        self.contents["m1"] = JPEG + b"1-new"
+        from pokemon_box.sns_ocr import engine
+        real = engine.run_store
+
+        def limited(*a, **k):
+            out = real(*a, **k)
+            for i in out["images"]:
+                i["status"] = "未処理（時間上限）"
+            return out
+        with mock.patch("pokemon_box.sns_ocr.run.run_store", side_effect=limited):
+            self.run_job()
+        state = json.loads((self.work / "data" / "job_state.json").read_text(encoding="utf-8"))
+        self.assertTrue(state.get("incomplete"))
+
 
 class NeedFileTests(unittest.TestCase):
     def test_need_file_only_when_ocr_must_run(self):

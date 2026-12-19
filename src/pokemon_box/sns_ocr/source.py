@@ -252,6 +252,13 @@ def sync(source, inbox: Path, *, max_bytes: int = MAX_BYTES, skipped: list | Non
         rec = manifest.get(key)
         if isinstance(rec, dict) and rec.pop("deleted_at", None):    # 削除後に戻されたファイル
             write_manifest()
+        if isinstance(rec, dict) and rec.get("shop_id") and rec["shop_id"] != entry.shop_id:
+            # 別の店舗フォルダへ移された：古い店舗の観測として使い続けない（新しい画像として取り込み直す）
+            moved = manifest.pop(key)
+            manifest[f"{key}#moved:{moved['shop_id']}"] = {**moved, "deleted_at": datetime.now().isoformat(
+                timespec="seconds"), "moved_to": entry.shop_id}
+            write_manifest()
+            rec = None
         if rec and rec.get("version") == entry.version:
             if (inbox / rec.get("path", "")).is_file():
                 continue
@@ -283,7 +290,9 @@ def sync(source, inbox: Path, *, max_bytes: int = MAX_BYTES, skipped: list | Non
             continue
         target.parent.mkdir(parents=True, exist_ok=True)
         _atomic_write(target, data)
-        manifest[key] = {"version": entry.version, "path": rel, "name": entry.name, "size": len(data),
+        previous = [*((rec or {}).get("previous_sha256") or []),
+                    *([rec["sha256"]] if rec and rec.get("sha256") else [])]
+        manifest[key] = {"previous_sha256": previous, "version": entry.version, "path": rel, "name": entry.name, "size": len(data),
                          "shop_id": entry.shop_id, "file_id": entry.file_id, "md5": entry.md5,
                          "modified": entry.modified, "sha256": hashlib.sha256(data).hexdigest(),
                          "fetched_at": datetime.now().isoformat(timespec="seconds")}

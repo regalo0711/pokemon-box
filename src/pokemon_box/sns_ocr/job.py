@@ -24,6 +24,7 @@ SNS 3店舗の列以外は書かない。ログには件数だけを出す（公
 その中の「POP画像/<店舗>」が入力、「処理データ」に非公開データ、「確認用画像」に切り出し画像）。
 """
 import argparse
+import hashlib
 import json
 import os
 import tempfile
@@ -80,6 +81,16 @@ def _decided_ids(data_dir: Path) -> set:
 def _applied(data_dir: Path) -> dict:
     from .review import applied_state  # noqa: PLC0415
     return applied_state(Path(data_dir) / "approved.log")
+
+
+def _settings_digest(client, master_path) -> str:
+    """SNS 店舗の取得ON/OFF と商品マスタの要約。変われば省略しない（ON にした店舗・追加された商品の
+    価格を次の変更まで待たせない）。"""
+    from ..sheet_logging import read_layout  # noqa: PLC0415
+    from .publish import _enabled  # noqa: PLC0415
+    enabled = sorted(_enabled(read_layout(client)).items())
+    master = hashlib.sha256(Path(master_path).read_bytes()).hexdigest() if master_path else ""
+    return _digest([repr(enabled), master])
 
 
 def _latest_observations(data_dir: Path):
@@ -203,7 +214,9 @@ def run_job(*, client, source, work: Path, master_path: Path | None = None, mode
 
         def changes():
             ctx["dictionary_digest"] = _dictionary_digests(data, set(master_display))
+            ctx["settings_digest"] = _settings_digest(client, ctx["master"])
             found = {"new_images": ctx.get("new_images", 0),
+                     "settings": int(ctx["settings_digest"] != before.get("settings")),
                      "posts": int(ctx.get("posts_digest") != before.get("posts")),
                      "decisions": int(ctx.get("decisions_digest") != before.get("decisions")),
                      "dictionary": sum(1 for k, v in ctx["dictionary_digest"].items()
@@ -227,7 +240,8 @@ def run_job(*, client, source, work: Path, master_path: Path | None = None, mode
             for o in ctx["observations"]:
                 counts[str(o.review)] = counts.get(str(o.review), 0) + 1
             images = [i for r in results for i in r["images"]]
-            return {"rows": len(ctx["observations"]), **counts,
+            ctx["unfinished"] = sum(1 for i in images if str(i["status"]).startswith("未処理"))
+            return {"unfinished": ctx["unfinished"],"rows": len(ctx["observations"]), **counts,
                     "images": len(images), "ocr": sum(1 for i in images if i["status"] == "ok" and not i["cached"]),
                     "failed_images": sum(1 for i in images if i["status"].startswith("失敗"))}
         if not skipped:
@@ -260,8 +274,9 @@ def run_job(*, client, source, work: Path, master_path: Path | None = None, mode
         # 全工程が成功した回だけ「処理済みの状態」を記録する。失敗した回は incomplete を付け、
         # 次回は変更が無くても省略しない（確認待ち表示・価格反映の失敗を次回やり直す）
         done = ({"posts": ctx.get("posts_digest"), "decisions": ctx.get("decisions_digest"),
-                 "dictionary": ctx.get("dictionary_digest"), "completed_at": now.isoformat(timespec="seconds")}
-                if not report["errors"] else {**before, "incomplete": True})
+                 "dictionary": ctx.get("dictionary_digest"), "settings": ctx.get("settings_digest"),
+                 "completed_at": now.isoformat(timespec="seconds")}
+                if not report["errors"] and not ctx.get("unfinished") else {**before, "incomplete": True})
         (data / JOB_STATE_FILE).write_text(json.dumps(done, ensure_ascii=False, indent=1), encoding="utf-8")
     if state is not None:
         if skipped and _file_digest(data / SOURCES_FILE) == manifest_before:

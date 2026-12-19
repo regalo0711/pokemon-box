@@ -404,6 +404,19 @@ def shop_runs(current: list[PriceRecord], enabled: dict[str, bool]):
     return runs
 
 
+def _superseded_images(data_dir: Path) -> set:
+    import json  # noqa: PLC0415
+    path = Path(data_dir) / "sources.json"
+    try:
+        manifest = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    except ValueError:
+        return set()
+    current = {rec.get("sha256", "")[:16] for rec in manifest.values() if isinstance(rec, dict)}
+    old = {sha[:16] for rec in manifest.values() if isinstance(rec, dict)
+           for sha in rec.get("previous_sha256") or []}
+    return old - current
+
+
 def load_approved(data_dir: Path, *, run: str = "latest") -> list[SnsObservation]:
     """出力の入力：確認画面で承認した観測（approved/*.jsonl。同じ確認IDは最後の行が有効、
     withdrawn はそれ以前の承認を取り消す）＋店舗ごとの最新の処理結果のうち自動採用された観測。
@@ -423,6 +436,9 @@ def load_approved(data_dir: Path, *, run: str = "latest") -> list[SnsObservation
             rec = json.loads(line)
             latest[rec["review_id"]] = None if rec.get("withdrawn") else rec
     approved = [observation_from_dict(rec.get("observation", rec)) for rec in latest.values() if rec is not None]
+    # 同じ Drive ファイルの画像が差し替えられた（価格の訂正）：古い画像に付いた承認は現在価格に使わない
+    superseded = _superseded_images(data_dir)
+    approved = [o for o in approved if o.image_id not in superseded]
     # 店舗ごとの最新の処理結果（--stores で一部の店舗だけ処理しても、他店舗の結果を失わない）
     runs_dir = data_dir / "runs"
     run_dirs = sorted(p for p in runs_dir.iterdir() if (p / "observations.json").is_file()) \

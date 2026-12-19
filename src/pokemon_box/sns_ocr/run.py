@@ -37,7 +37,7 @@ def cached_entries(sources: dict | None, shop: str, inbox: Path) -> list[dict]:
     """取り込み台帳のうち、この店舗の・手元に画像ファイルが無い・sha256 が分かっている記録。"""
     out = []
     for rec in (sources or {}).values():
-        if not isinstance(rec, dict) or rec.get("shop_id") != shop or not rec.get("sha256"):
+        if not isinstance(rec, dict) or rec.get("shop_id") != shop or not rec.get("sha256") or rec.get("moved_to"):
             continue
         rel = rec.get("path", "")
         if rel and (Path(inbox) / rel).is_file():
