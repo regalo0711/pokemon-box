@@ -11,6 +11,7 @@ metadata / get_values / batch_update_values / batch_update。
 
 1行目は使い方の説明、2行目が見出し、3行目からがデータ（1〜2行目は固定表示）。
 """
+import re
 import unicodedata
 from datetime import datetime, timezone
 
@@ -259,7 +260,11 @@ def read_posts(client, *, game_hints: dict | None = None, write_status: bool = T
 # ---------------------------------------------------------------- 確認待ち（SNS確認）
 
 def _key_fields(row: dict) -> dict:
-    return {k: _text(row.get(k)) for k in ("商品ID", "認識価格", "状態", "価格区分")}
+    """記入後に認識結果が変わったかを見る項目。価格は桁区切り・空白を除いて比べる（シートが数値として返す
+    「6700」と表示用の「6,700」を同じ価格とみなす。表示形式の違いだけで要再確認にしない）。"""
+    out = {k: _text(row.get(k)) for k in ("商品ID", "認識価格", "状態", "価格区分")}
+    out["認識価格"] = re.sub(r"[,，\s]", "", out["認識価格"])
+    return out
 
 
 def _applied_row(rid: str, rec: dict, o, *, master: dict, labels: dict, crop: str) -> dict:

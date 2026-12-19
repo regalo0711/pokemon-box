@@ -190,6 +190,21 @@ class DecisionsTest(SheetBase):
         self.assertEqual(decisions, [])
         self.assertTrue(sr.outcomes({}, errors)[a].startswith(sr.STALE_PREFIX))
 
+    def test_price_shown_without_separator_is_not_a_change(self):
+        # シートが「6700」（数値）で返し、今の表示が「6,700」でも、同じ価格なら要再確認にしない
+        sr.write_queue(self.client, self.obs, master=MASTER, decided_ids=set())
+        a = self.rid("bancho", "r1c1")
+        shown = self.rows_by_id()[a][1]["認識価格"]
+        self.set_cells(a, 判定="承認", 確認者="山田", 認識価格=str(shown).replace(",", ""))
+        res = sr.write_queue(self.client, self.obs, master=MASTER, decided_ids=set())
+        self.assertEqual(res["stale"], 0)
+        decisions, errors = sr.read_decisions(self.client, master_ids=set(MASTER), known_ids=set(self.ids),
+                                              observations_by_id=self.ids, master=MASTER)
+        self.assertEqual([d.review_id for d in decisions], [a])
+        self.assertEqual(errors, [])
+        self.assertEqual(sr._key_fields({"認識価格": "6,700"}), sr._key_fields({"認識価格": 6700.0}))
+        self.assertNotEqual(sr._key_fields({"認識価格": "6,700"}), sr._key_fields({"認識価格": "6,200"}))
+
     def test_posted_time_typed_as_a_sheet_date_is_read(self):
         self.assertEqual(sr._posted_text(46375.5277777778), "2026-12-19 12:40")
         self.assertEqual(sr._posted_text(46375), "2026-12-19")         # 時刻なし → 日時エラーになる
