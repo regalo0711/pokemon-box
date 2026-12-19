@@ -73,7 +73,8 @@ jobs:
       # 定期実行では publish-all、手動実行では選んだ値（inputs は定期実行では空）
       # GAS起動（inputs.launch あり）も定期実行と同じ publish-all として扱う
       STORE_MODE: ${{ (github.event_name == 'schedule' || inputs.launch != '') && 'publish-all' || inputs.store_mode }}
-      SCHEDULED: ${{ github.event_name == 'schedule' || inputs.launch != '' }}
+      # 一時コピー（test_spreadsheet_id）へのGAS起動は検証用：価格履歴を書かないので --require-history を付けない
+      SCHEDULED: ${{ github.event_name == 'schedule' || (inputs.launch != '' && inputs.test_spreadsheet_id == '') }}
       LAUNCH: ${{ inputs.launch }}
     steps:
       # 定期実行の開始遅延の記録用（追加のAPI呼び出しなし）。ジョブ開始時刻を後の手順へ渡す

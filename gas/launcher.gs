@@ -55,7 +55,9 @@ function isoJst(date) {
 
 function slotKey(slot) { return isoJst(slot).slice(0, 16); }
 
-/** 起動すべき通常枠（無ければ null）。done は起動済みの枠キーの集合（オブジェクト）。 */
+/** 起動すべき通常枠（無ければ null）。done は起動済みの枠キーの集合（オブジェクト）。
+ *  新しい枠の時刻になったら、それより前の未起動の枠は再試行しない（新しい枠の更新が
+ *  同じ内容を反映し、13:30の更新は13:00の未実行を設定・ログに記録する）。 */
 function dueSlot(now, done) {
   var p = jstParts(now);
   for (var i = SLOTS.length - 1; i >= 0; i--) {
