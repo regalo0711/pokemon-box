@@ -1,0 +1,149 @@
+"""トレカメゾン：商品名・状態・価格・日付が文字で印字される。OCR が主、画像は補助。
+
+区画の格子（4×4・2×2・2×1）は固定しない。白い文字の行を見つけ、「¥価格」の行（右寄せ）を
+基準に、同じ行の左の文字＝状態ラベル、その上の行＝商品名、とまとめる。
+表の種類（通常・店頭・PickUp）は表題の文字で判定し、店頭限定は通常価格と混ぜない
+（price_kind と conditions_note を分ける）。ページ番号（例 1—2）と日付は右上から読む。
+価格は数字OCRの2回読み（pricecell）に加え、行全体の日本語OCRに含まれる数字と照合する。"""
+import re
+import unicodedata
+
+from ...models import Condition
+from .. import imaging, ocr, pricecell
+from ..models import Availability, PriceKind
+from .base import Context, ParseResult
+
+TEXT_WHITE = [((0, 0, 170), (179, 60, 255))]
+_LABEL = {"あり": Condition.SEALED, "なし": Condition.UNSEALED, "未開": Condition.UNOPENED}
+
+
+def _nfkc(s: str) -> str:
+    return unicodedata.normalize("NFKC", s).replace(" ", "")
+
+
+def _ocr_box(image, box, *, lang="jpn", psm=7, scale=2.0):
+    import cv2  # noqa: PLC0415
+    crop = imaging.crop(image, box, pad=4)
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    _, b = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+    b = cv2.resize(b, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+    b = cv2.copyMakeBorder(b, 16, 16, 16, 16, cv2.BORDER_CONSTANT, value=255)
+    return ocr.run_tesseract(cv2.cvtColor(b, cv2.COLOR_GRAY2BGR), lang=lang, psm=psm)
+
+
+class Parser:
+    shop_id = "maison"
+    version = "maison-2"
+
+    def parse(self, image, ctx: Context) -> ParseResult:
+        H, W = image.shape[:2]
+        result = ParseResult()
+        # 表題・日付・ページ：上部の白文字の行のうち、最も大きい行＝表題、右上の小さい行＝日付・ページ
+        top = image.copy()
+        top[int(H * 0.16):] = 0
+        tmask = imaging.color_mask(top, "w", {"w": TEXT_WHITE})
+        heads = imaging.text_lines(tmask, join=max(4, int(W * 0.012)), min_h=int(H * 0.006),
+                                   max_h=int(H * 0.08), min_w=int(W * 0.04))
+        title_box = max(heads, key=lambda b: b[3], default=None)
+        small = [b for b in heads if title_box and b[3] < title_box[3] * 0.6 and b[0] > W * 0.55]
+        title = _ocr_box(image, title_box, psm=7, scale=1.0)[0] if title_box else ""
+        head = _ocr_box(image, max(small, key=lambda b: b[0]), lang="eng", psm=7, scale=2.5)[0] if small else ""
+        title, head = _nfkc(title), _nfkc(head)
+        m = re.search(r"(20\d\d)/(\d{1,2})/(\d{1,2})", head)
+        result.pop_date = f"{m.group(1)}-{int(m.group(2)):02d}-{int(m.group(3)):02d}" if m else ""
+        pm = re.search(r"/(\d)\D{1,3}(\d)$", head)
+        page = f"{pm.group(1)}-{pm.group(2)}" if pm else ""
+        if "店頭" in title:
+            table, kind, note = "store_only", PriceKind.STORE_ONLY, "店頭限定"
+        elif re.search(r"pick|ピック", title, re.I):
+            table, kind, note = "pickup", PriceKind.PICKUP, ""
+        elif "価格表" in title or "買取" in title:
+            table, kind, note = "normal", PriceKind.NORMAL, ""
+        else:
+            table, kind, note = "", PriceKind.NORMAL, ""
+            result.layout_ok = False
+            result.notes.append(f"表題を読めない（{title}）")
+        result.notes.append(f"表題={title} 右上={head}")
+        # 白文字の行
+        body = image.copy()
+        body[:(title_box[1] + title_box[3] + 4) if title_box else int(H * 0.11)] = 0
+        body[int(H * 0.93):] = 0
+        mask = imaging.color_mask(body, "w", {"w": TEXT_WHITE})
+        lines = imaging.text_lines(mask, join=max(4, int(W * 0.008)), min_h=int(H * 0.008),
+                                   max_h=int(H * 0.08), min_w=int(W * 0.03))
+        # 価格の行：pricecell で4桁以上の数字列として読めるもの（右寄せ）
+        priced = []
+        for box in lines:
+            if box[2] > W * 0.45:
+                continue
+            cell = imaging.crop(image, box, pad=3)
+            tm = imaging.color_mask(cell, "w", {"w": TEXT_WHITE})
+            gl = pricecell.glyphs(tm)
+            if not gl or len(pricecell.price_run(gl, max(g[3] for g in gl))) < 5:
+                continue      # 「¥」＋4桁以上でなければ価格の行ではない
+            reading = pricecell.read_cell(pricecell.text_mask(cell, text_mask=tm, trim=0.0))
+            if reading.price is not None and reading.price >= 1000 or "不一致" in reading.reason:
+                priced.append((box, reading))
+        if not priced:
+            result.layout_ok = False
+            result.notes.append("価格の行が見つからない")
+            return result
+        cols = imaging.cluster_1d([b[0] + b[2] for b, _ in priced], W * 0.04)
+        panels = []
+        for ci, cx in enumerate(cols):
+            col = sorted(((b, r) for b, r in priced if abs(b[0] + b[2] - cx) <= W * 0.04), key=lambda t: t[0][1])
+            group = []
+            for b, r in col:
+                if group and b[1] - (group[-1][0][1] + group[-1][0][3]) > group[-1][0][3] * 1.6:
+                    panels.append((ci, group))
+                    group = []
+                group.append((b, r))
+            if group:
+                panels.append((ci, group))
+        rows = imaging.cluster_1d([g[0][0][1] for _, g in panels], H * 0.05)
+        result.layout = f"{len(cols)}x{len(rows)} {table}"
+        for ci, group in panels:
+            row = 1 + min(range(len(rows)), key=lambda i: abs(rows[i] - group[0][0][1]))
+            col = ci + 1
+            first = group[0][0]
+            labels = [self._left_of(lines, b) for b, _ in group]
+            left = min([lb[0] for lb in labels if lb] + [first[0]])
+            name_box = self._name_above(lines, first, left)
+            raw_name = _nfkc(_ocr_box(image, name_box, psm=7)[0]) if name_box else ""
+            pid, method, why = ctx.matcher.match_name(raw_name, game="pokemon")
+            item = ctx.matcher.by_id.get(pid)
+            for (box, reading), lb in zip(group, labels):
+                label = _nfkc(_ocr_box(image, lb, psm=7)[0]) if lb else ""
+                cond = next((c for k, c in _LABEL.items() if k in label), Condition.UNKNOWN)
+                obs = ctx.observation(
+                    slot=f"{page or 'p'}-r{row}c{col}", row=row, col=col, page=page, table_type=table,
+                    product_id=pid, product_name=item.name if item else "", raw_name=raw_name,
+                    game_type=item.game_type if item else "pokemon",
+                    product_type=item.product_type if item else "box",
+                    condition=cond, raw_condition=label, price=reading.price, price_text=reading.text,
+                    price_kind=kind, conditions_note=note,
+                    availability=reading.availability if reading.price is not None else Availability.UNDETERMINED,
+                    ocr_text=reading.text,
+                    confidence=min(reading.confidence, {"name": 0.95, "alias": 0.85}.get(method, 0.0)),
+                    match_method=method, pop_date=result.pop_date)
+                if reading.reason:
+                    obs.pend(reading.reason)
+                if not pid:
+                    obs.pend(f"商品を特定できない（{why}：{raw_name}）")
+                result.observations.append(obs)
+        return result
+
+    @staticmethod
+    def _left_of(lines, box):
+        """同じ高さで左にある文字の行（状態ラベル）。"""
+        cy = box[1] + box[3] / 2
+        cands = [l for l in lines if l[0] + l[2] <= box[0] + 2 and abs(l[1] + l[3] / 2 - cy) <= box[3] * 0.5
+                 and box[0] - (l[0] + l[2]) <= box[2] * 1.2]
+        return max(cands, key=lambda l: l[0]) if cands else None
+
+    @staticmethod
+    def _name_above(lines, first, left):
+        """最初の価格行のすぐ上で、左端がそろう行（商品名）。"""
+        cands = [l for l in lines if l[1] + l[3] <= first[1] and first[1] - (l[1] + l[3]) <= first[3] * 2.2
+                 and abs(l[0] - left) <= first[3] * 1.2]
+        return max(cands, key=lambda l: l[1]) if cands else None
