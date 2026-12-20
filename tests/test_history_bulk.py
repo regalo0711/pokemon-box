@@ -478,7 +478,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn('id="${token%:failed}"', text)
         self.assertIn('--failed-runs "$failed"', text)
         inputs = re.search(r"inputs:\n(.*?)\n\n", text, re.S).group(1)
-        self.assertLessEqual(len(re.findall(r"^      \w+:$", inputs, re.M)), 10)
+        # GitHub's limit for workflow_dispatch inputs (10 until 2025-12-04, now 25).
+        self.assertLessEqual(len(re.findall(r"^      \w+:$", inputs, re.M)), 25)
 
 
 if __name__ == "__main__":

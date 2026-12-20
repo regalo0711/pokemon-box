@@ -40,7 +40,9 @@ class WorkflowScheduleTests(unittest.TestCase):
     def test_scheduled_runs_publish_every_category_in_one_job(self):
         # Scheduled: BOX + both category sheets in the same publish-all job.
         # Manual: only the categories typed in (empty = BOX only).
-        self.assertIn("CATEGORIES: ${{ github.event_name == 'schedule' && "
+        # GAS launch: a normal update slot publishes the same; resale is BOX only.
+        self.assertIn("CATEGORIES: ${{ (github.event_name == 'schedule' || "
+                      "startsWith(inputs.launch, 'normal')) && "
                       "'pokemon_sets,one_piece_box' || inputs.categories }}", WORKFLOW)
         self.assertEqual(WORKFLOW.count("CATEGORIES:"), 1)
         self.assertNotIn("--categories", WORKFLOW)  # the pipeline reads CATEGORIES itself
@@ -54,8 +56,12 @@ class WorkflowScheduleTests(unittest.TestCase):
         self.assertNotIn("${{", block)  # one fixed group for manual and scheduled runs
 
     def test_scheduled_runs_publish_and_manual_runs_use_the_chosen_mode(self):
-        self.assertIn("STORE_MODE: ${{ github.event_name == 'schedule' && 'publish-all' "
-                      "|| inputs.store_mode }}", WORKFLOW)
+        self.assertIn("STORE_MODE: ${{ (github.event_name == 'schedule' || inputs.launch != '') "
+                      "&& 'publish-all' || inputs.store_mode }}", WORKFLOW)
+        # A GAS launch on a temporary copy writes no history, so it is not "scheduled"
+        # (no --require-history); its timing still comes from LAUNCH.
+        self.assertIn("SCHEDULED: ${{ github.event_name == 'schedule' || (inputs.launch != '' "
+                      "&& inputs.test_spreadsheet_id == '') }}", WORKFLOW)
         # Every step decides by the resolved mode; inputs.store_mode is empty on a schedule.
         self.assertEqual(WORKFLOW.count("inputs.store_mode"), 1)
 

@@ -18,6 +18,15 @@ job itself can see:
   処理時間 = job start → the 設定・ログ write.
 
 Only scheduled runs are recorded (manual runs have no slot).
+
+GAS launch (``LAUNCH`` = the workflow input ``launch``, sent by the launcher
+script at the operator's slots 10:30 / 13:00 / 13:30 / 15:30 / 19:30):
+``"<normal|resale>;<slot ISO>;<requested ISO>[;<target IDs>]"``.  Such a run
+records its own slot and the time the launch was requested; the GitHub cron
+is then only the backup and is skipped when a GAS run already covered its
+period.  The 13:00 slot is judged against 13:30 (反映完了), and the 13:30 run
+reports a 13:00 slot that never ran.  A resale run (再販更新) is recorded under
+its own kind and is skipped within ``RESALE_GAP`` of any other update.
 """
 import os
 from datetime import datetime, timedelta, timezone
@@ -26,6 +35,12 @@ from zoneinfo import ZoneInfo
 JST = ZoneInfo("Asia/Tokyo")
 SLOTS = ((9, 7), (12, 7), (15, 7), (19, 7))  # cron '7 0,3,6,10 * * *' in JST
 KIND = "定期実行"
+RESALE_KIND = "再販更新"
+SKIP_KIND = "重複省略"
+LAUNCH_SLOTS = ((10, 30), (13, 0), (13, 30), (15, 30), (19, 30))
+MAIN_SLOT, MAIN_DEADLINE, BACKUP_SLOT = (13, 0), (13, 30), (13, 30)
+RESALE_GAP = timedelta(minutes=10)
+_NOT_DONE = ("停止", "反映なし")
 SHOP = "全店舗"
 _PLANNED = "予定 "
 
@@ -106,10 +121,14 @@ def recorded_slots(rows: list[list[object]] | None) -> set[datetime]:
 def build_record(*, job_started_at: datetime | None, process_started_at: datetime,
                  fetch_started: datetime | None, fetch_ended: datetime | None,
                  ended_at: datetime, result: str,
-                 log_rows: list[list[object]] | None = None) -> dict:
+                 log_rows: list[list[object]] | None = None,
+                 launch: dict | None = None) -> dict:
     """Everything shown in the Actions summary and the 設定・ログ row."""
     start = job_started_at or process_started_at
     source = "ジョブ開始" if job_started_at else "処理開始で代用（ジョブ開始時刻なし）"
+    if launch is not None:
+        return _launch_record(launch, start, source, process_started_at, job_started_at,
+                              fetch_started, fetch_ended, ended_at, result, log_rows)
     slot = planned_slot(start)
     previous = previous_slot(slot)
     notes = []
@@ -128,14 +147,52 @@ def build_record(*, job_started_at: datetime | None, process_started_at: datetim
             "prepare": (process_started_at - job_started_at) if job_started_at else None,
             "fetch_started": fetch_started, "fetch_ended": fetch_ended,
             "ended": ended_at, "processing": ended_at - start,
-            "next_slot": next_slot(slot), "result": result, "notes": notes}
+            "next_slot": next_slot(slot), "result": result, "notes": notes,
+            "kind": KIND, "trigger": "cron", "requested": None, "alerts": []}
+
+
+def _at(slot: datetime, hm: tuple[int, int]) -> datetime:
+    local = slot.astimezone(JST)
+    return datetime(local.year, local.month, local.day, *hm, tzinfo=JST)
+
+
+def _launch_record(launch, start, source, process_started_at, job_started_at,
+                   fetch_started, fetch_ended, ended_at, result, log_rows) -> dict:
+    slot, resale = launch["slot"], launch["kind"] == "resale"
+    notes, alerts = [], []
+    if launch.get("targets"):
+        notes.append(f"対象商品 {len(launch['targets'])}件（今回はBOX全件を更新）")
+    local = slot.astimezone(JST)
+    if not resale and (local.hour, local.minute) == MAIN_SLOT:
+        deadline = _at(slot, MAIN_DEADLINE)
+        if ended_at <= deadline and result not in _NOT_DONE:
+            notes.append("13:30目標 達成")
+        else:
+            alerts.append(f"13:30目標 未達（反映 {_clock(ended_at)}、結果 {result}）")
+    if not resale and (local.hour, local.minute) == BACKUP_SLOT:
+        main = _at(slot, MAIN_SLOT)
+        if main not in recorded_slots(log_rows):
+            alerts.append(f"13:00の更新 未実行（{_slot_text(main)} の記録なし）")
+    return {"planned": slot, "started": start, "start_source": source,
+            "delay": start - slot,
+            "prepare": (process_started_at - job_started_at) if job_started_at else None,
+            "fetch_started": fetch_started, "fetch_ended": fetch_ended,
+            "ended": ended_at, "processing": ended_at - start,
+            "next_slot": None, "result": result, "notes": notes + alerts, "alerts": alerts,
+            "kind": RESALE_KIND if resale else KIND,
+            "trigger": "GAS（再販）" if resale else "GAS",
+            "requested": launch.get("requested")}
 
 
 def log_entry(record: dict) -> tuple:
     """One run-log row (kind, status, count, detail, shop); 件数 = 開始遅延（分）."""
-    parts = [f"{_PLANNED}{_slot_text(record['planned'])}",
-             f"開始 {_clock(record['started'], date=True)}（{record['start_source']}）",
-             f"開始遅延 {duration(record['delay'])}"]
+    parts = [f"{_PLANNED}{_slot_text(record['planned'])}"]
+    if record.get("trigger", "cron") != "cron":
+        parts.append(f"起動 {record['trigger']}")
+    if record.get("requested"):
+        parts.append(f"起動要求 {_clock(record['requested'], date=True)}")
+    parts += [f"開始 {_clock(record['started'], date=True)}（{record['start_source']}）",
+              f"開始遅延 {duration(record['delay'])}"]
     if record["fetch_started"] and record["fetch_ended"]:
         parts.append(f"価格取得 {_clock(record['fetch_started'])}〜{_clock(record['fetch_ended'])}"
                      f"（{duration(record['fetch_ended'] - record['fetch_started'])}）")
@@ -143,22 +200,97 @@ def log_entry(record: dict) -> tuple:
               f"処理時間 {duration(record['processing'])}（開始→記録）",
               f"結果 {record['result']}", "件数＝開始遅延（分）"]
     parts += record["notes"]
-    status = "warning" if record["notes"] else "info"
-    return (KIND, status, int(record["delay"].total_seconds() // 60), "｜".join(parts), SHOP)
+    status = "error" if record.get("alerts") else ("warning" if record["notes"] and record.get(
+        "trigger", "cron") == "cron" else "info")
+    return (record.get("kind", KIND), status, int(record["delay"].total_seconds() // 60),
+            "｜".join(parts), SHOP)
+
+
+def parse_launch(text: str | None) -> dict | None:
+    """The ``launch`` input, or None when empty.  Raises ValueError when malformed
+    (a launch that cannot be read must not run as an unrecorded update)."""
+    if not text or not str(text).strip():
+        return None
+    parts = [p.strip() for p in str(text).split(";")]
+    if len(parts) < 3 or parts[0] not in ("normal", "resale"):
+        raise ValueError(f"launch の形式が不正です: {text!r}")
+    slot, requested = parse_time(parts[1]), parse_time(parts[2])
+    if slot is None or requested is None:
+        raise ValueError(f"launch の時刻が不正です: {text!r}")
+    targets = tuple(t for t in (parts[3].split(",") if len(parts) > 3 else ()) if t.strip())
+    return {"kind": parts[0], "slot": slot, "requested": requested,
+            "targets": tuple(t.strip() for t in targets)}
+
+
+_FIELD = "｜"
+
+
+def _runs(rows) -> list[dict]:
+    """Completed update rows (定期実行 / 再販更新) of the run log."""
+    found = []
+    for row in rows or []:
+        row = (list(row) + [""] * 6)[:6]
+        if row[2] not in (KIND, RESALE_KIND) or not isinstance(row[5], str):
+            continue
+        fields = row[5].split(_FIELD)
+        info = {"kind": row[2], "gas": any(f.startswith("起動 GAS") for f in fields)}
+        for f in fields:
+            try:
+                if f.startswith(_PLANNED):
+                    info["slot"] = datetime.strptime(f[len(_PLANNED):len(_PLANNED) + 16],
+                                                     "%Y-%m-%d %H:%M").replace(tzinfo=JST)
+                elif f.startswith("開始 ") and "started" not in info:
+                    info["started"] = datetime.strptime(f[3:22], "%Y-%m-%d %H:%M:%S").replace(tzinfo=JST)
+                elif f.startswith("結果 "):
+                    info["result"] = f[3:]
+            except ValueError:
+                continue
+        if "slot" in info and not str(info.get("result", "")).startswith(_NOT_DONE):
+            found.append(info)
+    return found
+
+
+def skip_reason(timing: dict, log_rows, now: datetime) -> str | None:
+    """Why this update is not needed (None = run it).  Read from the run log
+    read at the start; a manual run is never skipped (no timing)."""
+    launch = timing.get("launch")
+    runs = _runs(log_rows)
+    if launch is None:  # the GitHub cron: only the backup of the GAS launch
+        if not any(r["gas"] for r in runs):
+            return None  # GAS launch not in use: the cron is the update
+        start = timing.get("job_started_at") or timing["process_started_at"]
+        slot = planned_slot(start)
+        done = [r for r in runs if r["gas"] and r["kind"] == KIND and r["slot"] >= slot]
+        if done:
+            return (f"予備cron（予定 {_slot_text(slot)}）：GAS起動の更新 "
+                    f"{_slot_text(done[-1]['slot'])} が反映済みのため省略")
+        return None
+    if launch["kind"] == "normal":
+        if any(r["kind"] == KIND and r["slot"] == launch["slot"] for r in runs):
+            return f"更新枠 {_slot_text(launch['slot'])} は反映済みのため省略"
+        return None
+    recent = [r for r in runs if r.get("started") and now - r["started"] < RESALE_GAP]
+    if recent:
+        return (f"再販更新：{duration(now - recent[-1]['started'])}前に更新済み"
+                f"（間隔{int(RESALE_GAP.total_seconds() // 60)}分未満）のため省略")
+    return None
 
 
 def summary_text(record: dict, *, finished_at: datetime | None = None,
                  final_result: str = "") -> str:
     """Markdown section for the Actions summary (start delay apart from processing)."""
     rows = [("予定（基準枠）", _slot_text(record["planned"])),
-            ("開始", f"{_clock(record['started'], date=True)}（{record['start_source']}）"),
+            ("起動", record.get("trigger", "cron"))]
+    if record.get("requested"):
+        rows.append(("起動要求", _clock(record["requested"], date=True)))
+    rows += [("開始", f"{_clock(record['started'], date=True)}（{record['start_source']}）"),
             ("開始遅延（予定→開始）", duration(record["delay"]))]
     if record["prepare"] is not None:
         rows.append(("準備（チェックアウト・認証・接続確認）", duration(record["prepare"])))
     if record["fetch_started"] and record["fetch_ended"]:
         rows.append(("価格取得", f"{_clock(record['fetch_started'])}〜{_clock(record['fetch_ended'])}"
                                  f"（{duration(record['fetch_ended'] - record['fetch_started'])}）"))
-    rows.append(("設定・ログ記録", _clock(record["ended"])))
+    rows.append(("シート反映完了（設定・ログ記録）", _clock(record["ended"])))
     rows.append(("処理時間（開始→記録）", duration(record["processing"])))
     if finished_at is not None:
         rows.append(("処理時間（開始→ステップ終了）", duration(finished_at - record["started"])))
@@ -178,7 +310,8 @@ def report(record: dict | None, *, finished_at: datetime | None = None,
         return
     try:
         for note in record["notes"]:
-            print(f"::warning title=定期実行の時刻::{note}")
+            level = "error" if note in record.get("alerts", ()) else "warning"
+            print(f"::{level} title=定期実行の時刻::{note}")
         path = os.environ.get("GITHUB_STEP_SUMMARY")
         if path:
             with open(path, "a", encoding="utf-8") as handle:
@@ -189,8 +322,13 @@ def report(record: dict | None, *, finished_at: datetime | None = None,
 
 
 def timing_from_env(environ=os.environ, *, now: datetime | None = None) -> dict | None:
-    """The timing holder for a scheduled run, or None for any other trigger."""
-    if environ.get("GITHUB_EVENT_NAME") != "schedule":
+    """The timing holder for a scheduled or GAS-launched run, or None for any
+    other trigger (a manual run)."""
+    launch = parse_launch(environ.get("LAUNCH"))
+    if environ.get("GITHUB_EVENT_NAME") != "schedule" and launch is None:
         return None
-    return {"job_started_at": parse_time(environ.get("JOB_STARTED_AT")),
-            "process_started_at": now or datetime.now(timezone.utc)}
+    timing = {"job_started_at": parse_time(environ.get("JOB_STARTED_AT")),
+              "process_started_at": now or datetime.now(timezone.utc)}
+    if launch is not None and environ.get("GITHUB_EVENT_NAME") != "schedule":
+        timing["launch"] = launch
+    return timing
