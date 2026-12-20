@@ -189,9 +189,18 @@ class StructureTests(unittest.TestCase):
                     names = [getattr(node, "module", None) or ""] + [a.name for a in node.names]
                     self.assertFalse(any("sns_ocr" in n for n in names), path.name)
         for wf in (ROOT / ".github" / "workflows").glob("*.yml"):
-            if wf.name == "sns-ocr.yml":      # SNS 専用の手動ワークフロー（既存の定期更新とは別）
+            if wf.name == "sns-ocr.yml":      # SNS 専用のワークフロー（既存の定期更新とは別）
                 text = wf.read_text(encoding="utf-8")
-                self.assertNotIn("schedule:\n", text.replace("# schedule", ""))   # 定期実行は未有効
+                # 第6段階：毎時の定期実行。既存の定期更新を待機中に取り消さないよう gate が先に確認する
+                self.assertIn("cron: '37 * * * *'", text)
+                self.assertIn("needs: gate", text)
+                self.assertIn("sheets-test.yml", text)
+                self.assertIn("group: pokemon-box-official-sheet", text)
+                self.assertIn("cancel-in-progress: false", text)
+                # 本番は本番用フォルダ、検証は検証用フォルダと一時コピー（test_target）
+                self.assertIn("vars.SNS_PROD_DRIVE_FOLDER_ID || vars.SNS_DRIVE_FOLDER_ID", text)
+                self.assertIn("python3 -m pokemon_box.test_target", text)
+                self.assertNotIn("HISTORY_SPREADSHEETS }}\n          SNS", text)
                 continue
             self.assertNotIn("sns_ocr", wf.read_text(encoding="utf-8"), wf.name)
 

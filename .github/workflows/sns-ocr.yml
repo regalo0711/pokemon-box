@@ -1,70 +1,148 @@
-# SNS POP 画像認識（検証用・手動実行のみ）。
-# 対象は検証用の一時コピー（test_spreadsheet_id、タイトルに「検証用・一時」）だけ。正式シートは test_target で拒否する。
+# SNS POP 画像認識（2026-12-20 第6段階で正式運用開始：トレカメゾンのみ ON。番長・だるま長野は 設定・ログ で OFF）。
+# 定期実行（毎時37分）：正式シート（vars.SPREADSHEET_ID）と本番用の非公開 Drive フォルダ（vars.SNS_PROD_DRIVE_FOLDER_ID）。
+#   本番フォルダには運用で入手した POP だけを置く（検証用画像・模擬投稿日時は置かない）。
+# 手動実行：既定は検証用の一時コピー（test_spreadsheet_id、タイトルに「検証用・一時」、検証用フォルダ vars.SNS_DRIVE_FOLDER_ID）。
+#   target=production の手動実行は正式シート・本番フォルダ（初回確認・再実行用）。
 # 価格履歴には書かない（SNS ジョブは価格履歴を扱わない。HISTORY_SPREADSHEETS も渡さない）。
-#
-# 定期実行は無効。有効化（下の schedule のコメント解除）・正式シートへの切り替えは別途ユーザーの承認が必要。
 # 既存の定期更新（sheets-test.yml）とは別ワークフロー。SNS の失敗は既存4店舗の価格更新に影響しない。
+#
+# 既存 WEB 4店舗の更新を優先：同じ concurrency グループは「待機中」を1件しか持てず、後から来た実行が
+# 待機中の実行を取り消す。SNS が既存の定期更新を取り消さないよう、gate ジョブ（グループ外）が
+# 既存の定期更新・他の SNS 実行が待機中／実行中なら、この SNS 実行を何もせずに終える（次の毎時で再試行）。
 #
 # mode:
 #   ocr-check  : 全画像を読み取り、結果を非公開 Drive フォルダ「OCR確認」にだけ保存（シートは商品マスタの読み取りのみ）
 #   dry-run    : 読み取りのみ（期限切れ除外・書き込みなし。商品マスタと画像一覧の件数）
 #   full       : 期限切れ除外 → 画像取込 → 確認シートの判定反映 → 読み取り → SNS 3店舗の列だけ反映
+#                （新しい画像・確認内容の変更がなければ OCR も価格の書き込みもしない）
 #   expire-only: 期限切れ（24時間）の SNS 価格の除外だけ
 # 公開リポジトリのため、ログには件数だけを出す（商品名・価格・画像・ID は出さない）。
 # 認識辞書・処理済み台帳・承認記録・画像は非公開の Drive フォルダに置き、artifact・cache には保存しない。
-name: SNS POP recognition (verification, manual only)
+name: SNS POP recognition
 
 on:
-  # 定期実行（毎時37分）は未有効。有効化にはユーザーの承認が必要：
-  # schedule:
-  #   - cron: '37 * * * *'
+  schedule:
+    - cron: '37 * * * *'
   workflow_dispatch:
     inputs:
+      target:
+        description: 'verification (temporary copy + verification folder) / production (official sheet + production folder)'
+        type: choice
+        default: verification
+        options: [verification, production]
       test_spreadsheet_id:
-        description: 'Required: ID of the restricted TEMPORARY verification copy (title contains 検証用・一時). The official sheet is refused'
+        description: 'verification only: ID of the restricted TEMPORARY verification copy (title contains 検証用・一時). The official sheet is refused'
         type: string
-        required: true
+        default: ''
       mode:
         description: 'ocr-check (OCR all images, results to the private Drive folder only) / dry-run (reads only) / full (images + review + SNS columns) / expire-only'
         type: choice
-        default: ocr-check
-        options: [ocr-check, dry-run, full, expire-only]
+        default: full
+        options: [full, ocr-check, dry-run, expire-only]
       force:
         description: 'full: run OCR, the review queue and publishing even if nothing changed'
         type: boolean
         default: false
 
-# 既存の定期更新と同じグループ（同じシートを同時に書かない）。
-# 注意：同じグループで「待機中」は1件だけ。後から来た実行が待機中の実行を取り消すため、
-# 既存の定期更新（UTC 0,3,6,10 時の7分＝日本時間 9:07・12:07・15:07・19:07）の前後には手動実行しない。
-# 手動実行を続けて2件以上キューに入れない（待機中の定期更新が取り消されうる）。
-concurrency:
-  group: pokemon-box-official-sheet
-  cancel-in-progress: false
-
 permissions:
   contents: read
-  id-token: write
 
 jobs:
-  sns:
+  # グループ外で先に確認：既存の定期更新（sheets-test.yml）や他の SNS 実行が待機中・実行中なら SNS を見送る。
+  gate:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 3
+    permissions:
+      actions: read
+    outputs:
+      go: ${{ steps.check.outputs.go }}
+      production: ${{ steps.check.outputs.production }}
     steps:
-      # 認証より前に止める：一時コピーの ID が空、または正式シートの ID が未設定なら実行しない
-      # （正式シートの ID が空だと test_target の「正式シートと同じ」判定が働かないため）
-      - name: Refuse a run without a temporary copy
+      - name: Yield to the existing scheduled update
+        id: check
         env:
-          TEST_ID: ${{ inputs.test_spreadsheet_id }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          EVENT: ${{ github.event_name }}
+          TARGET: ${{ inputs.target }}
+          PROD_FOLDER: ${{ vars.SNS_PROD_DRIVE_FOLDER_ID }}
           OFFICIAL_ID: ${{ vars.SPREADSHEET_ID }}
         run: |
-          if [ -z "$(printf '%s' "$TEST_ID" | tr -d '[:space:]')" ]; then
-            echo "::error title=実行を停止::test_spreadsheet_id（検証用の一時コピー）が必要です"; exit 1
+          production=false
+          if [ "$EVENT" = "schedule" ] || [ "$TARGET" = "production" ]; then production=true; fi
+          echo "production=$production" >> "$GITHUB_OUTPUT"
+          if [ "$production" = "true" ]; then
+            if [ -z "$(printf '%s' "$PROD_FOLDER" | tr -d '[:space:]')" ] || [ -z "$(printf '%s' "$OFFICIAL_ID" | tr -d '[:space:]')" ]; then
+              echo "::warning title=SNS 見送り::本番用の Drive フォルダ（SNS_PROD_DRIVE_FOLDER_ID）または SPREADSHEET_ID が未設定"
+              echo "go=false" >> "$GITHUB_OUTPUT"; exit 0
+            fi
           fi
-          if [ -z "$(printf '%s' "$OFFICIAL_ID" | tr -d '[:space:]')" ]; then
-            echo "::error title=実行を停止::Variables の SPREADSHEET_ID が空のため、正式シートを拒否できません"; exit 1
+          busy=$(python3 - <<'PY'
+          import json, os, urllib.request
+          def runs(workflow):
+              url = (f"https://api.github.com/repos/{os.environ['REPO']}/actions/workflows/{workflow}"
+                     "/runs?per_page=30")
+              req = urllib.request.Request(url, headers={"Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                                                         "Accept": "application/vnd.github+json"})
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  return json.load(r)["workflow_runs"]
+          me = int(os.environ["RUN_ID"])
+          main = [r for r in runs("sheets-test.yml") if r["status"] != "completed"]
+          sns = [r for r in runs("sns-ocr.yml") if r["status"] != "completed" and r["id"] != me]
+          print(len(main), len(sns))
+          PY
+          ) || { echo "::warning title=SNS 見送り::実行状況を確認できなかったため見送り"; echo "go=false" >> "$GITHUB_OUTPUT"; exit 0; }
+          read -r main sns <<< "$busy"
+          if [ "$main" != "0" ] || [ "$sns" != "0" ]; then
+            echo "::notice title=SNS 見送り::既存の定期更新 $main 件・他の SNS 実行 $sns 件が待機中または実行中（次の毎時で再試行）"
+            echo "- 見送り：既存の定期更新 $main 件・他の SNS $sns 件が未完了" >> "$GITHUB_STEP_SUMMARY"
+            echo "go=false" >> "$GITHUB_OUTPUT"; exit 0
           fi
-          echo "## SNS 検証実行（一時コピーのみ・価格履歴は書かない）" >> "$GITHUB_STEP_SUMMARY"
+          echo "go=true" >> "$GITHUB_OUTPUT"
+
+  sns:
+    needs: gate
+    if: ${{ needs.gate.outputs.go == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    # 既存の定期更新と同じグループ（同じシートを同時に書かない）。待機中の既存更新を取り消さないよう gate で先に確認済み。
+    concurrency:
+      group: pokemon-box-official-sheet
+      cancel-in-progress: false
+    env:
+      PRODUCTION: ${{ needs.gate.outputs.production }}
+      # 定期実行は常に full。手動実行は選んだ mode。
+      SNS_MODE: ${{ github.event_name == 'schedule' && 'full' || inputs.mode }}
+      TARGET_ID: ${{ needs.gate.outputs.production == 'true' && vars.SPREADSHEET_ID || inputs.test_spreadsheet_id }}
+      FOLDER_ID: ${{ needs.gate.outputs.production == 'true' && vars.SNS_PROD_DRIVE_FOLDER_ID || vars.SNS_DRIVE_FOLDER_ID }}
+    steps:
+      # 認証より前に止める：対象 ID・フォルダが空なら実行しない。検証では正式シートの ID も必要
+      # （空だと test_target の「正式シートと同じ」判定が働かないため）。本番と検証で同じフォルダは使わない。
+      - name: Refuse a run without a clear target
+        env:
+          OFFICIAL_ID: ${{ vars.SPREADSHEET_ID }}
+          VERIFY_FOLDER: ${{ vars.SNS_DRIVE_FOLDER_ID }}
+          PROD_FOLDER: ${{ vars.SNS_PROD_DRIVE_FOLDER_ID }}
+        run: |
+          blank() { [ -z "$(printf '%s' "$1" | tr -d '[:space:]')" ]; }
+          if blank "$TARGET_ID" || blank "$FOLDER_ID"; then
+            echo "::error title=実行を停止::対象シート（検証は test_spreadsheet_id）または Drive フォルダが未指定です"; exit 1
+          fi
+          if blank "$OFFICIAL_ID"; then
+            echo "::error title=実行を停止::Variables の SPREADSHEET_ID が空です"; exit 1
+          fi
+          if [ -n "$PROD_FOLDER" ] && [ "$PROD_FOLDER" = "$VERIFY_FOLDER" ]; then
+            echo "::error title=実行を停止::本番用と検証用の Drive フォルダが同じです（検証用画像を正式価格にしない）"; exit 1
+          fi
+          if [ "$PRODUCTION" = "true" ]; then
+            echo "## SNS 本番実行（正式シート・本番フォルダ・mode: $SNS_MODE・価格履歴は書かない）" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "## SNS 検証実行（一時コピーのみ・mode: $SNS_MODE・価格履歴は書かない）" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Check out repository
         uses: actions/checkout@v5
@@ -83,6 +161,7 @@ jobs:
           create_credentials_file: false
 
       - name: Verify the temporary-copy target strictly
+        if: ${{ needs.gate.outputs.production != 'true' }}
         env:
           ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
           TEST_SPREADSHEET_ID: ${{ inputs.test_spreadsheet_id }}
@@ -92,7 +171,7 @@ jobs:
         run: python3 -m pokemon_box.test_target
 
       - name: Install OCR (free, from Ubuntu and PyPI)
-        if: ${{ inputs.mode != 'expire-only' }}
+        if: ${{ env.SNS_MODE != 'expire-only' }}
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq tesseract-ocr tesseract-ocr-jpn tesseract-ocr-jpn-vert
@@ -108,9 +187,8 @@ jobs:
       - name: Run the SNS job
         env:
           ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
-          SPREADSHEET_ID: ${{ inputs.test_spreadsheet_id }}
-          SNS_DRIVE_FOLDER_ID: ${{ vars.SNS_DRIVE_FOLDER_ID }}
-          SNS_MODE: ${{ inputs.mode }}
+          SPREADSHEET_ID: ${{ env.TARGET_ID }}
+          SNS_DRIVE_FOLDER_ID: ${{ env.FOLDER_ID }}
           SNS_FORCE: ${{ inputs.force && '1' || '' }}
           SNS_UPDATE_STORE_ROWS: ${{ vars.SNS_UPDATE_STORE_ROWS }}
           PYTHONPATH: src:.
