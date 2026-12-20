@@ -5,6 +5,7 @@
 表の種類（通常・店頭・PickUp）は表題の文字で判定し、店頭限定は通常価格と混ぜない
 （price_kind と conditions_note を分ける）。ページ番号（例 1—2）と日付は右上から読む。
 価格は数字OCRの2回読み（pricecell）に加え、行全体の日本語OCRに含まれる数字と照合する。"""
+import os
 import re
 import unicodedata
 
@@ -19,6 +20,41 @@ _LABEL = {"あり": Condition.SEALED, "なし": Condition.UNSEALED, "未開": Co
 
 def _nfkc(s: str) -> str:
     return unicodedata.normalize("NFKC", s).replace(" ", "")
+
+
+# 『店頭買取価格表』を比較に含める切替（既定 OFF＝店頭は比較外・履歴のみ）。設定はこの1か所。
+STOREFRONT_SWITCH_ENV = "SNS_MAISON_STOREFRONT_AS_NORMAL"
+STOREFRONT_TITLE = "店頭買取価格表"
+_STOREFRONT_EXCLUDE = ("限定", "のみ")   # 『店頭限定』『店頭のみ』は切替に関係なく比較外
+
+
+def storefront_as_normal(env=None) -> bool:
+    """切替が ON か（環境変数 SNS_MAISON_STOREFRONT_AS_NORMAL が 1/true/yes/on）。"""
+    value = (os.environ if env is None else env).get(STOREFRONT_SWITCH_ENV, "")
+    return value.strip().lower() in ("1", "true", "yes", "on")
+
+
+def is_storefront_title(title: str) -> bool:
+    """表題が『店頭買取価格表』そのもの（『店頭限定』『店頭のみ』を含まない）か。"""
+    title = _nfkc(title)
+    return STOREFRONT_TITLE in title and not any(w in title for w in _STOREFRONT_EXCLUDE)
+
+
+def classify_title(title: str, *, as_normal: bool | None = None) -> tuple[str, PriceKind, str]:
+    """表題 → (table_type, price_kind, conditions_note)。読めなければ table_type が空。
+
+    切替 ON のときだけ『店頭買取価格表』を通常価格（NORMAL）とし、conditions_note に表題を残す。"""
+    if as_normal is None:
+        as_normal = storefront_as_normal()
+    if "店頭" in title:
+        if as_normal and is_storefront_title(title):
+            return "storefront", PriceKind.NORMAL, STOREFRONT_TITLE
+        return "store_only", PriceKind.STORE_ONLY, "店頭限定"
+    if re.search(r"pick|ピック", title, re.I):
+        return "pickup", PriceKind.PICKUP, ""
+    if "価格表" in title or "買取" in title:
+        return "normal", PriceKind.NORMAL, ""
+    return "", PriceKind.NORMAL, ""
 
 
 def _ocr_box(image, box, *, lang="jpn", psm=7, scale=2.0):
@@ -54,14 +90,8 @@ class Parser:
         result.pop_date = f"{m.group(1)}-{int(m.group(2)):02d}-{int(m.group(3)):02d}" if m else ""
         pm = re.search(r"/(\d)\D{1,3}(\d)$", head)
         page = f"{pm.group(1)}-{pm.group(2)}" if pm else ""
-        if "店頭" in title:
-            table, kind, note = "store_only", PriceKind.STORE_ONLY, "店頭限定"
-        elif re.search(r"pick|ピック", title, re.I):
-            table, kind, note = "pickup", PriceKind.PICKUP, ""
-        elif "価格表" in title or "買取" in title:
-            table, kind, note = "normal", PriceKind.NORMAL, ""
-        else:
-            table, kind, note = "", PriceKind.NORMAL, ""
+        table, kind, note = classify_title(title)
+        if not table:
             result.layout_ok = False
             result.notes.append(f"表題を読めない（{title}）")
         result.notes.append(f"表題={title} 右上={head}")

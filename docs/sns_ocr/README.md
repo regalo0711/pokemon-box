@@ -1,10 +1,21 @@
 # SNS系店舗 POP画像認識（実証段階）
 
-作成 2026-12-19 / ブランチ `dev9/sns-ocr`（main へは未反映）
+作成 2026-12-19 / 2026-12-20 に main へ反映済み（本番導入後）
 
 X に掲載される買取価格POP（だるま買取 長野店・買取番長・トレカメゾン）の画像から、BOX買取価格を
-読み取る独立モジュール。**正式運用ルート（`pipeline.py`・定期実行・正式シート）からは呼ばれない。**
+読み取るモジュール。既存4店舗の更新（`pipeline.py`・1日4回）とは別に、専用のワークフロー
+（`.github/workflows/sns-ocr.yml`、毎時37分頃）から正式シートの SNS 店舗の列へ反映する。
 3店舗の取得（`shops.py` の collector）は None のまま。X への自動アクセスは行わず、画像は手動で投入する。
+（以下の第1〜第4段階の節は、各段階の作成時点の記述を残している。現在の状態は次の節を優先する。）
+
+## 現在の状態（2026-12-20 時点。詳細は `staff_guide.md`「店舗別の稼働状態」）
+
+- 番長：正式ON。BOX 37商品・比較価格 67件。
+- メゾン：認識は正常。表題が『店頭買取価格表』のため現在は比較外で、本人（オーナー）の判断待ち
+  （含める場合の切替 `SNS_MAISON_STOREFRONT_AS_NORMAL` は maison-storefront-switch で用意済み・既定 OFF）。
+- だるま長野：画像に状態表記が無いため OFF。投稿本文に状態が入れば再評価する。
+- 認識辞書 168件：本番 Drive への差し替えが本人の操作待ち。差し替えるまでは現行の辞書で動く。
+- X の自動取得は行わない（画像は手動で Drive に保存する）。
 
 ## 構成
 
@@ -47,6 +58,10 @@ tests/test_sns_ocr.py ほか test_sns_{ledger,dictionary,review,posts,export}.py
 
 メゾンの表の種類（通常・店頭・PickUp）は表題の文字で判定し、店頭限定は `price_kind=store_only`・
 `conditions_note=店頭限定` として通常価格と混ぜない。カートンは `price_kind=carton` で BOX の比較から外す。
+
+切替 `SNS_MAISON_STOREFRONT_AS_NORMAL`（既定 OFF＝店頭は比較外・履歴のみ。設定は `stores/maison.py` の1か所）：
+ON（`1`/`true`/`yes`/`on`）にするとメゾンの表題『店頭買取価格表』だけを `price_kind=normal`・`conditions_note=店頭買取価格表` として比較に含める（『店頭限定』『店頭のみ』・他店舗・カートン・停止は従来どおり比較外）。
+切り替えはワークフロー（`.github/workflows/sns-ocr.yml`）の実行環境にこの環境変数を追加・削除するだけ。ON 前に読んだ画像は再読み取りまで比較外のまま、OFF に戻すと ON 中に読んだ行も比較外に戻る。
 
 ## 安全設計（誤った価格を自動採用しない）
 
@@ -150,7 +165,7 @@ OpenCV・NumPy・Tesseract（jpn・eng）が必要。`PYTHONPATH=src:.`、デー
 - 手動実行：`python -m pokemon_box.sns_ocr.job --mode full --force`（または `SNS_FORCE=1`）。
   スタッフ・管理者は GitHub の Actions →「SNS POP recognition」→「Run workflow」で mode=full、
   force にチェックして実行する（定期実行を待たずに承認済み価格を反映する）。
-- 定期実行のひな形：`sns-ocr.workflow.yml.example`（未有効。有効化は承認が必要）。
+- 定期実行のひな形：`sns-ocr.workflow.yml.example`（作成時のひな形。現在は `.github/workflows/sns-ocr.yml` として有効）。
 - スタッフの操作手順：`staff_guide.md`。
 
 ## 実証試験の実行
@@ -177,5 +192,8 @@ SNS_OCR_TESSERACT=<tesseract> TESSDATA_PREFIX=<tessdata> PYTHONPATH=src:. \
 
 ## 未実装・次の工程
 
-- GitHub Actions 上での実行（ワークフローの追加・Drive 権限・Variables は承認後）
-- 正式シートへの数式変更の適用と、SNS 店舗の正式運用（店舗ごとに承認）
+GitHub Actions 上での毎時実行と、番長の正式運用（正式シートへの反映）は 2026-12-20 に開始済み。残りは次のとおり。
+
+- メゾン：表題『店頭買取価格表』の POP を比較に含めるか（本人の判断。切替は用意済み・既定 OFF）
+- だるま長野：投稿本文に状態が入るようになったら再評価（それまで OFF）
+- 認識辞書 168件の本番 Drive への差し替え（本人の操作待ち）
