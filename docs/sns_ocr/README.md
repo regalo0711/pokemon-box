@@ -48,6 +48,10 @@ tests/test_sns_ocr.py ほか test_sns_{ledger,dictionary,review,posts,export}.py
 メゾンの表の種類（通常・店頭・PickUp）は表題の文字で判定し、店頭限定は `price_kind=store_only`・
 `conditions_note=店頭限定` として通常価格と混ぜない。カートンは `price_kind=carton` で BOX の比較から外す。
 
+切替 `SNS_MAISON_STOREFRONT_AS_NORMAL`（既定 OFF＝店頭は比較外・履歴のみ。設定は `stores/maison.py` の1か所）：
+ON（`1`/`true`/`yes`/`on`）にするとメゾンの表題『店頭買取価格表』だけを `price_kind=normal`・`conditions_note=店頭買取価格表` として比較に含める（『店頭限定』『店頭のみ』・他店舗・カートン・停止は従来どおり比較外）。
+切り替えはワークフロー（`.github/workflows/sns-ocr.yml`）の実行環境にこの環境変数を追加・削除するだけ。ON 前に読んだ画像は再読み取りまで比較外のまま、OFF に戻すと ON 中に読んだ行も比較外に戻る。
+
 ## 安全設計（誤った価格を自動採用しない）
 
 自動採用は、次の全てを満たすときだけ。1つでも欠ければ「確認待ち」（理由つき）。

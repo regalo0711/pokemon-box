@@ -48,7 +48,7 @@ from __future__ import annotations
 
 import csv
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
 
@@ -62,6 +62,7 @@ from ..raw_export import RAW_COLUMNS, _listing_row
 from ..sheet_schema import MASTER_COLUMNS, header_index
 from ..shops import SHOP_BY_ID
 from .models import Availability, PriceKind, Review, SnsObservation
+from .stores.maison import STOREFRONT_TITLE, storefront_as_normal
 
 JST = timezone(timedelta(hours=9))
 SNS_TTL = timedelta(hours=24)
@@ -261,6 +262,17 @@ def _record(obs: SnsObservation, master_names: dict[str, str] | None,
     return record, ""
 
 
+def _storefront_effective(obs: SnsObservation, storefront_on: bool) -> SnsObservation:
+    """メゾン『店頭買取価格表』を切替 ON のときだけ通常価格として比較に含める。
+
+    切替 ON で読み取った行（price_kind=NORMAL・conditions_note=店頭買取価格表）は、切替を OFF に
+    戻した後は従来どおり店頭限定（比較外・履歴のみ）として扱う。他店舗・他の区分は変えない。"""
+    if (not storefront_on and obs.shop_id == "maison" and obs.price_kind == PriceKind.NORMAL
+            and obs.conditions_note == STOREFRONT_TITLE):
+        return replace(obs, price_kind=PriceKind.STORE_ONLY)
+    return obs
+
+
 def to_price_records(approved: list[SnsObservation], *, now: datetime,
                      master_names: dict[str, str] | None = None
                      ) -> tuple[list[PriceRecord], list[PriceRecord], list[tuple]]:
@@ -275,13 +287,15 @@ def to_price_records(approved: list[SnsObservation], *, now: datetime,
     history: list[PriceRecord] = []
     skipped: list[tuple] = []
     slots: dict[tuple, list[_Item]] = {}
+    storefront_on = storefront_as_normal()
     for obs in approved:
-        record, reason = _record(obs, master_names, now)
+        effective = _storefront_effective(obs, storefront_on)   # skipped には元の観測を残す
+        record, reason = _record(effective, master_names, now)
         if record is None:
             skipped.append((obs, reason))
             continue
         history.append(record)
-        if obs.price_kind == PriceKind.STORE_ONLY:
+        if effective.price_kind == PriceKind.STORE_ONLY:
             skipped.append((obs, STORE_ONLY))
             continue
         if obs.price_kind == PriceKind.CARTON:
