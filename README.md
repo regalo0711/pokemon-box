@@ -18,6 +18,8 @@
 
 運用準備（成果物の確認方法、リポジトリの非公開化、定期実行案）は [運用準備](docs/operations_plan_2026-12-12.md)、SNS系3店舗の価格表確認資料は [SNS系3店舗の確認資料](docs/sns_stores_review_2026-12-12.md) にまとめています。
 
+起動用GAS（トークン登録・試運転・本番起動・停止）と再販モードの使い方は [起動用GAS・再販モード 運用手順書](docs/launch_and_resale_operations.md) にまとめています。
+
 ## 構成
 
 - `src/pokemon_box/models.py`: 価格レコードと比較結果
