@@ -13,7 +13,12 @@
  * Actions 側でも、同じ枠の反映済み・10分以内の更新は取得せずに省略する。
  *
  * スクリプトプロパティ（値はセル・ログ・リポジトリに書かない）：
- *   GITHUB_TOKEN       Fine-grained token（pokemon-box のみ、Actions: Read and write）
+ *   GH_APP_ID          GitHub App の App ID（または Client ID）。秘密ではない
+ *   GH_APP_PRIVATE_KEY GitHub App の秘密鍵（.pem の中身をそのまま。改行が消えても可）
+ *   GH_APP_INSTALLATION_ID 任意。未設定なら初回に自動で調べて保存する（秘密ではない）
+ *   GITHUB_TOKEN       予備の Fine-grained token（pokemon-box のみ、Actions: Read and write）。
+ *                      App の2項目があれば App で1時間有効のトークンを起動のたびに発行し、
+ *                      App で起動できないときだけこちらを使う。どちらも失敗した枠は予備cronが更新する
  *   SPREADSHEET_ID     設定・ログを読むシート（正式または一時コピー）
  *   TEST_SPREADSHEET_ID 任意。指定すると Actions は一時コピーに対して実行（価格履歴は書かない）
  *   ENABLED            'true' のときだけ dispatch する（それ以外は記録のみ＝試運転）
@@ -127,6 +132,70 @@ function mainSlotDone(details, now) {
   }
   return false;
 }
+
+/* ---------- GitHub App 認証（純粋な関数。秘密鍵・トークンはログに出さない） ---------- */
+
+var B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+function b64Decode(text) {
+  var clean = String(text).replace(/[^A-Za-z0-9+\/]/g, '');
+  var out = [], buf = 0, bits = 0;
+  for (var i = 0; i < clean.length; i++) {
+    buf = (buf << 6) | B64.indexOf(clean.charAt(i));
+    bits += 6;
+    if (bits >= 8) { bits -= 8; out.push((buf >> bits) & 255); }
+  }
+  return out;
+}
+
+function b64Encode(bytes) {
+  var out = '';
+  for (var i = 0; i < bytes.length; i += 3) {
+    var n = (bytes[i] << 16) | ((bytes[i + 1] || 0) << 8) | (bytes[i + 2] || 0);
+    out += B64.charAt((n >> 18) & 63) + B64.charAt((n >> 12) & 63) +
+        (i + 1 < bytes.length ? B64.charAt((n >> 6) & 63) : '=') +
+        (i + 2 < bytes.length ? B64.charAt(n & 63) : '=');
+  }
+  return out;
+}
+
+function derLength(n) {
+  if (n < 128) return [n];
+  var bytes = [];
+  while (n > 0) { bytes.unshift(n & 255); n = n >> 8; }
+  return [128 | bytes.length].concat(bytes);
+}
+
+/**
+ * GitHub の秘密鍵（PKCS#1「BEGIN RSA PRIVATE KEY」）を、GAS の署名関数が読める
+ * PKCS#8「BEGIN PRIVATE KEY」に包み直す。既に PKCS#8 ならそのまま整形して返す。
+ * スクリプトプロパティに貼ったときに改行が空白に変わっていても読める。
+ */
+function toPkcs8Pem(pem) {
+  var text = String(pem || '');
+  var pkcs1 = /BEGIN RSA PRIVATE KEY/.test(text);
+  if (!pkcs1 && !/BEGIN PRIVATE KEY/.test(text)) throw new Error('秘密鍵の形式が不明です');
+  var body = text.replace(/-----(BEGIN|END)[^-]*-----/g, '');
+  var der = b64Decode(body);
+  if (der.length < 64 || der[0] !== 0x30) throw new Error('秘密鍵を読めません');
+  if (pkcs1) {
+    // PrivateKeyInfo ::= SEQUENCE { INTEGER 0, AlgorithmIdentifier rsaEncryption, OCTET STRING pkcs1 }
+    var alg = [0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00];
+    var inner = [0x02, 0x01, 0x00].concat(alg, [0x04], derLength(der.length), der);
+    der = [0x30].concat(derLength(inner.length), inner);
+  }
+  var b64 = b64Encode(der), lines = [];
+  for (var i = 0; i < b64.length; i += 64) lines.push(b64.slice(i, i + 64));
+  return '-----BEGIN PRIVATE KEY-----\n' + lines.join('\n') + '\n-----END PRIVATE KEY-----\n';
+}
+
+/** App の JWT の中身。時計のずれに備えて60秒前から、有効は9分（GitHub の上限は10分）。 */
+function appJwtClaims(now, appId) {
+  var sec = Math.floor(now.getTime() / 1000);
+  return {iat: sec - 60, exp: sec + 540, iss: String(appId)};
+}
+
+function b64Url(text) { return text.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); }
 
 /* ---------- GAS 固有の処理 ---------- */
 
@@ -248,24 +317,105 @@ function dispatch_(kind, slot, requested, targets) {
     console.log('試運転（ENABLED≠true）：起動せず記録のみ ' + inputs.launch);
     return 0;
   }
-  var token = props.getProperty('GITHUB_TOKEN');
-  if (!token) { console.log('GITHUB_TOKEN 未設定（起動できません）'); return -2; }
-  var response;
+  var tried = [];
+  var app = appToken_(props);
+  if (app.token) tried.push({how: 'App', token: app.token});
+  var pat = props.getProperty('GITHUB_TOKEN');
+  if (pat) tried.push({how: 'PAT', token: pat});
+  if (!tried.length) {
+    console.log('認証情報なし（App: ' + app.note + '、GITHUB_TOKEN 未設定）。予備cronが更新します');
+    return -2;
+  }
+  var code = -1;
+  for (var i = 0; i < tried.length; i++) {
+    code = postDispatch_(tried[i].token, inputs);
+    console.log('dispatch ' + kind + ' ' + inputs.launch + ' → ' + code + '（' + tried[i].how + '）' +
+                (tried[i].how === 'PAT' && app.note ? ' App: ' + app.note : ''));
+    if (code !== 401 && code !== 403 && code !== 404) break;  // 認証以外の失敗は別の鍵でも同じ
+    console.log(tried[i].how + ' の認証に失敗（有効期限・権限・インストールを確認）');
+  }
+  return code;
+}
+
+function postDispatch_(token, inputs) {
   try {
-    response = UrlFetchApp.fetch(
+    return UrlFetchApp.fetch(
       'https://api.github.com/repos/' + REPO + '/actions/workflows/' + WORKFLOW + '/dispatches', {
         method: 'post', contentType: 'application/json', muteHttpExceptions: true,
-        headers: {Authorization: 'Bearer ' + token, Accept: 'application/vnd.github+json',
-                  'X-GitHub-Api-Version': '2022-11-28'},
-        payload: JSON.stringify({ref: 'main', inputs: inputs})});
+        headers: ghHeaders_('Bearer ' + token),
+        payload: JSON.stringify({ref: 'main', inputs: inputs})}).getResponseCode();
   } catch (e) {
-    console.log('dispatch ' + kind + ' 通信失敗（次の tick で再試行）');
-    return -1;
+    return -1;  // 通信失敗（次の tick で再試行）
   }
-  var code = response.getResponseCode();
-  console.log('dispatch ' + kind + ' ' + inputs.launch + ' → ' + code);
-  if (code === 401 || code === 403) console.log('トークンの更新が必要です（有効期限・権限を確認）');
-  return code;
+}
+
+function ghHeaders_(auth) {
+  return {Authorization: auth, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28'};
+}
+
+/**
+ * GitHub App のインストールトークン（1時間有効、pokemon-box・Actions 書き込みのみ）を発行する。
+ * 保存はしない（起動のたびに発行）。戻り値 {token, note}。note は失敗理由（秘密を含まない）。
+ */
+function appToken_(props) {
+  var appId = props.getProperty('GH_APP_ID');
+  var key = props.getProperty('GH_APP_PRIVATE_KEY');
+  if (!appId || !key) return {token: null, note: ''};
+  try {
+    var header = b64Url(Utilities.base64EncodeWebSafe(JSON.stringify({alg: 'RS256', typ: 'JWT'})));
+    var claims = b64Url(Utilities.base64EncodeWebSafe(JSON.stringify(appJwtClaims(new Date(), appId))));
+    var signature = Utilities.computeRsaSha256Signature(header + '.' + claims, toPkcs8Pem(key));
+    var jwt = header + '.' + claims + '.' + b64Url(Utilities.base64EncodeWebSafe(signature));
+  } catch (e) {
+    return {token: null, note: '秘密鍵を読めません'};
+  }
+  var api = 'https://api.github.com';
+  var installation = props.getProperty('GH_APP_INSTALLATION_ID');
+  try {
+    if (!installation) {
+      var found = UrlFetchApp.fetch(api + '/repos/' + REPO + '/installation',
+          {headers: ghHeaders_('Bearer ' + jwt), muteHttpExceptions: true});
+      if (found.getResponseCode() !== 200) return {token: null, note: 'インストール未確認 ' + found.getResponseCode()};
+      installation = String(JSON.parse(found.getContentText()).id);
+      props.setProperty('GH_APP_INSTALLATION_ID', installation);
+    }
+    var issued = UrlFetchApp.fetch(api + '/app/installations/' + installation + '/access_tokens', {
+      method: 'post', contentType: 'application/json', muteHttpExceptions: true,
+      headers: ghHeaders_('Bearer ' + jwt),
+      payload: JSON.stringify({repositories: [REPO.split('/')[1]], permissions: {actions: 'write'}})});
+    if (issued.getResponseCode() !== 201) {
+      if (issued.getResponseCode() === 404) props.deleteProperty('GH_APP_INSTALLATION_ID');  // 入れ直しに備える
+      return {token: null, note: 'トークン発行失敗 ' + issued.getResponseCode()};
+    }
+    return {token: JSON.parse(issued.getContentText()).token, note: ''};
+  } catch (e) {
+    return {token: null, note: '通信失敗'};
+  }
+}
+
+/**
+ * 手動で1回実行する確認用：App でトークンを発行し、起動の権限があるかを確かめる。
+ * 存在しないブランチを指定して dispatch するので、Actions は動かない
+ * （422＝権限あり・ブランチなし、403＝権限なし）。トークンの値は表示しない。
+ */
+function checkAppAuth() {
+  var props = PropertiesService.getScriptProperties();
+  var app = appToken_(props);
+  if (!app.token) return 'App のトークンを発行できません：' + (app.note || 'GH_APP_ID と GH_APP_PRIVATE_KEY が未設定');
+  var code;
+  try {
+    code = UrlFetchApp.fetch(
+      'https://api.github.com/repos/' + REPO + '/actions/workflows/' + WORKFLOW + '/dispatches', {
+        method: 'post', contentType: 'application/json', muteHttpExceptions: true,
+        headers: ghHeaders_('Bearer ' + app.token),
+        payload: JSON.stringify({ref: 'app-auth-check-no-such-branch', inputs: {}})}).getResponseCode();
+  } catch (e) {
+    return '通信失敗';
+  }
+  var result = code === 422 ? 'OK：App で起動できます（確認用の空起動は ' + code + ' で拒否＝Actions は動いていません）'
+      : 'NG：起動の権限がありません（応答 ' + code + '）';
+  console.log(result);
+  return result;
 }
 
 /**
