@@ -56,26 +56,28 @@ class AppAuthTests(unittest.TestCase):
             text = pkcs1.read_text()
         self.assertIn("BEGIN RSA PRIVATE KEY", text)
         flat = text.replace("\n", " ")  # プロパティ画面で改行が空白になった場合
+        # 2026-12-21 実際に起きた形：「-----BEGIN/END …-----」の行が欠け、改行が空白になった本文だけ
+        bare = " ".join(line for line in text.splitlines() if "-----" not in line)
+        bare8 = " ".join(line for line in want.splitlines() if "-----" not in line)
         got = self.run_js(
-            "var a = toPkcs8Pem(%s), b = toPkcs8Pem(%s), c = toPkcs8Pem(a);"
-            "JSON.stringify([a, b, c]);" % (json.dumps(text), json.dumps(flat)))
-        a, b, c = json.loads(got)
-        self.assertEqual(a, want)
-        self.assertEqual(b, want)
-        self.assertEqual(c, want)  # 既に PKCS#8 ならそのまま
+            "var a = toPkcs8Pem(%s), b = toPkcs8Pem(%s), c = toPkcs8Pem(a),"
+            " d = toPkcs8Pem(%s), e = toPkcs8Pem(%s);"
+            "JSON.stringify([a, b, c, d, e]);"
+            % (json.dumps(text), json.dumps(flat), json.dumps(bare), json.dumps(bare8)))
+        self.assertEqual(json.loads(got), [want] * 5)  # 既に PKCS#8 ならそのまま
 
     @unittest.skipUnless(shutil.which("osascript"), "osascript (macOS) only")
     def test_jwt_claims_and_bad_keys(self):
         got = self.run_js(
             "var c = appJwtClaims(new Date(Date.UTC(2026, 11, 21, 6, 0, 0)), 123456);"
             "var bad = [];"
-            "['', 'hello', '-----BEGIN RSA PRIVATE KEY-----\\nAAAA\\n-----END RSA PRIVATE KEY-----']"
+            "['', 'hello', '-----BEGIN RSA PRIVATE KEY-----\\nAAAA\\n-----END RSA PRIVATE KEY-----', 'MIIBあ']"
             ".forEach(function (k) { try { toPkcs8Pem(k); bad.push('accepted'); } catch (e) { bad.push('rejected'); } });"
             "JSON.stringify([c, bad, b64Url('a+b/c==')]);")
         import json
         claims, bad, url = json.loads(got)
         self.assertEqual(claims, {"iat": 1797832740, "exp": 1797833340, "iss": "123456"})
-        self.assertEqual(bad, ["rejected"] * 3)
+        self.assertEqual(bad, ["rejected"] * 4)
         self.assertEqual(url, "a-b_c")
 
     def test_secrets_never_reach_a_log_cell_or_property_dump(self):

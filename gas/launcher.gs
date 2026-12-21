@@ -173,16 +173,23 @@ function derLength(n) {
  */
 function toPkcs8Pem(pem) {
   var text = String(pem || '');
-  var pkcs1 = /BEGIN RSA PRIVATE KEY/.test(text);
-  if (!pkcs1 && !/BEGIN PRIVATE KEY/.test(text)) throw new Error('秘密鍵の形式が不明です');
   var body = text.replace(/-----(BEGIN|END)[^-]*-----/g, '');
+  if (/[^A-Za-z0-9+\/=\s]/.test(body)) throw new Error('秘密鍵の形式が不明です');
   var der = b64Decode(body);
   if (der.length < 64 || der[0] !== 0x30) throw new Error('秘密鍵を読めません');
-  if (pkcs1) {
+  // 外側の SEQUENCE の長さ欄を読み飛ばし、version（INTEGER 0）の次を見る。
+  // PKCS#8 なら AlgorithmIdentifier（SEQUENCE 0x30）、PKCS#1 なら modulus（INTEGER 0x02）。
+  // 貼り付けで「-----BEGIN …-----」の行が欠けても、中身から判定できる。
+  var i = 1 + (der[1] & 0x80 ? 1 + (der[1] & 0x7f) : 1);
+  if (der[i] !== 0x02 || der[i + 1] !== 0x01 || der[i + 2] !== 0x00) throw new Error('秘密鍵を読めません');
+  var next = der[i + 3];
+  if (next === 0x02) {
     // PrivateKeyInfo ::= SEQUENCE { INTEGER 0, AlgorithmIdentifier rsaEncryption, OCTET STRING pkcs1 }
     var alg = [0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00];
     var inner = [0x02, 0x01, 0x00].concat(alg, [0x04], derLength(der.length), der);
     der = [0x30].concat(derLength(inner.length), inner);
+  } else if (next !== 0x30) {
+    throw new Error('秘密鍵の形式が不明です');
   }
   var b64 = b64Encode(der), lines = [];
   for (var i = 0; i < b64.length; i += 64) lines.push(b64.slice(i, i + 64));
@@ -401,7 +408,11 @@ function appToken_(props) {
 function checkAppAuth() {
   var props = PropertiesService.getScriptProperties();
   var app = appToken_(props);
-  if (!app.token) return 'App のトークンを発行できません：' + (app.note || 'GH_APP_ID と GH_APP_PRIVATE_KEY が未設定');
+  if (!app.token) {
+    var ng = 'NG：App のトークンを発行できません：' + (app.note || 'GH_APP_ID と GH_APP_PRIVATE_KEY が未設定');
+    console.log(ng);
+    return ng;
+  }
   var code;
   try {
     code = UrlFetchApp.fetch(
