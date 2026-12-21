@@ -225,8 +225,11 @@ def _check_rendered(card: dict, variants: list[tuple[str, str, object]], slug: s
             if shown is None or (type(price) is int and price > 0
                                  and parse_price(shown) != price):
                 raise ScopeIntegrityError(f"rendered options disagree: {slug}")
-    if (variants and type(variants[0][2]) is int and variants[0][2] > 0
-            and parse_price(card["price"].strip().lstrip("￥")) != variants[0][2]):
+    # The card's headline is the highest buyback price among the conditions (the store
+    # lists the higher one first almost always; when a lower one comes first, e.g. a
+    # with-shrink price below the no-shrink one, the headline still shows the highest).
+    prices = [price for _, _, price in variants if type(price) is int and price > 0]
+    if prices and parse_price(card["price"].strip().lstrip("￥")) != max(prices):
         raise ScopeIntegrityError(f"headline price disagrees: {slug}")
 
 

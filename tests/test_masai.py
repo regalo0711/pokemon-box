@@ -198,6 +198,19 @@ class MasaiParsingTests(unittest.TestCase):
                               headline={"a": "￥7,500"}))
         self.assertIn("headline", result.failures["シュリンクあり"])
 
+    def test_headline_is_the_highest_condition_price(self):
+        # 2026-12-21: サイバージャッジ listed シュリンク付き 8,000 before シュリンク無し 8,500 and
+        # showed ￥8,500 as the headline; that page is consistent and must be read.
+        lower_first = [("シュリンク付き", 8000), ("シュリンク無し", 8500)]
+        result = collect(page([product("a", "『サイバージャッジ』(SV5M)", lower_first)],
+                              headline={"a": "￥8,500"}))
+        self.assertEqual(result.failures, {})
+        self.assertEqual(sorted(r.price for r in result.records), [8000, 8500])
+        # A headline equal to neither the highest price nor anything shown still fails closed.
+        result = collect(page([product("a", "『サイバージャッジ』(SV5M)", lower_first)],
+                              headline={"a": "￥8,000"}))
+        self.assertIn("headline", result.failures["シュリンクあり"])
+
     def test_missing_payload_or_cards_fail_closed(self):
         for text in ("<html><ul></ul></html>",
                      page([product("a", "『アビスアイ』(M5)", SHRINK)]).split("<script>")[0]):
