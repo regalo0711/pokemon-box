@@ -19,7 +19,7 @@ TEXT_RED = [((0, 50, 50), (14, 255, 255)), ((160, 50, 50), (179, 255, 255))]   #
 
 class Parser:
     shop_id = "bancho"
-    version = "bancho-3"
+    version = "bancho-4"
     identify_by = "image"     # 商品の特定は engine が認識辞書の参照画像で行う
     # 別商品どうしの対応点は最大42（実証、8枚・81枠）。同一商品の実測は無い（同じ商品が
     # 複数の画像に無いため）ので暫定値。別の日のPOPで再確認が必要。
@@ -40,6 +40,8 @@ class Parser:
             result.layout_ok = False
             result.notes.append("黄帯の価格欄が見つからない")
             return result
+        if mode != "special":
+            ycells, rcells = self._split_by(ycells, rcells), self._split_by(rcells, ycells)
         placed = imaging.grid_positions(ycells, image.shape)
         for row, col, yb in placed:
             below = [] if mode == "special" else [rb for rb in rcells if self._under(yb, rb)]
@@ -105,7 +107,9 @@ class Parser:
                     continue
                 fill = float((imaging.crop(mask, c) > 0).mean())
                 if fill < 0.7:
-                    continue
+                    c = Parser._trim_rows(mask, c)      # 商品写真の同系色が帯の上につながった分を除く
+                    if c is None or c[2] < c[3] * 2.2:
+                        continue
                 if text_colour is not None and Parser._purity(imaging.crop(image, c), imaging.crop(mask, c),
                                                               text_colour) < 0.45:
                     continue
@@ -114,6 +118,35 @@ class Parser:
             return []
         ref = max(cand, key=lambda c: c[2] * c[3])[3]
         return [c for c in cand if 0.6 * ref <= c[3] <= 1.6 * ref]
+
+    @staticmethod
+    def _trim_rows(mask, c):
+        """帯の色が横幅の7割以上を占める行が最も長く続く範囲だけにした矩形。なければ None。"""
+        rows = (imaging.crop(mask, c) > 0).mean(axis=1) >= 0.7
+        best, start = (0, 0), None
+        for i, ok in enumerate([*rows, False]):
+            if ok and start is None:
+                start = i
+            elif not ok and start is not None:
+                best, start = max(best, (i - start, start)), None
+        n, top = best
+        return (c[0], c[1] + top, c[2], n) if n >= 12 else None
+
+    @staticmethod
+    def _split_by(cells, others):
+        """上下に接する相手の帯が2枠以上に分かれている矩形を、相手の枠の幅で分ける。細い区切り線を
+        検出できずに隣の枠とつながると、隣の商品の価格を読むおそれがあるため。"""
+        out = []
+        for c in cells:
+            inside = [o for o in others if o[0] >= c[0] - 0.1 * o[2] and o[0] + o[2] <= c[0] + c[2] + 0.1 * o[2]
+                      and (Parser._under(c, o) or Parser._under(o, c))]
+            if len(inside) < 2:
+                out.append(c)
+                continue
+            for o in sorted(inside):
+                x0, x1 = max(c[0], o[0]), min(c[0] + c[2], o[0] + o[2])
+                out.append((x0, c[1], x1 - x0, c[3]))
+        return out
 
     @staticmethod
     def _purity(cell, bg, text_colour) -> float:
