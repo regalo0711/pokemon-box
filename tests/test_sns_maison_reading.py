@@ -73,5 +73,32 @@ class CurrencyMarkTests(unittest.TestCase):
         self.assertEqual((r.price, r.reason), (5300, ""))
 
 
+class BrokenLeadTests(unittest.TestCase):
+    """先頭の数字が切れて読み飛ばされた価格（22,000 → 2,000）を採用しない。"""
+
+    def check(self, gl):
+        from pokemon_box.sns_ocr import pricecell as P
+        maxh = max(g[3] for g in gl)
+        return P.broken_lead(gl, P.price_run(gl, maxh), maxh)
+
+    def test_broken_leading_digit_is_found(self):
+        self.assertTrue(self.check([(8, 5, 9, 13), (17, 12, 9, 6), (19, 4, 9, 8), (28, 5, 10, 13), (45, 4, 10, 14),
+                                    (56, 4, 10, 14), (66, 4, 10, 14)]))
+
+    def test_normal_price_with_comma_is_not(self):
+        self.assertFalse(self.check([(9, 5, 13, 18), (22, 5, 14, 18), (36, 19, 4, 5), (44, 5, 14, 18), (59, 5, 14, 18),
+                                     (74, 5, 13, 18)]))
+
+
+@unittest.skipUnless(HAS_CV, "OpenCV なし")
+class EnlargeTests(unittest.TestCase):
+    def test_only_small_images_are_enlarged(self):
+        import numpy as np
+        from pokemon_box.sns_ocr.stores import maison
+        self.assertEqual(maison.enlarge(np.zeros((1522, 1076, 3), np.uint8)).shape[1], maison.BASE_WIDTH)
+        full = np.zeros((2048, 1448, 3), np.uint8)
+        self.assertIs(maison.enlarge(full), full)
+
+
 if __name__ == "__main__":
     unittest.main()

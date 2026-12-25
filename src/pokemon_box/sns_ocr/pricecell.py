@@ -68,6 +68,14 @@ def erase_glyph(mask, glyph):
     return out
 
 
+def broken_lead(gl, run, maxh) -> bool:
+    """「¥」と先頭の数字の間に、数字の列に入らなかった大きめの破片があるか。先頭の数字が途中で切れて
+    読み飛ばされ、桁の足りない価格になる（例 22,000 → 2,000）のを見つける。カンマの高さは対象外。"""
+    lead, first = run[0], run[1]
+    return any(g not in run and g[3] >= 0.4 * maxh and lead[0] + lead[2] - 2 <= g[0] and g[0] + g[2] <= first[0] + 2
+               for g in gl)
+
+
 def _render(mask, box, scale: float, pad: int):
     cv2, np = _cv()
     x0, y0, x1, y1 = box
@@ -106,6 +114,7 @@ def _read(mask, *, currency_prefix: bool, erase: bool) -> CellReading:
         # 数字列ではない記号だけ（〆・× など）：停止扱い。0円にはしない
         return CellReading(None, Availability.STOPPED, "記号", 0.8, mark="mark")
     digits = run[1:] if currency_prefix else run
+    broken = currency_prefix and broken_lead(gl, run, maxh)
     x0 = digits[0][0]
     x1 = max(g[0] + g[2] for g in run)
     near = [g for g in gl if g[0] >= run[0][0] - 2]
@@ -123,6 +132,9 @@ def _read(mask, *, currency_prefix: bool, erase: bool) -> CellReading:
         values.append((price, avail, reason))
     (p1, a1, r1), (p2, a2, r2) = values
     joined = "｜".join(texts)
+    if broken:
+        return CellReading(p1 if p1 is not None else p2, Availability.UNDETERMINED, joined, min(confs) * 0.5,
+                           reason=f"先頭の数字が欠けている可能性（{joined}）")
     if p1 is not None and p1 == p2 and not r1:
         # 条件の違う2回の読みが一致したことを信頼度の根拠にする（Tesseract の文字信頼度は
         # 数字だけの行では較正されておらず、正しい読みでも低く出るため補助にとどめる）

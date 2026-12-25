@@ -67,6 +67,20 @@ def _ocr_box(image, box, *, lang="jpn", psm=7, scale=2.0):
     return ocr.run_tesseract(cv2.cvtColor(b, cv2.COLOR_GRAY2BGR), lang=lang, psm=psm)
 
 
+FULL_WIDTH = 1448     # 通常の画像の横幅。投稿によって小さい画像（1076px など）がある
+BASE_WIDTH = 2600     # 小さい画像を拡大する先（2026-12-25 の2枚63価格で 1448〜2600 を比べ、最も正確だった）
+
+
+def enlarge(image):
+    """通常より小さい画像だけを拡大する。小さいままだと数字の線が切れたり隣とつながったりする。"""
+    import cv2  # noqa: PLC0415
+    w = image.shape[1]
+    if w >= FULL_WIDTH * 0.97:
+        return image
+    f = BASE_WIDTH / w
+    return cv2.resize(image, None, fx=f, fy=f, interpolation=cv2.INTER_CUBIC)
+
+
 # 商品名が商品マスタ・認識辞書に一致しないときだけ試す、別の読み取り条件（拡大率）
 NAME_RETRY_SCALES = (1.0, 1.5, 3.0)
 
@@ -91,10 +105,11 @@ def read_name(image, box, matcher) -> str:
 
 class Parser:
     shop_id = "maison"
-    version = "maison-4"
+    version = "maison-5"
     identify_by = "name"      # 商品名（＋認識辞書の店舗別略称・OCR誤り）で engine が特定する
 
     def parse(self, image, ctx: Context) -> ParseResult:
+        image = enlarge(image)
         H, W = image.shape[:2]
         result = ParseResult()
         # 表題・日付・ページ：上部の白文字の行のうち、最も大きい行＝表題、右上の小さい行＝日付・ページ
