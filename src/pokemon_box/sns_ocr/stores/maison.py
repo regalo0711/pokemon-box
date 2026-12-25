@@ -67,9 +67,31 @@ def _ocr_box(image, box, *, lang="jpn", psm=7, scale=2.0):
     return ocr.run_tesseract(cv2.cvtColor(b, cv2.COLOR_GRAY2BGR), lang=lang, psm=psm)
 
 
+# 商品名が商品マスタ・認識辞書に一致しないときだけ試す、別の読み取り条件（拡大率）
+NAME_RETRY_SCALES = (1.0, 1.5, 3.0)
+
+
+def read_name(image, box, matcher) -> str:
+    """商品名を読む。照合できなければ拡大率を変えて読み直し、照合できた読みを採る。
+
+    読み直しで得た商品は、最初の読みでも最も近い候補だったときだけ採る（別商品への取り違えを防ぐ）。
+    どの読みも照合できなければ最初の読みを返す（確認待ちになる）。"""
+    first = _nfkc(_ocr_box(image, box, psm=7)[0])
+    if matcher is None or not first or matcher.match_name(first, game="pokemon")[1] != "none":
+        return first
+    near = matcher.candidates_for_name(first, k=2)
+    if not near or (len(near) > 1 and near[0][1] - near[1][1] < 0.15):
+        return first
+    for scale in NAME_RETRY_SCALES:
+        text = _nfkc(_ocr_box(image, box, psm=7, scale=scale)[0])
+        if text and matcher.match_name(text, game="pokemon")[0] == near[0][0]:
+            return text
+    return first
+
+
 class Parser:
     shop_id = "maison"
-    version = "maison-3"
+    version = "maison-4"
     identify_by = "name"      # 商品名（＋認識辞書の店舗別略称・OCR誤り）で engine が特定する
 
     def parse(self, image, ctx: Context) -> ParseResult:
@@ -140,7 +162,7 @@ class Parser:
             labels = [self._left_of(lines, b) for b, _ in group]
             left = min([lb[0] for lb in labels if lb] + [first[0]])
             name_box = self._name_above(lines, first, left)
-            raw_name = _nfkc(_ocr_box(image, name_box, psm=7)[0]) if name_box else ""
+            raw_name = read_name(image, name_box, ctx.matcher) if name_box else ""
             last = group[-1][0]
             region_top = name_box[1] if name_box else first[1]
             region = (int(left) - 4, region_top - 4, int(last[0] + last[2] - left) + 8,

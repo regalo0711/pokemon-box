@@ -56,6 +56,18 @@ def price_run(gl, maxh):
     return run
 
 
+def erase_glyph(mask, glyph):
+    """連結成分 glyph（外接矩形）だけを消した複製。斜体の「¥」は右端が隣の数字の矩形に入り込み、
+    切り出すと残った線が「1」と読まれる（例 12,500 → 112,500）ため、数字を読む前に使う。"""
+    cv2, _ = _cv()
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(mask, 8)
+    out = mask.copy()
+    for i in range(1, n):
+        if tuple(int(v) for v in stats[i][:4]) == tuple(glyph):
+            out[labels == i] = 0
+    return out
+
+
 def _render(mask, box, scale: float, pad: int):
     cv2, np = _cv()
     x0, y0, x1, y1 = box
@@ -67,7 +79,19 @@ def _render(mask, box, scale: float, pad: int):
 
 
 def read_cell(mask, *, currency_prefix: bool = True) -> CellReading:
-    """mask: text_mask() の結果。currency_prefix=True なら先頭の「¥」を数字OCRの前に除く。"""
+    """mask: text_mask() の結果。currency_prefix=True なら先頭の「¥」を数字OCRの前に除く。
+
+    「¥」を消した画像の2回読みが一致しなければ、消さない画像でも2回読む。どちらの場合も
+    2回の一致がなければ価格にしない（確認待ち）。"""
+    reading = _read(mask, currency_prefix=currency_prefix, erase=currency_prefix)
+    if currency_prefix and reading.reason:
+        plain = _read(mask, currency_prefix=True, erase=False)
+        if plain.price is not None and not plain.reason:
+            return plain
+    return reading
+
+
+def _read(mask, *, currency_prefix: bool, erase: bool) -> CellReading:
     gl = glyphs(mask)
     if not gl:
         return CellReading(None, Availability.NO_PRICE, "", 1.0)
@@ -87,6 +111,8 @@ def read_cell(mask, *, currency_prefix: bool = True) -> CellReading:
     near = [g for g in gl if g[0] >= run[0][0] - 2]
     y0 = min(g[1] for g in near)
     y1 = max(g[1] + g[3] for g in near)
+    if erase:
+        mask = erase_glyph(mask, run[0])
     texts, confs, values = [], [], []
     for scale, psm in ((48 / max(1, y1 - y0), 7), (64 / max(1, y1 - y0), 8)):
         image = _render(mask, (max(0, x0 - 2), max(0, y0 - 2), x1 + 2, y1 + 2), scale, 24)
