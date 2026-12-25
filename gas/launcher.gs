@@ -381,13 +381,13 @@ function appToken_(props, repo) {
   var installation = props.getProperty('GH_APP_INSTALLATION_ID');
   try {
     if (!installation) {
-      var found = UrlFetchApp.fetch(api + '/repos/' + repo + '/installation',
+      var found = fetchRetry_(api + '/repos/' + repo + '/installation',
           {headers: ghHeaders_('Bearer ' + jwt), muteHttpExceptions: true});
       if (found.getResponseCode() !== 200) return {token: null, note: 'インストール未確認 ' + found.getResponseCode()};
       installation = String(JSON.parse(found.getContentText()).id);
       props.setProperty('GH_APP_INSTALLATION_ID', installation);
     }
-    var issued = UrlFetchApp.fetch(api + '/app/installations/' + installation + '/access_tokens', {
+    var issued = fetchRetry_(api + '/app/installations/' + installation + '/access_tokens', {
       method: 'post', contentType: 'application/json', muteHttpExceptions: true,
       headers: ghHeaders_('Bearer ' + jwt),
       payload: JSON.stringify({repositories: [repo.split('/')[1]], permissions: {actions: 'write'}})});
@@ -397,7 +397,18 @@ function appToken_(props, repo) {
     }
     return {token: JSON.parse(issued.getContentText()).token, note: ''};
   } catch (e) {
-    return {token: null, note: '通信失敗'};
+    return {token: null, note: '通信失敗（' + String(e && e.message || e).slice(0, 120) + '）'};
+  }
+}
+
+/** 通信そのものが失敗したときだけ、2秒おいて1回やり直す（応答があれば、エラーでもそのまま返す） */
+function fetchRetry_(url, options) {
+  try {
+    return UrlFetchApp.fetch(url, options);
+  } catch (e) {
+    console.log('GitHub への通信をやり直します: ' + String(e && e.message || e).slice(0, 120));
+    Utilities.sleep(2000);
+    return UrlFetchApp.fetch(url, options);
   }
 }
 
