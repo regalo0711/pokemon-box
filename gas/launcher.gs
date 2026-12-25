@@ -364,7 +364,8 @@ function ghHeaders_(auth) {
  * GitHub App のインストールトークン（1時間有効、pokemon-box・Actions 書き込みのみ）を発行する。
  * 保存はしない（起動のたびに発行）。戻り値 {token, note}。note は失敗理由（秘密を含まない）。
  */
-function appToken_(props) {
+function appToken_(props, repo) {
+  repo = repo || REPO;
   var appId = props.getProperty('GH_APP_ID');
   var key = props.getProperty('GH_APP_PRIVATE_KEY');
   if (!appId || !key) return {token: null, note: ''};
@@ -380,7 +381,7 @@ function appToken_(props) {
   var installation = props.getProperty('GH_APP_INSTALLATION_ID');
   try {
     if (!installation) {
-      var found = UrlFetchApp.fetch(api + '/repos/' + REPO + '/installation',
+      var found = UrlFetchApp.fetch(api + '/repos/' + repo + '/installation',
           {headers: ghHeaders_('Bearer ' + jwt), muteHttpExceptions: true});
       if (found.getResponseCode() !== 200) return {token: null, note: 'インストール未確認 ' + found.getResponseCode()};
       installation = String(JSON.parse(found.getContentText()).id);
@@ -389,7 +390,7 @@ function appToken_(props) {
     var issued = UrlFetchApp.fetch(api + '/app/installations/' + installation + '/access_tokens', {
       method: 'post', contentType: 'application/json', muteHttpExceptions: true,
       headers: ghHeaders_('Bearer ' + jwt),
-      payload: JSON.stringify({repositories: [REPO.split('/')[1]], permissions: {actions: 'write'}})});
+      payload: JSON.stringify({repositories: [repo.split('/')[1]], permissions: {actions: 'write'}})});
     if (issued.getResponseCode() !== 201) {
       if (issued.getResponseCode() === 404) props.deleteProperty('GH_APP_INSTALLATION_ID');  // 入れ直しに備える
       return {token: null, note: 'トークン発行失敗 ' + issued.getResponseCode()};
@@ -398,6 +399,15 @@ function appToken_(props) {
   } catch (e) {
     return {token: null, note: '通信失敗'};
   }
+}
+
+/**
+ * 別プロジェクト「買取POP 自動保存」（所有者のみ）がライブラリとして呼ぶ。
+ * pop-automation（非公開）の Actions だけに使える1時間有効のトークンを返す。発行できなければ ''。
+ * 値は保存・表示しない。BOX の起動には使わない。
+ */
+function popToken() {
+  return appToken_(PropertiesService.getScriptProperties(), 'regalo0711/pop-automation').token || '';
 }
 
 /**
